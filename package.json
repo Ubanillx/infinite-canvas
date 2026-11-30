@@ -15,6 +15,10 @@
     "test:report": "node scripts/local.mjs report",
     "logs": "node scripts/dev-logs.mjs",
     "logs:check": "bun scripts/local.mjs logs",
-    "doctor": "bun scripts/local.mjs doctor"
+    "doctor": "bun scripts/local.mjs doctor",
+    "upstream:setup": "node scripts/upstream-local.mjs setup",
+    "upstream:cli": "node scripts/upstream-local.mjs cli",
+    "upstream:desktop": "node scripts/upstream-local.mjs desktop",
+    "upstream:web": "node scripts/upstream-local.mjs web"
   }
 }

@@ -1,0 +1,24 @@
+---
+title: 上游 1.0 本地体验
+---
+
+此入口从官方仓库 `basketikun/infinite-canvas` 获取固定提交 `4c67f1e`，对应 1.0.0 后的上游 main。源码、依赖、本地工作区和配置位于本仓库忽略的 `.local/upstream-v1/`，与当前团队服务的数据独立。
+
+需要 Git、Node.js 22 或更高版本，以及可用的 Corepack。首次准备会联网下载源码和 pnpm 依赖，桌面版还需要下载 Electron。
+
+```bash
+npm run upstream:setup
+npm run upstream:cli
+npm run upstream:desktop
+npm run upstream:web
+```
+
+CLI 和桌面版共享 `.local/upstream-v1/workspace` 和本机端口 `17381`，切换入口前先退出正在运行的服务。CLI 启动后在浏览器访问 `http://127.0.0.1:17381`，桌面版打开 Electron 窗口。本地服务没有账号登录，只适合本机个人使用。
+
+纯 Web 入口使用 `http://127.0.0.1:17382`，数据和模型密钥保存在该浏览器的本地存储中，独立于 CLI、桌面版及团队服务。浏览器本地存储按域名和端口区分，请保持此地址以访问同一份数据。
+
+CLI 或桌面版运行后，外部 Agent 可用 `http://127.0.0.1:17381/mcp` 连接。使用 stdio 时，将客户端的 `command` 配为 `node`，`args` 配为启动脚本的绝对路径和 `mcp`，以读取本次隔离运行写入的连接配置。
+
+上游 1.0 的数据格式与 0.20 及更早版本不兼容，上游没有提供自动导入。此入口不会迁移或同步团队工作区、素材、账号和服务端密钥。需要保留数据时，请备份整个本地工作区或浏览器数据，再单独评估迁移方式。
+
+源码位置固定在 `.local/upstream-v1/source`。启动脚本检查提交和已跟踪文件改动，发现不一致时停止，避免覆盖本地修改。MCP 配置和本地日志使用 `.local/upstream-v1/home`。此入口运行上游原版，功能、插件和存储方式遵循上游实现。

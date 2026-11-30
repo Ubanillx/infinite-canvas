@@ -4,6 +4,7 @@
   "defaultOpen": true,
   "pages": [
     "local-development",
+    "upstream-local",
     "debug-tooling",
     "canvas-data-structure",
     "local-codex-canvas",
