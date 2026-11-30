@@ -70,7 +70,7 @@ type ResponseApiPayload = {
     code?: number;
     msg?: string;
 };
-type ResponseStreamState = { buffer: string; text: string; payload?: ResponseApiPayload; error?: string };
+type ResponseStreamState = { buffer: string; text: string; payload?: ResponseApiPayload; complete?: boolean; error?: string };
 
 type ImageApiResponse = string | unknown[] | {
     data?: unknown;
@@ -98,7 +98,7 @@ type GeminiPayload = {
     error?: { message?: string };
     promptFeedback?: { blockReason?: string };
 };
-type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
+type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; complete?: boolean; error?: string };
 type RequestOptions = { signal?: AbortSignal; retryDelaysMs?: number[] };
 
 const IMAGE_QUALITY_VALUES = ["low", "medium", "high", "xhigh", "max"];
@@ -452,6 +452,7 @@ function consumeResponseStreamBlock(block: string, state: ResponseStreamState, o
     const type = stringValue(event.type);
     const errorMessage = responseErrorMessage(event);
     if (errorMessage) state.error = errorMessage;
+    if (type === "response.failed" || type === "response.incomplete") state.error = "文本模型响应未完整结束";
     if (type === "response.output_text.delta" && typeof event.delta === "string") {
         state.text += event.delta;
         onDelta?.(state.text);
@@ -462,6 +463,7 @@ function consumeResponseStreamBlock(block: string, state: ResponseStreamState, o
     }
     if (type === "response.completed" && isRecord(event.response)) {
         state.payload = event.response as ResponseApiPayload;
+        state.complete = !event.response.status || event.response.status === "completed";
     } else if (Array.isArray(event.output)) {
         state.payload = event as ResponseApiPayload;
     }
@@ -499,18 +501,23 @@ async function requestStreamingResponse(config: AiConfig, body: Record<string, u
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const state: ResponseStreamState = { buffer: "", text: "" };
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        consumeResponseStreamText(state, decoder.decode(value, { stream: true }), onDelta);
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            consumeResponseStreamText(state, decoder.decode(value, { stream: true }), onDelta);
+            if (state.error) throw new Error(state.error);
+        }
+        consumeResponseStreamText(state, decoder.decode(), onDelta, true);
         if (state.error) throw new Error(state.error);
+        if (!state.complete || !state.payload) throw new Error("文本模型响应中断，请重试");
+        validateResponsePayload(state.payload);
+        const result = parseToolResponse(state.payload);
+        return { ...result, content: state.text || result.content };
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
     }
-    consumeResponseStreamText(state, decoder.decode(), onDelta, true);
-    if (state.error) throw new Error(state.error);
-    if (!state.payload) return { content: state.text, toolCalls: [] };
-    validateResponsePayload(state.payload);
-    const result = parseToolResponse(state.payload);
-    return { ...result, content: state.text || result.content };
 }
 
 function toGeminiBody(config: AiConfig, messages: ResponseInputMessage[], extra?: Record<string, unknown>) {
@@ -605,15 +612,21 @@ async function requestGeminiStreamingResponse(config: AiConfig, body: Record<str
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const state: GeminiStreamState = { buffer: "", text: "", toolCalls: [] };
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        consumeGeminiStreamText(state, decoder.decode(value, { stream: true }), onDelta);
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            consumeGeminiStreamText(state, decoder.decode(value, { stream: true }), onDelta);
+            if (state.error) throw new Error(state.error);
+        }
+        consumeGeminiStreamText(state, decoder.decode(), onDelta, true);
         if (state.error) throw new Error(state.error);
+        if (!state.complete) throw new Error("文本模型响应中断，请重试");
+        return { content: state.text, toolCalls: state.toolCalls };
+    } finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
     }
-    consumeGeminiStreamText(state, decoder.decode(), onDelta, true);
-    if (state.error) throw new Error(state.error);
-    return { content: state.text, toolCalls: state.toolCalls };
 }
 
 function consumeGeminiStreamText(state: GeminiStreamState, text: string, onDelta?: (text: string) => void, flush = false) {
@@ -639,12 +652,16 @@ function consumeGeminiStreamBlock(block: string, state: GeminiStreamState, onDel
         .join("\n")
         .trim();
     if (!data || data === "[DONE]") return;
-    const result = parseGeminiToolResponse(JSON.parse(data) as GeminiPayload);
+    const payload = JSON.parse(data) as GeminiPayload;
+    const result = parseGeminiToolResponse(payload);
     if (result.content) {
         state.text += result.content;
         onDelta?.(state.text);
     }
     state.toolCalls.push(...result.toolCalls);
+    const finishReason = payload.candidates?.[0]?.finishReason;
+    if (finishReason === "STOP") state.complete = true;
+    else if (finishReason) state.error = "文本模型响应未完整结束";
 }
 
 function parseGeminiToolResponse(payload: GeminiPayload): ToolResponseResult {
