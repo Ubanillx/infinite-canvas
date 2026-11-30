@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import { assertAgentWorkspace, requireAgentWorkspace } from "@/lib/agent/agent-tool-context";
+import { canvasTaskMediaUrl } from "@/lib/canvas/canvas-generation-tasks";
 import { cloneCanvasTemplateContent } from "@/lib/canvas/canvas-template";
 import { readAgentMedia } from "@/services/api/agent-media";
 import { uploadImage } from "@/services/image-storage";
@@ -193,7 +194,7 @@ function validateGraph(content: unknown) {
     return content as CanvasTemplateContent;
 }
 
-function mapMedia(content: CanvasTemplateContent, map: (value: string) => string, expected: "source" | "package") {
+function mapMedia(content: CanvasTemplateContent, map: (value: string) => string, expected: "source" | "package", workspaceId?: string) {
     const reference = (value: string) => {
         const valid = expected === "source" ? storageKeyPattern.test(value) : mediaRefPattern.test(value);
         if (!valid) throw new Error("模板媒体必须是已持久化的当前工作区引用");
@@ -203,6 +204,7 @@ function mapMedia(content: CanvasTemplateContent, map: (value: string) => string
         if (expected === "source" && mediaRefPattern.test(value) || expected === "package" && storageKeyPattern.test(value)) throw new Error("模板包混入了其他工作区媒体引用");
         return (expected === "source" ? storageKeyPattern : mediaRefPattern).test(value) ? reference(value) : value;
     };
+    const isDisplayUrl = (value: string, key: string) => expected === "source" && (value.startsWith("blob:") || Boolean(workspaceId && value === canvasTaskMediaUrl(workspaceId, key)));
     content.nodes.forEach((node) => {
         const metadata = node.metadata;
         if (!metadata) return;
@@ -210,7 +212,7 @@ function mapMedia(content: CanvasTemplateContent, map: (value: string) => string
         const sourceKey = metadata.storageKey;
         if (metadata.storageKey) metadata.storageKey = reference(metadata.storageKey);
         if ((mediaNode || sourceKey) && metadata.content) {
-            if (expected === "source" && sourceKey && metadata.content.startsWith("blob:")) metadata.content = reference(sourceKey);
+            if (sourceKey && isDisplayUrl(metadata.content, sourceKey)) metadata.content = reference(sourceKey);
             else metadata.content = reference(metadata.content);
             if (sourceKey && metadata.content !== metadata.storageKey) throw new Error("节点媒体内容与 storageKey 不一致");
         } else if (metadata.content) metadata.content = exactContent(metadata.content);
@@ -218,7 +220,7 @@ function mapMedia(content: CanvasTemplateContent, map: (value: string) => string
             const imageKey = image.storageKey;
             if (image.storageKey) image.storageKey = reference(image.storageKey);
             if (image.content) {
-                if (expected === "source" && imageKey && image.content.startsWith("blob:")) image.content = reference(imageKey);
+                if (imageKey && isDisplayUrl(image.content, imageKey)) image.content = reference(imageKey);
                 else image.content = reference(image.content);
                 if (imageKey && image.content !== image.storageKey) throw new Error("图片内容与 storageKey 不一致");
             }
@@ -296,7 +298,7 @@ export async function runMediaTool(name: MediaToolName, input: Input): Promise<u
             return `@media/${keys.indexOf(key)}`;
         };
         const cover = ref(template.cover.storageKey);
-        mapMedia(content, ref, "source");
+        mapMedia(content, ref, "source", workspaceId);
         const media: PackageMedia[] = [];
         for (let index = 0; index < keys.length; index++) {
             const key = keys[index];

@@ -23,7 +23,7 @@ export function createMcpServer(config: CanvasAgentConfig) {
 /** 向 MCP Server 注册单个 Canvas Agent 工具。 */
 function registerCanvasTool(server: McpServer, config: CanvasAgentConfig, name: ToolName) {
     const schema = toolInputSchemas[name];
-    const readOnlyHint = /^(platform_get_context|canvas_(list_projects|get_project|list_folders|get_state|get_selection|export_snapshot)|prompts_(search|list|get)|assets_(list|get)|templates_(list|get|export)|media_get|generation_(get_status|list_results|get_result)|workbench_(image|video)_get_config)$/.test(name);
+    const readOnlyHint = /^(platform_get_context|canvas_(list_projects|get_project|list_folders|get_state|get_selection|export_snapshot|director_scene)|prompts_(search|list|get)|assets_(list|get)|templates_(list|get|export)|media_get|generation_(get_status|list_results|get_result)|workbench_(image|video)_get_config)$/.test(name);
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: schema.shape, annotations: { readOnlyHint, ...(name.includes("delete") ? { destructiveHint: true } : {}) } }, async (input: unknown) => {
         const result = await postCanvasAgentTool(config, name, schema.parse(input));
         return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }], ...(result && typeof result === "object" && !Array.isArray(result) ? { structuredContent: result as Record<string, unknown> } : {}) };

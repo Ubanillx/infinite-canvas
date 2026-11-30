@@ -432,6 +432,15 @@ function toolInputRows(name: string, input: unknown) {
         ].flatMap((row) => row ? [row] : []);
     }
     if (name === "canvas_export_image") return [detailRow(tr("nodeId"), objectField(input, "nodeId")), detailRow(tr("imageId"), objectField(input, "imageId"))].flatMap((row) => row ? [row] : []);
+    if (name === "canvas_director_scene" || name === "canvas_director_orbit") return [
+        detailRow("画布", objectField(input, "projectId")),
+        detailRow("导演台节点", objectField(input, "nodeId")),
+        detailRow("目标对象", objectField(input, "targetName") ? `${objectField(input, "targetName")} (${objectField(input, "targetObjectId")})` : objectField(input, "targetObjectId")),
+        detailRow("镜头数量", objectField(input, "count")),
+        detailRow("距离", objectField(input, "distance")),
+        detailRow("高度", objectField(input, "height")),
+        detailRow("添加到场景", objectField(input, "apply") === true ? "是" : "仅预览"),
+    ].flatMap((row) => row ? [row] : []);
     if (name === "site_navigate") return [detailRow(tr("targetPage"), routeName(stringText(objectField(input, "path")) || "/"))].flatMap((row) => (row ? [row] : []));
     if (name === "prompts_search") return [detailRow(tr("searchContent"), objectField(input, "query"))].flatMap((row) => (row ? [row] : []));
     if (name === "canvas_create_text_node") return [detailRow(tr("textContent"), objectField(input, "text"))].flatMap((row) => (row ? [row] : []));
@@ -576,7 +585,7 @@ export function formatBytes(bytes: number) {
 }
 
 export function isCanvasWriteTool(name: string) {
-    return name === "canvas_apply_ops" || name === "canvas_create_attachment_nodes" || name === "canvas_import_artifact"
+    return name === "canvas_apply_ops" || name === "canvas_director_orbit" || name === "canvas_create_attachment_nodes" || name === "canvas_import_artifact"
         || /^canvas_(create|update|delete)_(project|folder)$/.test(name)
         || /^prompts_(create|update|delete)$/.test(name)
         || /^assets_(add|create|update|delete)$/.test(name)

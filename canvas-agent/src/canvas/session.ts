@@ -530,6 +530,11 @@ export class CanvasSession {
             const ids = new Set(this.canvasState?.selectedNodeIds || []);
             return { nodes: (this.canvasState?.nodes || []).filter((node) => ids.has(node.id)).map(compactNode) };
         }
+        if (name === "canvas_director_scene" || name === "canvas_director_orbit") {
+            const nodeId = String(input.nodeId);
+            if (!this.clients.size || !this.canvasState?.nodes?.some((node) => node.id === nodeId && node.type === "director-desk:studio")) throw new Error("当前画布中没有此导演台节点");
+            return await this.requestCanvasTool(name, input);
+        }
         if (name === "canvas_create_attachment_nodes") return await this.createAttachmentNodes(input as { attachmentIds: string[]; x?: number; y?: number; gap?: number; direction?: "row" | "column" });
         if (name === "canvas_import_artifact") return await this.importArtifact(input as { path: string; mode?: "auto" | "image" | "text"; title?: string; x?: number; y?: number; gap?: number; direction?: "row" | "column" });
         if (name === "canvas_export_image") return await this.exportImage(input as { nodeId: string; imageId?: string });

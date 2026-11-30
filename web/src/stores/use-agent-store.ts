@@ -32,7 +32,7 @@ export type AgentQueuedMessage = {
 };
 export type AgentChatItem = { id: string; itemId?: string; clientMessageId?: string; threadId?: string; turnId?: string; engine?: AgentEngine; role: AgentChatRole; title?: string; text: string; meta?: string; detail?: unknown; attachments?: AgentMessageAttachment[]; canvasReferences?: AgentCanvasReference[]; skill?: AgentSkillReference; streamId?: string; activityItems?: Record<string, string> };
 export type AgentEventLog = { id: string; time: string; title: string; text: string; raw?: unknown };
-export type AgentPendingToolCall = { requestId: string; connectionId: string; name: string; input?: { ops?: CanvasAgentOp[]; path?: string } & Record<string, unknown>; threadId?: string; turnId?: string; turnScope?: AgentCanvasTurnScope; requestEngine?: AgentEngine; requestThreadId?: string; workspaceId?: string; canvasInstanceId?: string; canvasProjectId?: string };
+export type AgentPendingToolCall = { requestId: string; connectionId: string; name: string; input?: { ops?: CanvasAgentOp[]; path?: string } & Record<string, unknown>; directorTargetName?: string; directorSessionToken?: string; threadId?: string; turnId?: string; turnScope?: AgentCanvasTurnScope; requestEngine?: AgentEngine; requestThreadId?: string; workspaceId?: string; canvasInstanceId?: string; canvasProjectId?: string };
 export type AgentPermissionMode = "request" | "automatic" | "full";
 export type AgentReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type AgentModel = {

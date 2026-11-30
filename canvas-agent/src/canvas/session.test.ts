@@ -84,6 +84,21 @@ test("画布工具请求携带正在运行的轮次归属，轮次外请求保�
     await second;
 });
 
+test("导演台工具仅派发到当前画布中的导演台节点", async (t) => {
+    const session = new CanvasSession();
+    const client = connect(session, "canvas");
+    t.after(() => client.close());
+    const current = snapshot("project-1");
+    current.nodes.push({ id: "desk", type: "director-desk:studio", title: "3D 导演台" } as (typeof current.nodes)[number]);
+    session.updateState(current, "canvas");
+    await assert.rejects(session.callTool("canvas_director_scene", { nodeId: "other" }), /导演台节点/);
+    const pending = session.callTool("canvas_director_scene", { nodeId: "desk" });
+    const event = await waitForEvent(client, "tool_call");
+    assert.equal(field(event, "name"), "canvas_director_scene");
+    session.resolveResult("canvas", { requestId: String(field(event, "requestId")), connectionId: String(field(event, "connectionId")), result: { objects: [] } });
+    assert.deepEqual(await pending, { objects: [] });
+});
+
 test("管理工具必须显式指定目标工作区，且注册清单没有重复或缺失 schema", async () => {
     assert.equal(new Set(toolNames).size, toolNames.length);
     for (const name of toolNames) {

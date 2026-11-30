@@ -95,7 +95,7 @@ export function AgentChatTimeline({
                     {pendingTool ? (
                         <AgentPendingToolCard
                             summary={summarizeCanvasAgentOps(pendingTool.input?.ops || []) || toolName(pendingTool.name)}
-                            detail={toolCallDetail(pendingTool.name, pendingTool.input, "pending")}
+                            detail={toolCallDetail(pendingTool.name, pendingTool.name === "canvas_director_orbit" ? { ...pendingTool.input, targetName: pendingTool.directorTargetName, projectId: pendingTool.canvasProjectId } : pendingTool.input, "pending")}
                             theme={theme}
                             onReject={onRejectTool}
                             onApprove={onApproveTool}

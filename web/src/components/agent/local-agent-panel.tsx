@@ -23,11 +23,12 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { useAgentSkillStore } from "@/stores/use-agent-skill-store";
 import { useShallow } from "zustand/react/shallow";
 import { useAgentStore, type AgentAttachment, type AgentBootstrapStatus, type AgentCanvasContext, type AgentCanvasReference, type AgentCanvasTurnScope, type AgentChatItem, type AgentConversationState, type AgentEngine, type AgentFileAttachment, type AgentImageAttachment, type AgentModel, type AgentPendingApproval, type AgentPendingToolCall, type AgentPermissionMode, type AgentQueuedMessage, type AgentReasoningEffort, type AgentThreadSummary } from "@/stores/use-agent-store";
+import { directorSessionToken } from "@/director-studio/host/agent-bridge";
 import { useConfigStore } from "@/stores/use-config-store";
 import { type CanvasAgentOp, type CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
 import { isSiteTool, runSiteTool } from "@/lib/agent/agent-site-tools";
 import { acknowledgeCodexHistory, activateAgentClient, AgentApiError, agentConnectionId, setAgentConnection, compactCodexThread, compactPiThread, createPiThread, deleteAgentFile, deletePiThread, discoverAgentConfig, exportCanvasImage, fetchAgentAttachment, fetchAgentFile, fetchAgentJson, fetchPiModels, fetchPiThread, fetchPiThreads, interruptCodexTurn, interruptPiTurn, postCodexApproval, postState, postToolResult, resumePiThread, uploadAgentFile } from "@/services/api/canvas-agent";
-import { workspaceHeaders } from "@/lib/workspace";
+import { getActiveWorkspace, workspaceHeaders } from "@/lib/workspace";
 import { AgentChatTimeline, AgentTaskProgress, AgentUsageBar } from "./agent-chat";
 import { AgentChatComposer } from "./agent-chat-composer";
 import { selectAgentModel } from "./agent-model-selection";
@@ -1208,7 +1209,12 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
         if (payload.connectionId !== agentConnectionId(endpoint, clientIdRef.current)) return;
         const context = canvasContextRef.current;
         payload = { ...payload, turnScope: payload.turnId ? currentScope : undefined, requestEngine: currentScope.engine, requestThreadId: currentScope.threadId, workspaceId: currentScope.workspaceId, canvasInstanceId: context?.instanceId, canvasProjectId: context?.snapshot.projectId };
-        if (confirmToolsRef.current && isCanvasWriteTool(payload.name)) {
+        if (payload.name === "canvas_director_scene" || payload.name === "canvas_director_orbit") payload.directorSessionToken = directorSessionToken(String(payload.input?.nodeId || ""), payload.canvasProjectId || "", payload.workspaceId || "");
+        if (payload.name === "canvas_director_orbit" && payload.input?.apply === true && (!payload.directorSessionToken || getActiveWorkspace()?.role === "viewer")) {
+            await runToolCall(endpoint, token, payload);
+            return;
+        }
+        if (payload.name === "canvas_director_orbit" ? payload.input?.apply === true : confirmToolsRef.current && isCanvasWriteTool(payload.name)) {
             if (pendingToolRef.current) {
                 const scope = toolReceiptScope(endpoint, payload.workspaceId);
                 await agentToolReceipts.execute(scope, payload, async () => { throw new Error(rt("pendingCanvasTool")); }, (receipt) => sendToolReceipt(scope, receipt));
@@ -1216,6 +1222,21 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
             }
             pendingToolRef.current = payload;
             setAgentState({ pendingTool: payload });
+            if (payload.name === "canvas_director_orbit") {
+                const nodeId = String(payload.input?.nodeId || "");
+                const projectId = payload.canvasProjectId;
+                const workspaceId = payload.workspaceId;
+                if (nodeId && projectId && workspaceId) void import("@/director-studio/host/agent-bridge")
+                    .then(({ readDirectorScene }) => readDirectorScene(nodeId, projectId, workspaceId))
+                    .then((scene) => {
+                        const targetName = scene.objects.find((item) => item.id === payload.input?.targetObjectId)?.name;
+                        if (pendingToolRef.current?.requestId === payload.requestId && targetName) {
+                            const annotated = { ...payload, directorTargetName: targetName };
+                            pendingToolRef.current = annotated;
+                            setAgentState({ pendingTool: annotated });
+                        }
+                    }).catch(() => { /* The confirmed execution reports scope and scene errors through its receipt. */ });
+            }
             addEventLog(rt("awaitingConfirmation"), payload, payload);
             return;
         }
@@ -1273,6 +1294,21 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
                     } else if (payload.name === "canvas_export_image") {
                         const context = canvasTarget();
                         result = await exportCanvasImage(endpoint, token, context.snapshot, input as { nodeId: string; imageId?: string; threadId: string });
+                    } else if (payload.name === "canvas_director_scene" || payload.name === "canvas_director_orbit") {
+                        const context = canvasTarget();
+                        const nodeId = String(input.nodeId);
+                        if (!context.snapshot.nodes.some((node) => node.id === nodeId && node.type === "director-desk:studio")) throw new Error("当前画布中没有此导演台节点");
+                        if (!payload.directorSessionToken || directorSessionToken(nodeId, context.snapshot.projectId, payload.workspaceId) !== payload.directorSessionToken) throw new Error("导演台已关闭或切换，请重新读取场景");
+                        const { directorOrbit, readDirectorScene } = await import("@/director-studio/host/agent-bridge");
+                        canvasTarget();
+                        if (payload.name === "canvas_director_scene") result = await readDirectorScene(nodeId, context.snapshot.projectId, payload.workspaceId);
+                        else {
+                            result = await directorOrbit(nodeId, context.snapshot.projectId, payload.workspaceId, input as { targetObjectId: string; distance: number; height: number; count: number; apply?: boolean }, () => {
+                                canvasTarget();
+                                if (directorSessionToken(nodeId, context.snapshot.projectId, payload.workspaceId) !== payload.directorSessionToken) throw new Error("导演台已关闭或切换，请重新读取场景");
+                                mayHaveChanged = true;
+                            });
+                        }
                     } else {
                         result = canvasTarget().snapshot;
                     }
@@ -1304,6 +1340,16 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
         setAgentState({ pendingTool: null });
         await runToolCall(endpoint, token, tool);
     };
+    useEffect(() => {
+        const decide = (event: Event) => {
+            const { requestId, decision } = (event as CustomEvent<{ requestId: string; decision: "approve" | "reject" }>).detail;
+            if (pendingToolRef.current?.requestId !== requestId) return;
+            if (decision === "approve") void approvePendingTool();
+            else void rejectPendingTool();
+        };
+        window.addEventListener("canvas-director-tool-decision", decide);
+        return () => window.removeEventListener("canvas-director-tool-decision", decide);
+    });
 
     const decideApproval = async (approval: AgentPendingApproval, decision: "accept" | "acceptForSession" | "decline") => {
         const current = useAgentStore.getState();

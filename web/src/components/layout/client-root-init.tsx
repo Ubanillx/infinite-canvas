@@ -13,6 +13,8 @@ import { useAppLoadingStore } from "@/stores/use-app-loading-store";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useIsAdmin, useSessionStore } from "@/stores/use-session-store";
+import { copyCanvasAfterConflict } from "@/lib/canvas/canvas-conflict-copy";
+import { getActiveWorkspace } from "@/lib/workspace";
 
 export function ClientRootInit({ children }: { children: ReactNode }) {
     const { t } = useTranslation();
@@ -47,16 +49,21 @@ function ReadyClientRoot({ children }: { children: ReactNode }) {
     const saveError = useSyncExternalStore(subscribeServerConfigSaveStatus, getServerConfigSaveStatus).error;
     const preferenceSaveError = useSyncExternalStore(subscribeUserPreferencesSaveStatus, getUserPreferencesSaveStatus).error;
     const workspaceError = useSyncExternalStore(subscribeWorkspaceDataError, getWorkspaceDataError);
-    const [conflict, setConflict] = useState<{ label: string; forceRefresh: boolean } | null>(null);
+    const [conflict, setConflict] = useState<{ label: string; forceRefresh: boolean; domain?: WorkspaceDomain } | null>(null);
+    const [conflictOpen, setConflictOpen] = useState(false);
+    const [copying, setCopying] = useState(false);
+    const canSaveCopy = conflict?.domain === "canvas" && !conflict.forceRefresh && /^\/canvas\/[^/]+/.test(window.location.pathname) && getActiveWorkspace()?.role !== "viewer";
 
     usePromptSourceScheduler();
 
     useEffect(() => {
         const onConflict = (event: Event) => {
             const detail = (event as CustomEvent<{ domain?: WorkspaceDomain; workspaceId?: string; restoredAt?: string | null }>).detail;
-            const labels: Record<string, string> = { canvas: t("conflict.canvas"), "canvas-templates": t("conflict.canvasTemplates"), assets: t("conflict.assets"), "image-workbench": t("conflict.imageWorkbench"), "video-workbench": t("conflict.videoWorkbench"), "agent-sessions": t("conflict.agentSessions") };
+            if (detail?.workspaceId && detail.workspaceId !== getActiveWorkspace()?.id) return;
+            const labels: Record<WorkspaceDomain, string> = { canvas: t("conflict.canvas"), "canvas-templates": t("conflict.canvasTemplates"), assets: t("conflict.assets"), "image-workbench": t("conflict.imageWorkbench"), "video-workbench": t("conflict.videoWorkbench"), "create-workbench": t("conflict.createWorkbench"), "agent-sessions": t("conflict.agentSessions") };
             const loaded = detail?.domain ? getLoadedRestoredAt(detail.domain, detail.workspaceId) : null;
-            setConflict({ label: labels[detail?.domain || ""] || t("conflict.workspaceData"), forceRefresh: Boolean(detail?.restoredAt && detail.restoredAt !== loaded) });
+            setConflict({ label: (detail?.domain && labels[detail.domain]) || t("conflict.workspaceData"), forceRefresh: Boolean(detail?.restoredAt && detail.restoredAt !== loaded), domain: detail?.domain });
+            setConflictOpen(true);
         };
         window.addEventListener("infinite-canvas:workspace-conflict", onConflict);
         return () => window.removeEventListener("infinite-canvas:workspace-conflict", onConflict);
@@ -93,20 +100,28 @@ function ReadyClientRoot({ children }: { children: ReactNode }) {
         {saveError || preferenceSaveError || workspaceError ? <div className="fixed left-4 right-4 top-28 z-[900] flex flex-col gap-2 sm:left-1/2 sm:right-auto sm:top-20 sm:w-[28rem] sm:max-w-[calc(100vw-2rem)] sm:-translate-x-1/2">
             {saveError ? <Alert type="error" showIcon message={t("config.serverStorage.saveFailed")} description={saveError} action={<Button size="small" onClick={retryServerConfigSave}>{t("common.retry")}</Button>} /> : null}
             {preferenceSaveError ? <Alert type="error" showIcon message={t("config.personalPreferences.saveFailed")} description={preferenceSaveError} action={<Button size="small" onClick={retryUserPreferencesSave}>{t("common.retry")}</Button>} /> : null}
-            {workspaceError ? <Alert type="error" showIcon message={workspaceError.mode === "conflict" ? t("conflict.dataConflict") : t("conflict.dataUnsaved")} description={workspaceError.message} action={<Button size="small" onClick={retryWorkspaceData}>{workspaceError.mode === "conflict" ? t("conflict.refresh") : t("common.retry")}</Button>} /> : null}
+            {workspaceError ? <Alert type="error" showIcon message={workspaceError.mode === "conflict" ? t("conflict.dataConflict") : t("conflict.dataUnsaved")} description={workspaceError.message} action={<Button size="small" onClick={canSaveCopy ? () => setConflictOpen(true) : retryWorkspaceData}>{canSaveCopy ? t("conflict.resolve") : workspaceError.mode === "conflict" ? t("conflict.refresh") : t("common.retry")}</Button>} /> : null}
         </div> : null}
         <Modal
-            open={Boolean(conflict)}
+            open={Boolean(conflict) && conflictOpen}
             title={t("conflict.title")}
             okText={t("conflict.refreshAndLoad")}
             cancelText={t("conflict.keepLocal")}
-            closable={!conflict?.forceRefresh}
-            maskClosable={!conflict?.forceRefresh}
-            keyboard={!conflict?.forceRefresh}
-            cancelButtonProps={conflict?.forceRefresh ? { style: { display: "none" } } : undefined}
-            onOk={() => window.location.reload()}
-            onCancel={() => setConflict(null)}
-        >{conflict ? t("conflict.description", { name: conflict.label }) : null}</Modal>
+            closable={!conflict?.forceRefresh && !copying}
+            maskClosable={!conflict?.forceRefresh && !copying}
+            keyboard={!conflict?.forceRefresh && !copying}
+            confirmLoading={copying}
+            footer={(_, { OkBtn, CancelBtn }) => <>
+                {canSaveCopy ? <Button loading={copying} onClick={() => {
+                    setCopying(true);
+                    void copyCanvasAfterConflict().catch((error) => message.error(error instanceof Error ? error.message : t("conflict.copyFailed"))).finally(() => setCopying(false));
+                }}>{t("conflict.saveCopy")}</Button> : null}
+                <CancelBtn /><OkBtn />
+            </>}
+            cancelButtonProps={conflict?.forceRefresh ? { style: { display: "none" } } : { disabled: copying }}
+            onOk={() => { if (!copying) window.location.reload(); }}
+            onCancel={() => setConflictOpen(false)}
+        >{conflict ? <><p>{t("conflict.description", { name: conflict.label })}</p>{canSaveCopy && <p className="mt-2 text-xs text-muted-foreground">{t("conflict.copyScope")}</p>}</> : null}</Modal>
     </>;
 }
 

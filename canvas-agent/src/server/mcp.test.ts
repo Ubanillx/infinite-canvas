@@ -36,14 +36,20 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((item) => item.name).sort(), [...toolNames].sort());
     assert.equal(tools.find((item) => item.name === "prompts_get")?.annotations?.readOnlyHint, true);
+    assert.equal(tools.find((item) => item.name === "canvas_director_scene")?.annotations?.readOnlyHint, true);
+    assert.equal(tools.find((item) => item.name === "canvas_director_orbit")?.annotations?.readOnlyHint, false);
     assert.equal(tools.find((item) => item.name === "canvas_delete_folder")?.annotations?.destructiveHint, true);
     assert.ok(tools.find((item) => item.name === "assets_add")?.inputSchema.required?.includes("workspaceId"));
+    assert.ok(tools.find((item) => item.name === "canvas_director_orbit")?.inputSchema.required?.includes("targetObjectId"));
     for (const name of ["templates_list", "templates_get", "templates_create", "templates_update", "templates_delete", "templates_instantiate", "templates_insert", "templates_export", "templates_import", "media_get", "media_import", "generation_list_results", "generation_get_result", "generation_resume_task", "generation_get_status", "workbench_image_generate", "workbench_video_generate"]) {
         assert.ok(tools.find((item) => item.name === name)?.inputSchema.required?.includes("workspaceId"), `${name} must require workspaceId`);
     }
 
     const invalid = await client.callTool({ name: "canvas_create_project", arguments: { title: "Missing target" } });
     assert.equal(invalid.isError, true);
+    assert.equal(received.length, 0);
+    const invalidOrbit = await client.callTool({ name: "canvas_director_orbit", arguments: { nodeId: "desk", targetObjectId: "target", distance: -1, height: 1, count: 4, apply: true } });
+    assert.equal(invalidOrbit.isError, true);
     assert.equal(received.length, 0);
     const result = await client.callTool({ name: "canvas_create_project", arguments: { workspaceId: "workspace-a", title: "New" } });
     assert.deepEqual(result.structuredContent, { status: "committed", workspaceId: "workspace-a", revision: 9, id: "new-project" });
