@@ -1546,8 +1546,9 @@ function InfiniteCanvasPage() {
         [selectNodeByEvent],
     );
 
-    const handleNodeMouseDown = useCallback((event: ReactMouseEvent, nodeId: string) => {
+    const handleNodeMouseDown = useCallback((event: ReactMouseEvent | ReactPointerEvent, nodeId: string) => {
         event.stopPropagation();
+        if (event.button !== 0 || dragRef.current.isDraggingNode) return;
         // Capture already selected the node; this only starts dragging, with a fallback selection if capture did not run.
         const currentNodes = nodesRef.current;
         const nextSelected = pendingSelectionRef.current ?? selectNodeByEvent(event, nodeId).nextSelected;
@@ -1565,6 +1566,7 @@ function InfiniteCanvasPage() {
         dragRef.current = {
             isDraggingNode: true,
             hasMoved: false,
+            pointerId: "pointerId" in event ? event.pointerId : undefined,
             startX: event.clientX,
             startY: event.clientY,
             initialSelectedNodes,
@@ -1628,6 +1630,7 @@ function InfiniteCanvasPage() {
 
         dragRef.current.isDraggingNode = false;
         dragRef.current.hasMoved = false;
+        dragRef.current.pointerId = undefined;
         dragRef.current.initialSelectedNodes = new Map();
         dragRef.current.movedIds = new Set();
         if (selectedNodeIdsRef.current.size > 1) {
@@ -1658,13 +1661,16 @@ function InfiniteCanvasPage() {
         setMouseWorld(world);
     }), [getConnectionDropTarget, screenToCanvas]);
 
+    const moveDraggedNode = useCallback((event: MouseEvent) => {
+        const drag = dragRef.current;
+        if (Math.abs(event.clientX - drag.startX) > 3 || Math.abs(event.clientY - drag.startY) > 3) drag.hasMoved = true;
+        if (drag.hasMoved) nodeDragTask.schedule({ x: event.clientX, y: event.clientY });
+    }, [nodeDragTask]);
+
     const handleGlobalMouseMove = useCallback(
         (event: MouseEvent) => {
             if (dragRef.current.isDraggingNode) {
-                if (Math.abs(event.clientX - dragRef.current.startX) > 3 || Math.abs(event.clientY - dragRef.current.startY) > 3) {
-                    dragRef.current.hasMoved = true;
-                }
-                nodeDragTask.schedule({ x: event.clientX, y: event.clientY });
+                if (dragRef.current.pointerId == null) moveDraggedNode(event);
                 return;
             }
 
@@ -1672,7 +1678,7 @@ function InfiniteCanvasPage() {
                 connectionMoveTask.schedule({ x: event.clientX, y: event.clientY });
             }
         },
-        [connectionMoveTask, nodeDragTask],
+        [connectionMoveTask, moveDraggedNode],
     );
 
     const selectionMoveTask = useMemo(() => createFrameTask<Position>(
@@ -1701,13 +1707,17 @@ function InfiniteCanvasPage() {
     ), [screenToCanvas]);
 
     const handleGlobalPointerMove = useCallback((event: PointerEvent) => {
+        if (dragRef.current.pointerId === event.pointerId) {
+            moveDraggedNode(event);
+            return;
+        }
         if (!selectionBoxRef.current) return;
         if (event.buttons === 0) {
             selectionMoveTask.flush();
             selectionBoxRef.current = null;
             setSelectionBox(null);
         } else selectionMoveTask.schedule({ x: event.clientX, y: event.clientY });
-    }, [selectionMoveTask]);
+    }, [moveDraggedNode, selectionMoveTask]);
 
     const handleGlobalMouseUp = useCallback(
         (event: MouseEvent) => {
@@ -1762,7 +1772,7 @@ function InfiniteCanvasPage() {
         window.addEventListener("mousemove", handleGlobalMouseMove);
         window.addEventListener("mouseup", handleGlobalMouseUp);
         window.addEventListener("pointerup", handlePointerUp);
-        window.addEventListener("pointercancel", cancelNodeDrag);
+        window.addEventListener("pointercancel", handlePointerCancel);
         window.addEventListener("blur", cancelNodeDrag);
         window.addEventListener("pointermove", handleGlobalPointerMove);
         return () => {
@@ -1772,7 +1782,7 @@ function InfiniteCanvasPage() {
             window.removeEventListener("mousemove", handleGlobalMouseMove);
             window.removeEventListener("mouseup", handleGlobalMouseUp);
             window.removeEventListener("pointerup", handlePointerUp);
-            window.removeEventListener("pointercancel", cancelNodeDrag);
+            window.removeEventListener("pointercancel", handlePointerCancel);
             window.removeEventListener("blur", cancelNodeDrag);
             window.removeEventListener("pointermove", handleGlobalPointerMove);
         };
