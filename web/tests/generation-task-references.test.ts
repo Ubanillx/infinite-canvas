@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assertCanvasGenerationBinding, generationRequestHash, normalizeGenerationRequest, publicGenerationTask, type GenerationTaskRow } from "../src/server/generation-tasks";
+import { assertCanvasGenerationBinding, assertCreationGenerationBinding, generationRequestHash, normalizeGenerationRequest, publicGenerationTask, type GenerationTaskRow } from "../src/server/generation-tasks";
 
 test("task receipt restores stable typed input references without private object versions or URLs", () => {
     const references = [
@@ -36,6 +36,18 @@ test("canvas billing requires the committed node to carry exactly the request bi
     for (const badTarget of [{ ...target, projectId: "other" }, { ...target, nodeId: "other" }]) expect(() => assertCanvasGenerationBinding(payload, badTarget, "request")).toThrow("绑定已变化");
     expect(() => assertCanvasGenerationBinding(payload, target, "new-request")).toThrow("绑定已变化");
     expect(() => assertCanvasGenerationBinding(null, target, "request")).toThrow("绑定已变化");
+});
+
+test("creation submission requires the exact confirmed request and rejects retired drafts", () => {
+    const request = normalizeGenerationRequest({ kind: "image", requestId: "request", model: "mock", prompt: "test", settings: { count: 2 }, references: [] });
+    const entry = { id: "first-step", requestId: request.requestId, request };
+    const payload = (item: unknown) => ({ sessions: [{ id: "session", items: [item] }] });
+    expect(() => assertCreationGenerationBinding(payload(entry), "session", request)).not.toThrow();
+    expect(() => assertCreationGenerationBinding(payload(entry), "other", request)).toThrow("确认记录已变化");
+    expect(() => assertCreationGenerationBinding(payload(entry), "session", { ...request, prompt: "changed" })).toThrow("生成参数");
+    for (const fields of [{ draft: true }, { cancelled: true }, { submissionError: "参考媒体不存在" }]) {
+        expect(() => assertCreationGenerationBinding(payload({ ...entry, ...fields }), "session", request)).toThrow("确认记录已变化");
+    }
 });
 
 test("canvas image batches retain 15 slots while workbench batches retain 10", () => {

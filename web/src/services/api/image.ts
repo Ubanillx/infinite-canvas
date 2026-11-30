@@ -705,6 +705,12 @@ function parseGeminiImagePayload(payload: GeminiPayload) {
     return images;
 }
 
+export async function requestScriptImage(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: RequestOptions & { workspaceId: string; beforeRun: () => void }) {
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
+    if (!resolveRequestScript(requestConfig)) throw new Error("生成脚本已变化，请重新确认");
+    return references.length ? requestEditOnce(requestConfig, prompt, references, options) : requestGenerationOnce(requestConfig, prompt, options);
+}
+
 export async function requestGeneration(config: AiConfig, prompt: string, options?: RequestOptions) {
     try {
         return await withImageFailover(config, config.model || config.imageModel, options, (requestConfig) => requestGenerationOnce(requestConfig, prompt, options), browserImageAttempts(config));
@@ -763,12 +769,13 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     }
 }
 
-async function requestEditOnce(config: AiConfig, prompt: string, references: ReferenceImage[], options?: RequestOptions) {
+async function requestEditOnce(config: AiConfig, prompt: string, references: ReferenceImage[], options?: RequestOptions & { workspaceId?: string; beforeRun?: () => void }) {
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     const requestPrompt = buildImageReferencePromptText(prompt, references);
     const script = resolveRequestScript(config);
     if (script) {
-        const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
+        const refs = await Promise.all(references.map((image) => imageToDataUrl(image, options)));
+        options?.beforeRun?.();
         const quality = normalizeQuality(config.quality);
         const requestSize = resolveRequestSize(config.size);
         const background = normalizeBackground(config.background);

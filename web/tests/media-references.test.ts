@@ -27,6 +27,19 @@ test("assets and workbench logs protect image, video, audio and distinct cover r
     }
 });
 
+test("creation sessions retain both conversation and submitted task media references", () => {
+    const payload = { sessions: [{ id: "conversation", items: [
+        { id: "message", references: [{ storageKey: "image:input" }] },
+        { id: "request", request: { references: [{ storageKey: "audio-reference:input" }] } },
+    ] }] };
+    expect(extractMediaReferences("create-workbench", payload)).toEqual([
+        { storageKey: "image:input", ownerKind: "create-session", ownerId: "conversation", path: "/sessions/0/items/0/references/0/storageKey" },
+        { storageKey: "audio-reference:input", ownerKind: "create-session", ownerId: "conversation", path: "/sessions/0/items/1/request/references/0/storageKey" },
+    ]);
+    expect(extractMediaReferences("create-workbench", { sessions: [] })).toEqual([]);
+    expect(() => extractMediaReferences("create-workbench", { sessions: [{ id: "conversation" }] })).toThrow();
+});
+
 test("external URLs, data URLs, blob URLs, prose and template input placeholders are not objects", () => {
     const payload = canvas([node({ content: "blob:example", prompt: "Generate image:example", references: ["data:image/png;base64,AAAA", "https://example.com/image:foo", "template-input:node"] })]);
     expect(extractMediaReferences("canvas", payload)).toEqual([]);
