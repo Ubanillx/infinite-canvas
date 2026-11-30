@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, BookOpen, Bot, Download, Home, Images, LayoutDashboard, LayoutTemplate, Menu, PanelLeftClose, PanelLeftOpen, Plus, Redo2, RefreshCw, Save, Scan, Trash2, Undo2, Upload } from "lucide-react";
+import { ArrowLeft, BookOpen, Bot, Download, Home, Images, LayoutDashboard, LayoutTemplate, Menu, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Redo2, RefreshCw, Save, Scan, Trash2, Undo2, Upload } from "lucide-react";
 import { Button, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -39,6 +39,7 @@ export function CanvasTopBar({
     agentOpen,
     compactAgentStatus,
     onToggleAgent,
+    onOpenChannelAssistant,
 }: {
     title: string;
     titleDraft: string;
@@ -67,6 +68,7 @@ export function CanvasTopBar({
     agentOpen: boolean;
     compactAgentStatus: { connected: boolean; enabled: boolean; activity: string; engine: "codex" | "pi" };
     onToggleAgent: () => void;
+    onOpenChannelAssistant: () => void;
 }) {
     const colorTheme = useThemeStore((state) => state.theme);
     const { t } = useTranslation();
@@ -187,6 +189,11 @@ export function CanvasTopBar({
                     </Dropdown>
                     <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
+                    <Tooltip title={t("channelAssistant.title")}>
+                        <button type="button" className="grid size-8 place-items-center rounded-md transition hover:bg-black/5 focus-visible:outline-2 dark:hover:bg-white/10" aria-label={t("channelAssistant.title")} onClick={onOpenChannelAssistant}>
+                            <MessagesSquare className="size-4" />
+                        </button>
+                    </Tooltip>
                     <Button
                         type="text"
                         className="!h-10 !rounded-xl !px-3 !font-medium"

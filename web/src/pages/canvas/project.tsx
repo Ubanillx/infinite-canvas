@@ -74,7 +74,7 @@ import {
     getGenerationCount,
     getInputSummary,
     hasResumableVideoTask,
-    hydrateAssistantImages,
+    canvasMediaUrls,
     hydrateCanvasImages,
     isAudioFile,
     isGenerationCanceled,
@@ -86,6 +86,7 @@ import { getNodeDefinition, isBuiltinNodeType as isBuiltinType, useNodeRegistryV
 import { registerBuiltinNodes } from "@/components/canvas/nodes/builtin-nodes";
 import { CanvasPluginManagerModal } from "@/components/canvas/canvas-plugin-manager-modal";
 import { CanvasRefreshShell } from "@/components/canvas/canvas-refresh-shell";
+import { CanvasChannelAssistant } from "@/components/canvas/canvas-channel-assistant";
 import { CanvasTopBar } from "@/components/canvas/canvas-top-bar";
 import { CanvasCreateProjectDialog } from "@/components/canvas/canvas-create-project-dialog";
 import { CanvasTemplateInsertDialog } from "@/components/canvas/canvas-template-insert-dialog";
@@ -243,6 +244,7 @@ function InfiniteCanvasPage() {
     const dragRef = useRef<{
         isDraggingNode: boolean;
         hasMoved: boolean;
+        pointerId?: number;
         startX: number;
         startY: number;
         // Keyed by node id so drag frames look positions up in O(1) instead of scanning the array per node.
@@ -362,6 +364,24 @@ function InfiniteCanvasPage() {
     );
     const createHistoryEntryRef = useRef(createHistoryEntry);
     createHistoryEntryRef.current = createHistoryEntry;
+
+    useEffect(() => {
+        if (!projectLoaded) return;
+        const workspaceId = getActiveWorkspace()?.id;
+        let pendingCopy: ReturnType<typeof openProject> = null;
+        return registerCanvasConflictCopy(async () => {
+            const workspace = getActiveWorkspace();
+            const project = openProject(projectId);
+            if (!workspaceId || !workspace || workspace.id !== workspaceId || workspace.role === "viewer" || !project) throw new Error("当前画布或工作区不可写");
+            if (!pendingCopy) {
+                const now = new Date().toISOString();
+                pendingCopy = snapshotCanvasConflictCopy({ ...project, ...createHistoryEntryRef.current(), viewport: viewportRef.current }, nanoid(), now);
+            }
+            const copy = pendingCopy;
+            await saveCanvasConflictCopy(workspace.id, (latest) => addCanvasConflictCopy(latest, copy));
+            if (getActiveWorkspace()?.id === workspaceId && window.location.pathname === `/canvas/${encodeURIComponent(projectId)}`) window.location.assign(`/canvas/${encodeURIComponent(copy.id)}`);
+        });
+    }, [openProject, projectId, projectLoaded]);
 
     const cleanupCanvasFiles = useCallback(
         (extra?: unknown) => {
@@ -3621,7 +3641,9 @@ function InfiniteCanvasPage() {
         />
     ), [visibleToolbarNode, toolbarScale, nodeRegistryVersion, buildNodeToolbarItems, keepNodeToolbar, hideNodeToolbar, handleFontSizeChange, generateImageFromTextNode, handleUploadRequest, downloadNodeImage, saveNodeAsset, handleNodeViewImage, openImageReversePrompt, handleRetryNode, toggleNodeFreeResize, deleteNodes, ungroupSelection]);
 
-    const activeRenderNodePanel = dialogNodeId ? renderNodePanel : undefined;
+    const dialogNode = dialogNodeId ? nodeById.get(dialogNodeId) : undefined;
+    const fullscreenPluginNode = dialogNode && getNodeDefinition(dialogNode.type)?.panelPresentation === "fullscreen" ? dialogNode : undefined;
+    const activeRenderNodePanel = dialogNodeId && !fullscreenPluginNode ? renderNodePanel : undefined;
     const activeSelectNodeReference = referencePickerNodeId ? selectNodeReference : undefined;
     const draggedNodeIds = dragRef.current.movedIds;
     // Preserve unchanged JSX as well as component renders during single-node movement.
@@ -3642,7 +3664,7 @@ function InfiniteCanvasPage() {
                         isConnectionTarget={connectionTargetNodeId === node.id}
                         isConnecting={Boolean(connectingParams)}
                         referenceSelectionState={!referencePickerNodeId ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, resourceNodes) ? "disabled" : "available"}
-                        showPanel={!showSelectionToolbar && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel}
+                        showPanel={!showSelectionToolbar && !isNodeResizing && dialogNodeId === node.id && !selectionBox && !getNodeDefinition(node.type)?.hidePanel && getNodeDefinition(node.type)?.panelPresentation !== "fullscreen"}
                         groupChildCount={resourceNodesByGroup.get(node.id)?.length || 0}
                         isGroupDropTarget={dropTargetGroupId === node.id}
                         batchExpanded={expandedBatchNodeIds.has(node.id)}
@@ -3899,6 +3921,10 @@ function InfiniteCanvasPage() {
                 <input ref={imageInputRef} type="file" multiple accept="image/*,video/*,audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav" className="hidden" onChange={handleImageInputChange} />
 
                 {dialogs}
+                {fullscreenPluginNode && <FullscreenPluginPanel key={fullscreenPluginNode.id} node={fullscreenPluginNode} host={pluginHost} projectHost={pluginProjectHost} theme={theme} onClose={closePanel} />}
+                <Modal centered footer={null} open={channelAssistantOpen} onCancel={() => setChannelAssistantOpen(false)} title={t("channelAssistant.title")}>
+                    <CanvasChannelAssistant projectId={projectId} sessions={chatSessions} setSessions={setChatSessions} getCanvasCenter={getCanvasCenter} />
+                </Modal>
             </section>
         </main>
     );

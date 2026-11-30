@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-import { getWorkspaceDataError, saveWorkspaceData, waitForWorkspaceDataSave } from "../src/services/workspace-data";
+import { getWorkspaceDataError, readWorkspaceDataReceipt, saveWorkspaceData, waitForWorkspaceDataSave } from "../src/services/workspace-data";
 
 let originalFetch: typeof fetch;
 let originalWindow: PropertyDescriptor | undefined;
@@ -92,4 +92,41 @@ test("a queued write retains its initial workspace and successful receipt after 
     expect(await pending).toMatchObject({ workspaceId: id, revision: 1 });
     expect(await waiting).toMatchObject({ workspaceId: id, revision: 1 });
     expect(requests.map((item) => item.workspaceId)).toEqual([id, id]);
+});
+
+test("an exact readback advances the revision after a lost write response", async () => {
+    const id = workspace();
+    const attempted = { state: { projects: [{ id: "saved" }] } };
+    let committed = false;
+    onRequest = (method) => {
+        if (method === "GET") return Response.json({ payload: committed ? attempted : null, revision: Number(committed) });
+        if (committed) return response(2);
+        committed = true;
+        throw new TypeError("lost acknowledgement");
+    };
+    const firstWrite = saveWorkspaceData("canvas", attempted, { reconcileLostResponse: true });
+    const queuedWrite = saveWorkspaceData("canvas", { state: { projects: [{ id: "next" }] } });
+    expect(await firstWrite).toMatchObject({ workspaceId: id, revision: 1 });
+    expect((await queuedWrite).revision).toBe(2);
+    expect(getWorkspaceDataError()).toBeNull();
+    expect(requests.map((item) => item.method)).toEqual(["GET", "PUT", "GET", "PUT"]);
+    expect(requests.at(-1)?.body).toMatchObject({ revision: 1 });
+});
+
+test("a readback with other changes cannot silently advance the optimistic revision", async () => {
+    const id = workspace();
+    const attempted = { state: { projects: [{ id: "saved" }] } };
+    const payload = { state: { projects: [{ id: "saved" }, { id: "concurrent" }] } };
+    let committed = false;
+    onRequest = (method) => {
+        if (method === "GET") return Response.json({ payload: committed ? payload : null, revision: committed ? 2 : 0 });
+        committed = true;
+        throw new TypeError("lost acknowledgement");
+    };
+    await expect(saveWorkspaceData("canvas", attempted, { reconcileLostResponse: true })).rejects.toThrow("lost acknowledgement");
+    onRequest = (method) => method === "GET" ? Response.json({ payload, revision: 2 }) : Response.json({ payload, revision: 2, error: "冲突" }, { status: 409 });
+    expect((await readWorkspaceDataReceipt("canvas", id)).commit.revision).toBe(2);
+    expect(getWorkspaceDataError()?.mode).toBe("write");
+    await expect(saveWorkspaceData("canvas", attempted)).rejects.toThrow("冲突");
+    expect(requests.at(-1)?.body).toMatchObject({ revision: 0 });
 });

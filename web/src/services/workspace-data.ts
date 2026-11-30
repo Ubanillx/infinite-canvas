@@ -1,6 +1,6 @@
 import { getActiveWorkspace } from "@/lib/workspace";
 
-export type WorkspaceDomain = "canvas" | "canvas-templates" | "assets" | "image-workbench" | "video-workbench" | "agent-sessions";
+export type WorkspaceDomain = "canvas" | "canvas-templates" | "assets" | "image-workbench" | "video-workbench" | "create-workbench" | "agent-sessions";
 type StoredDomain<T> = { payload: T | null; revision: number; updatedAt: string | null; updatedBy: string | null; restoredAt?: string | null };
 type ConflictDetail = { domain: WorkspaceDomain; workspaceId: string; payload: unknown; revision: number; restoredAt?: string | null };
 export type WorkspaceDataCommit = { workspaceId: string; domain: WorkspaceDomain; revision: number; updatedAt: string | null };
@@ -42,6 +42,17 @@ export async function loadWorkspaceData<T>(domain: WorkspaceDomain, options: { r
     return workspaceId ? loadWorkspaceDataFor<T>(domain, workspaceId, options.reportError) : null;
 }
 
+/** Verify a commit without advancing the editor's optimistic revision. */
+export async function readWorkspaceDataReceipt<T>(domain: WorkspaceDomain, workspaceId: string, signal?: AbortSignal) {
+    if (getActiveWorkspace()?.id !== workspaceId) throw new Error("工作区已切换，无法核对保存结果");
+    const response = await fetch(`/api/data/${encodeURIComponent(domain)}`, { headers: { "x-infinite-canvas-workspace": workspaceId }, cache: "no-store", signal });
+    if (!response.ok) throw new Error("无法核对服务器保存结果");
+    const data = await response.json() as StoredDomain<T>;
+    signal?.throwIfAborted();
+    if (getActiveWorkspace()?.id !== workspaceId || !data || !Number.isSafeInteger(data.revision) || data.revision < 0) throw new Error("工作区保存回执无效");
+    return { payload: data.payload, restoredAt: data.restoredAt || null, commit: { workspaceId, domain, revision: data.revision, updatedAt: data.updatedAt } };
+}
+
 async function loadWorkspaceDataFor<T>(domain: WorkspaceDomain, workspaceId: string, reportError = true): Promise<T | null> {
     const key = `${workspaceId}:${domain}`;
     try {
@@ -58,7 +69,7 @@ async function loadWorkspaceDataFor<T>(domain: WorkspaceDomain, workspaceId: str
     }
 }
 
-export function saveWorkspaceData(domain: WorkspaceDomain, payload: unknown, options: { retryable?: boolean } = {}) {
+export function saveWorkspaceData(domain: WorkspaceDomain, payload: unknown, options: { retryable?: boolean; reconcileLostResponse?: boolean } = {}) {
     const workspace = getActiveWorkspace();
     if (!workspace) return Promise.reject(new Error("未选择工作区，数据未保存"));
     const workspaceId = workspace.id;
@@ -73,12 +84,33 @@ export function saveWorkspaceData(domain: WorkspaceDomain, payload: unknown, opt
             throw conflict;
         }
         if (!revisions.has(key)) await loadWorkspaceDataFor(domain, workspaceId);
-        const response = await fetch(`/api/data/${encodeURIComponent(domain)}`, {
-            method: "PUT",
-            headers: { "content-type": "application/json", "x-infinite-canvas-workspace": workspaceId },
-            body: JSON.stringify({ revision: revisions.get(key) || 0, payload }),
-        });
-        const data = await response.json().catch(() => ({})) as StoredDomain<unknown> & { error?: string };
+        const baseRevision = revisions.get(key) || 0;
+        const restoredAt = restoredAtByKey.get(key) || null;
+        const body = JSON.stringify({ revision: baseRevision, payload });
+        let response: Response;
+        let data: StoredDomain<unknown> & { error?: string };
+        try {
+            response = await fetch(`/api/data/${encodeURIComponent(domain)}`, {
+                method: "PUT",
+                headers: { "content-type": "application/json", "x-infinite-canvas-workspace": workspaceId },
+                body,
+            });
+            data = await response.json().catch(() => ({}));
+            if (response.ok && !Number.isSafeInteger(data?.revision)) throw new Error("工作区保存回执无效");
+        } catch (error) {
+            if (options.reconcileLostResponse) {
+                // Check the exact payload while this write still owns the queue.
+                const receipt = await readWorkspaceDataReceipt(domain, workspaceId).catch(() => null);
+                if (receipt && receipt.commit.revision > baseRevision && revisions.get(key) === baseRevision
+                    && receipt.restoredAt === restoredAt && (restoredAtByKey.get(key) || null) === restoredAt
+                    && JSON.stringify({ revision: baseRevision, payload: receipt.payload }) === body) {
+                    revisions.set(key, receipt.commit.revision);
+                    clearWorkspaceError(key);
+                    return receipt.commit;
+                }
+            }
+            throw error;
+        }
         if (response.status === 409) {
             revisions.set(key, data.revision);
             window.dispatchEvent(new CustomEvent<ConflictDetail>("infinite-canvas:workspace-conflict", { detail: { domain, workspaceId, payload: data.payload, revision: data.revision, restoredAt: data.restoredAt || null } }));
@@ -120,4 +152,27 @@ export function resetWorkspaceDataRevision(domain: WorkspaceDomain) {
 export function getLoadedRestoredAt(domain: WorkspaceDomain, workspaceId = getActiveWorkspace()?.id) {
     if (!workspaceId) return null;
     return restoredAtByKey.get(`${workspaceId}:${domain}`) ?? null;
+}
+
+export async function saveCanvasConflictCopy(workspaceId: string, createPayload: (latest: unknown) => { payload: unknown; alreadyExists: boolean }) {
+    const workspace = getActiveWorkspace();
+    const key = `${workspaceId}:canvas`;
+    if (!workspace || workspace.id !== workspaceId || workspace.role === "viewer" || errors.get(key)?.mode !== "conflict") throw new Error("工作区已切换或没有写入权限，无法另存画布");
+    await writes.get(key)?.catch(() => undefined);
+    const headers = { "x-infinite-canvas-workspace": workspaceId };
+    const read = await fetch("/api/data/canvas", { headers });
+    if (!read.ok) throw new Error("无法读取服务器画布，请重试");
+    const latest = await read.json() as StoredDomain<unknown>;
+    if (!Number.isSafeInteger(latest.revision) || latest.revision < 0) throw new Error("服务器画布版本无效");
+    if ((latest.restoredAt || null) !== (restoredAtByKey.get(key) || null)) throw new Error("工作区已恢复备份，请刷新后处理");
+    if (getActiveWorkspace()?.id !== workspaceId || getActiveWorkspace()?.role === "viewer") throw new Error("工作区已切换或没有写入权限，无法另存画布");
+    const copy = createPayload(latest.payload);
+    if (copy.alreadyExists) return;
+    const response = await fetch("/api/data/canvas", {
+        method: "PUT",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ revision: latest.revision, payload: copy.payload }),
+    });
+    if (response.status === 409) throw new Error("服务器画布再次发生变化，请重试另存");
+    if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { error?: string }).error || "另存画布失败");
 }

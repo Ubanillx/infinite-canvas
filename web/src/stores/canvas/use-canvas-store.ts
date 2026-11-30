@@ -79,12 +79,12 @@ function persistedState(state: CanvasStore): PersistedCanvasState {
 }
 
 /** 管理工具沿用画布写入队列，并等待服务端确认，跳过 UI 防抖等待。 */
-export function flushCanvasSave(workspaceId: string) {
+export function flushCanvasSave(workspaceId: string, options?: { reconcileLostResponse?: boolean }) {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     return enqueueCanvasWrite(async () => {
         if (getActiveWorkspace()?.id !== workspaceId || useCanvasStore.persist.getOptions().name !== workspaceStorageKey(CANVAS_STORE_KEY)) throw new Error("工作区已切换，画布未提交");
-        const commit = await saveWorkspaceData("canvas", { state: persistedState(useCanvasStore.getState()), version: 0 });
+        const commit = await saveWorkspaceData("canvas", { state: persistedState(useCanvasStore.getState()), version: 0 }, options);
         return commit;
     });
 }
@@ -136,7 +136,7 @@ const canvasStorage: PersistStorage<CanvasStore> = {
     removeItem: (name) => localForageStorage.removeItem(name),
 };
 
-function normalizeCanvasStorageValue(value: unknown): StorageValue<CanvasStore> | null {
+export function normalizeCanvasStorageValue(value: unknown): StorageValue<CanvasStore> | null {
     if (!isRecord(value) || (value.version !== undefined && value.version !== 0) || !isRecord(value.state) || !Array.isArray(value.state.projects)) return null;
     const deletedProjects = value.state.deletedProjects ?? [];
     if (!Array.isArray(deletedProjects) || deletedProjects.some((item) => !isRecord(item) || typeof item.id !== "string" || typeof item.deletedAt !== "string")) return null;
