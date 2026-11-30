@@ -1,15 +1,16 @@
-import { Button, Drawer, Input, Segmented, Select, Space } from "antd";
+import { App, Button, Drawer, Input, InputNumber, Segmented, Select, Space } from "antd";
 import { ListPlus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { defaultBaseUrlForApiFormat, guessCapability, normalizeChannelModels, type ApiCallFormat, type ChannelModel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { defaultBaseUrlForApiFormat, guessCapability, normalizeChannelModels, type ApiCallFormat, type ChannelModel, type ModelCapability, type ModelChannel, type TextToolProtocol } from "@/stores/use-config-store";
 import { ModelScriptEditor } from "./model-script-editor";
 import { ModelSelectModal } from "./model-select-modal";
 
 type ScriptTarget = { name: string; capability: ModelCapability; value: string };
 
 export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: boolean; channel: ModelChannel | null; onSave: (channel: ModelChannel) => void; onClose: () => void }) {
+    const { message } = App.useApp();
     const { t } = useTranslation();
     const [draft, setDraft] = useState<ModelChannel | null>(channel);
     const [apiKeyInput, setApiKeyInput] = useState("");
@@ -32,12 +33,19 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
 
     if (!draft) return null;
 
+    const textProtocolOptions: Array<{ label: string; value: TextToolProtocol }> = [
+        { label: "OpenAI Responses", value: "responses" },
+        { label: "Chat Completions", value: "chat-completions" },
+        { label: "Anthropic Messages", value: "anthropic" },
+    ];
+
     const patch = (value: Partial<ModelChannel>) => setDraft((current) => (current ? { ...current, ...value } : current));
     const setModels = (models: ChannelModel[]) => patch({ models });
 
     const changeApiFormat = (apiFormat: ApiCallFormat) => {
         const baseUrl = !draft.baseUrl.trim() || draft.baseUrl.trim() === defaultBaseUrlForApiFormat(draft.apiFormat) ? defaultBaseUrlForApiFormat(apiFormat) : draft.baseUrl;
-        patch({ apiFormat, baseUrl });
+        const resetProtocol = apiFormat === "gemini" || apiFormat === "custom";
+        patch({ apiFormat, baseUrl, ...(resetProtocol ? { textProtocol: "responses" } : {}) });
     };
 
     const applySelection = (names: string[]) => {
@@ -50,6 +58,14 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     const removeModel = (name: string) => setModels(draft.models.filter((model) => model.name !== name));
 
     const save = () => {
+        if (draft.textProtocol === "anthropic" && draft.models.some((model) => model.capability !== "text")) {
+            message.error(t("config.channelEditor.anthropicTextOnly"));
+            return;
+        }
+        if (draft.textProtocol === "anthropic" && (!Number.isSafeInteger(draft.textMaxTokens) || (draft.textMaxTokens || 0) < 1)) {
+            message.error(t("config.channelEditor.anthropicTokenRequired"));
+            return;
+        }
         onSave({ ...draft, name: draft.name.trim() || t("config.channels.unnamed"), models: normalizeChannelModels(draft.models) });
         onClose();
     };
@@ -98,6 +114,15 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
                     />
                     <span className="mt-1 block text-xs text-muted-foreground">{t("config.channelEditor.apiKeyWriteOnly")}</span>
                 </label>
+                {(draft.apiFormat === "openai" || draft.apiFormat === "ark") && <div className="block md:col-span-2">
+                    <span className="mb-1 block text-sm font-medium">{t("config.channelEditor.textProtocol")}</span>
+                    <Select className="w-full" aria-label={t("config.channelEditor.textProtocol")} value={draft.textProtocol || "responses"} options={textProtocolOptions} onChange={(textProtocol) => patch({ textProtocol })} />
+                    {draft.textProtocol === "anthropic" && <label className="mt-3 block">
+                        <span className="mb-1 block text-sm font-medium">{t("config.channelEditor.textMaxTokens")}</span>
+                        <InputNumber className="w-full" aria-label={t("config.channelEditor.textMaxTokens")} min={1} step={1} precision={0} value={draft.textMaxTokens} onChange={(value) => patch({ textMaxTokens: value ?? undefined })} />
+                        <span className="mt-1 block text-xs text-muted-foreground">{t("config.channelEditor.anthropicEndpointHint")}</span>
+                    </label>}
+                </div>}
             </div>
 
             <div className="mt-6 mb-3 flex flex-wrap items-center justify-between gap-2">

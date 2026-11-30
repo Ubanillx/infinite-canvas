@@ -96,7 +96,7 @@ export function AppConfigPanel({ showDoneButton = false, showTabs = true, showSa
                                             <div className="min-w-0 flex-1">
                                                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                                                     <span className="truncate text-sm font-semibold">{channel.name || t("config.channels.unnamed")}</span>
-                                                    <span className="text-xs text-muted-foreground">{apiFormatLabel(channel.apiFormat, t)} · {t("config.channels.modelCount", { count: channel.models.length })}</span>
+                                                    <span className="text-xs text-muted-foreground">{channel.textProtocol === "anthropic" ? "Anthropic Messages" : channel.textProtocol === "chat-completions" ? "Chat Completions" : apiFormatLabel(channel.apiFormat, t)} · {t("config.channels.modelCount", { count: channel.models.length })}</span>
                                                 </div>
                                                 <div className="mt-1 truncate text-xs text-muted-foreground">{channel.baseUrl || t("config.channels.missingUrl")}</div>
                                             </div>

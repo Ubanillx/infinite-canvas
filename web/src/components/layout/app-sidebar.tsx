@@ -4,7 +4,7 @@ import { ChevronsLeft } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
-import { adminConfigSection, configSections, navigationGroups, personalConfigSections } from "@/constant/navigation-tools";
+import { adminConfigSection, configSections, navigationGroups, personalConfigSections, statisticsConfigSection } from "@/constant/navigation-tools";
 import { cn } from "@/lib/utils";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { useIsAdmin } from "@/stores/use-session-store";
@@ -16,7 +16,7 @@ export function AppSidebar() {
     const { t } = useTranslation();
     const panelOpen = useAgentStore((state) => state.panelOpen);
     const isAdmin = useIsAdmin();
-    const settingsSections = isAdmin ? [...configSections, adminConfigSection] : personalConfigSections;
+    const settingsSections = isAdmin ? [...configSections, statisticsConfigSection, adminConfigSection] : personalConfigSections;
     const defaultSectionSlug = isAdmin ? "channels" : "preferences";
     const [collapsed, setCollapsed] = useState(() => typeof window !== "undefined" && window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1");
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readTextGenerationStream, submitAudio, textGenerationBody } from "../src/server/generation-text-audio-provider";
+import { readTextGenerationStream, submitAudio, submitText, textGenerationBody } from "../src/server/generation-text-audio-provider";
 import { downloadOutput, type ResolvedGenerationChannel } from "../src/server/generation-provider";
 import { normalizeGenerationRequest, publicGenerationTask, type GenerationTaskRow } from "../src/server/generation-tasks";
 
@@ -44,6 +44,39 @@ test("nonstream fallback requires successful terminal status and checkpoints sta
     expect(await readTextGenerationStream(Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "final" }] }] }), false, async (value) => { updates.push(value); })).toBe("final");
     expect(updates).toEqual(["final"]);
     await expect(readTextGenerationStream(Response.json({ output_text: "not certified" }), false, async () => undefined)).rejects.toThrow("完成凭据");
+});
+
+test("Chat Completions and Anthropic text nodes use their channel protocol and require completed streams", async () => {
+    const request = { kind: "text" as const, prompt: "Describe", settings: { systemPrompt: "System" }, references: [{ kind: "image" as const, bytes: Buffer.from("image"), mimeType: "image/png" }] };
+    expect(textGenerationBody({ ...channel, textProtocol: "chat-completions" }, request)).toMatchObject({ messages: [{ role: "system", content: "System" }, { role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url" }] }] });
+    const anthropic = { ...channel, textProtocol: "anthropic" as const, textMaxTokens: 1024 };
+    expect(textGenerationBody(anthropic, request)).toMatchObject({ system: "System", max_tokens: 1024, messages: [{ role: "user", content: [{ type: "text", text: "Describe" }, { type: "image", source: { media_type: "image/png" } }] }] });
+    expect(() => textGenerationBody({ ...anthropic, textMaxTokens: undefined }, request)).toThrow("最大输出 Token");
+
+    expect(await readTextGenerationStream(stream(event({ choices: [{ delta: { content: "Hello" } }] }) + event({ choices: [{ finish_reason: "stop" }] })), false, async () => undefined, "chat-completions")).toBe("Hello");
+    await expect(readTextGenerationStream(stream(event({ choices: [{ delta: { content: "partial" }, finish_reason: "length" }] })), false, async () => undefined, "chat-completions")).rejects.toThrow("未正常完成");
+    expect(await readTextGenerationStream(stream(event({ type: "content_block_delta", delta: { type: "text_delta", text: "Hello" } }) + event({ type: "message_delta", delta: { stop_reason: "end_turn" } }) + event({ type: "message_stop" })), false, async () => undefined, "anthropic")).toBe("Hello");
+    await expect(readTextGenerationStream(stream(event({ type: "content_block_delta", delta: { type: "text_delta", text: "partial" } }) + event({ type: "message_delta", delta: { stop_reason: "max_tokens" } }) + event({ type: "message_stop" })), false, async () => undefined, "anthropic")).rejects.toThrow("未正常完成");
+    await expect(readTextGenerationStream(stream(event({ type: "content_block_delta", delta: { type: "text_delta", text: "partial" } }) + event({ type: "message_stop" })), false, async () => undefined, "anthropic")).rejects.toThrow("中断");
+});
+
+test("durable Anthropic text uses native headers and the configured messages endpoint", async () => {
+    const original = globalThis.fetch;
+    let path = "";
+    let auth: Headers | null = null;
+    globalThis.fetch = (async (url, init) => {
+        path = String(url);
+        auth = new Headers(init?.headers);
+        return stream(event({ type: "content_block_delta", delta: { type: "text_delta", text: "Done" } }) + event({ type: "message_delta", delta: { stop_reason: "end_turn" } }) + event({ type: "message_stop" }));
+    }) as typeof fetch;
+    try {
+        const answer = await submitText({ ...channel, textProtocol: "anthropic", textMaxTokens: 512 }, { kind: "text", prompt: "Write", settings: {}, references: [] }, async () => undefined);
+        expect(answer).toBe("Done");
+        expect(path).toBe("https://fixture.invalid/v1/messages");
+        expect(auth?.get("x-api-key")).toBe("fixture");
+        expect(auth?.get("anthropic-version")).toBe("2023-06-01");
+        expect(auth?.has("authorization")).toBe(false);
+    } finally { globalThis.fetch = original; }
 });
 
 test("audio request preserves browser voice/format/speed/instructions and archive bytes", async () => {

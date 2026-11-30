@@ -1,14 +1,19 @@
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ServerResponse } from "node:http";
 
-export async function forwardAiResponse(upstream: Response, res: ServerResponse) {
+export async function forwardAiResponse(upstream: Response, res: ServerResponse, observe?: (chunk: Uint8Array) => void) {
     // fetch decodes compressed bodies; the upstream byte count is no longer valid.
     res.removeHeader("content-length");
     res.removeHeader("content-encoding");
     if (!upstream.body) { res.end(); return; }
     // Bun 1.3.13's fromWeb bridge leaks errors from interrupted response bodies.
-    await pipeline(Readable.from(upstream.body as unknown as AsyncIterable<Uint8Array>, { objectMode: false }), res);
+    const source = Readable.from(upstream.body as unknown as AsyncIterable<Uint8Array>, { objectMode: false });
+    if (!observe) return pipeline(source, res);
+    await pipeline(source, new Transform({ transform(chunk: Buffer, _encoding, callback) {
+        try { observe(chunk); } catch { /* Statistics must not affect the provider response. */ }
+        callback(null, chunk);
+    } }), res);
 }
 
 export function failAiResponse(res: ServerResponse) {

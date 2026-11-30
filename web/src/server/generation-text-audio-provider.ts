@@ -15,6 +15,15 @@ export function textGenerationBody(channel: ResolvedGenerationChannel, request: 
         contents: [{ role: "user", parts: [{ text: request.prompt }, ...images.map((ref) => ({ inlineData: { mimeType: ref.mimeType, data: ref.bytes.toString("base64") } }))] }],
         ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
     };
+    if (channel.textProtocol === "anthropic") {
+        if (!Number.isSafeInteger(channel.textMaxTokens) || (channel.textMaxTokens || 0) < 1) throw new Error("Anthropic 渠道需要配置最大输出 Token");
+        return { model: channel.model, max_tokens: channel.textMaxTokens, ...(systemPrompt ? { system: systemPrompt } : {}),
+            messages: [{ role: "user", content: [{ type: "text", text: request.prompt }, ...images.map((ref) => ({ type: "image", source: { type: "base64", media_type: ref.mimeType, data: ref.bytes.toString("base64") } }))] }], stream: true };
+    }
+    if (channel.textProtocol === "chat-completions") {
+        const content = images.length ? [{ type: "text", text: request.prompt }, ...images.map((ref) => ({ type: "image_url", image_url: { url: `data:${ref.mimeType};base64,${ref.bytes.toString("base64")}` } }))] : request.prompt;
+        return { model: channel.model, messages: [...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []), { role: "user", content }], stream: true };
+    }
     const content = images.length ? [{ type: "input_text", text: request.prompt }, ...images.map((ref) => ({ type: "input_image", image_url: `data:${ref.mimeType};base64,${ref.bytes.toString("base64")}` }))] : request.prompt;
     const effort = setting(request, "reasoningEffort");
     return { model: channel.model, input: [...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []), { role: "user", content }], ...(effort && effort !== "auto" ? { reasoning: { effort } } : {}), stream: true };
@@ -25,16 +34,18 @@ function responseText(value: any): string {
 }
 
 /** A durable checkpoint is awaited before consuming more data. EOF alone never establishes completion. */
-export async function readTextGenerationStream(response: Response, gemini: boolean, onDelta: (content: string) => Promise<void>) {
+export async function readTextGenerationStream(response: Response, gemini: boolean, onDelta: (content: string) => Promise<void>, protocol: "responses" | "chat-completions" | "anthropic" = "responses") {
     if (!response.ok) throw new Error(`文本供应商请求失败 (${response.status})`);
     if (!(response.headers.get("content-type") || "").includes("text/event-stream")) {
         const bytes = response.body ? await readGenerationBytes(response.body as unknown as AsyncIterable<Uint8Array>, GENERATION_JSON_LIMIT_BYTES, response.headers.get("content-length") || undefined) : Buffer.alloc(0);
         const payload = JSON.parse(bytes.toString("utf8"));
         if (payload.error || payload.promptFeedback?.blockReason) throw new Error("文本供应商返回错误");
         const candidate = payload.candidates?.[0];
-        const content = gemini ? (candidate.content?.parts || []).filter((part: any) => !part.thought).map((part: any) => part.text || "").join("") : responseText(payload);
+        const content = gemini ? (candidate?.content?.parts || []).filter((part: any) => !part.thought).map((part: any) => part.text || "").join("")
+            : protocol === "chat-completions" ? payload.choices?.[0]?.message?.content || ""
+            : protocol === "anthropic" ? (payload.content || []).filter((part: any) => part.type === "text").map((part: any) => part.text || "").join("") : responseText(payload);
         if (content) await onDelta(content);
-        if (gemini ? candidate?.finishReason !== "STOP" : payload.status !== "completed") throw new Error("文本结果没有完成凭据");
+        if (gemini ? candidate?.finishReason !== "STOP" : protocol === "chat-completions" ? payload.choices?.[0]?.finish_reason !== "stop" : protocol === "anthropic" ? payload.stop_reason !== "end_turn" : payload.status !== "completed") throw new Error("文本结果没有完成凭据");
         if (!content) throw new Error("文本供应商未返回内容");
         return content;
     }
@@ -43,6 +54,7 @@ export async function readTextGenerationStream(response: Response, gemini: boole
     const decoder = new TextDecoder();
     let content = "";
     let complete = false;
+    let anthropicEndTurn = false;
     let bytes = 0;
     const events: string[] = [];
     const parser = createParser({ onEvent: (event) => events.push(event.data) });
@@ -59,6 +71,21 @@ export async function readTextGenerationStream(response: Response, gemini: boole
                 if (candidate.finishReason !== "STOP") failed = true;
                 else complete = true;
             }
+        } else if (protocol === "chat-completions") {
+            const choice = event.choices?.[0];
+            next += typeof choice?.delta?.content === "string" ? choice.delta.content : "";
+            if (choice?.finish_reason) {
+                if (choice.finish_reason !== "stop") failed = true;
+                else complete = true;
+            }
+        } else if (protocol === "anthropic") {
+            if (event.type === "content_block_start" && event.content_block?.type === "text") next += event.content_block.text || "";
+            if (event.type === "content_block_delta" && event.delta?.type === "text_delta") next += event.delta.text || "";
+            if (event.type === "message_delta" && event.delta?.stop_reason) {
+                if (event.delta.stop_reason !== "end_turn") failed = true;
+                else anthropicEndTurn = true;
+            }
+            if (event.type === "message_stop") complete = true;
         } else {
             if (event.type === "response.output_text.delta") next += typeof event.delta === "string" ? event.delta : "";
             if (event.type === "response.completed") {
@@ -84,17 +111,20 @@ export async function readTextGenerationStream(response: Response, gemini: boole
         parser.feed(decoder.decode());
         parser.reset({ consume: true });
         for (const data of events.splice(0)) await block(data);
-        if (!complete || !content) throw new Error("文本响应中断，已保留收到的内容，请核对原请求");
+        if (!complete || protocol === "anthropic" && !anthropicEndTurn || !content) throw new Error("文本响应中断，已保留收到的内容，请核对原请求");
         return content;
     } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
 }
 
 export async function submitText(channel: ResolvedGenerationChannel, request: GenerationRequest, onDelta: (content: string) => Promise<void>, signal?: AbortSignal) {
     const gemini = channel.apiFormat === "gemini";
-    const url = target(channelValue(channel), gemini ? `models/${encodeURIComponent(channel.model.replace(/^models\//, ""))}:streamGenerateContent` : "responses");
+    const protocol = gemini ? "responses" : channel.textProtocol || "responses";
+    const path = gemini ? `models/${encodeURIComponent(channel.model.replace(/^models\//, ""))}:streamGenerateContent` : protocol === "anthropic" ? "messages" : protocol === "chat-completions" ? "chat/completions" : "responses";
+    const url = target(channelValue(channel), path);
     if (gemini) url.searchParams.set("alt", "sse");
-    const response = await fetch(url, { method: "POST", headers: { ...headers(channelValue(channel)), accept: "text/event-stream" }, body: JSON.stringify(textGenerationBody(channel, request)), redirect: "error", signal });
-    return readTextGenerationStream(response, gemini, onDelta);
+    const auth = protocol === "anthropic" ? { "x-api-key": channel.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" } : headers(channelValue(channel));
+    const response = await fetch(url, { method: "POST", headers: { ...auth, accept: "text/event-stream" }, body: JSON.stringify(textGenerationBody(channel, request)), redirect: "error", signal });
+    return readTextGenerationStream(response, gemini, onDelta, protocol);
 }
 
 export async function submitAudio(channel: ResolvedGenerationChannel, request: GenerationRequest, signal?: AbortSignal): Promise<OutputDescriptor> {

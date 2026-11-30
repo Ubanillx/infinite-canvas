@@ -1,4 +1,4 @@
-import { Cloud, Database, FileText, ImagePlus, Images, KeyRound, LayoutTemplate, Mail, Settings2, Shapes, SlidersHorizontal, Users, Video, Waypoints } from "lucide-react";
+import { ChartNoAxesCombined, Cloud, Database, FileText, ImagePlus, Images, KeyRound, LayoutTemplate, Mail, Settings2, Shapes, SlidersHorizontal, Sparkles, Users, Video, Waypoints } from "lucide-react";
 import type { ConfigTabKey } from "@/stores/use-config-store";
 
 export const configSections = [
@@ -13,6 +13,7 @@ export const configSections = [
 export const personalConfigSections = configSections.filter((section) => section.slug === "preferences");
 
 export const adminConfigSection = { slug: "admin", label: "config.tabs.admin", icon: Users } as const;
+export const statisticsConfigSection = { slug: "statistics", label: "config.tabs.statistics", icon: ChartNoAxesCombined } as const;
 
 export const navigationTools = [
     {

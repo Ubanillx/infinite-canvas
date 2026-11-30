@@ -9,6 +9,7 @@ import { Transform } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { forwardAiResponse, failAiResponse } from "./src/server/ai-response";
+import { collectProviderUsage, readModelStatistics, recordModelCall, type ModelCallStatistic } from "./src/server/model-statistics";
 import { openRemoteMedia, publicHttpsAddress, RemoteMediaError } from "./src/server/remote-media";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -46,7 +47,7 @@ const maxServerConfigBytes = 1024 * 1024;
 const aiProxyPath = "/api/ai";
 const maxAiRequestBytes = GENERATION_REQUEST_LIMIT_BYTES;
 const maxMediaBytes = GENERATION_MEDIA_LIMIT_BYTES;
-const protectedApiPaths = ["/api/auth", "/api/config", "/api/preferences", "/api/workspaces", "/api/admin", "/api/data", "/api/prompts", "/api/media", "/api/generation-tasks", "/api/prompt-source", "/api/remote-media", aiProxyPath, "/api/image-proxy", canvasAgentProxyPath];
+const protectedApiPaths = ["/api/auth", "/api/config", "/api/preferences", "/api/workspaces", "/api/admin", "/api/data", "/api/prompts", "/api/media", "/api/generation-tasks", "/api/model-statistics", "/api/prompt-source", "/api/remote-media", aiProxyPath, "/api/image-proxy", canvasAgentProxyPath];
 const allowedNetworks = (process.env.INFINITE_CANVAS_ALLOWED_NETWORKS || "127.0.0.1,::1,192.168.0.0/22,172.16.0.0/12")
     .split(",")
     .map((value) => value.trim())
@@ -1264,6 +1265,30 @@ function serverConfigStorage(): Plugin {
     };
 }
 
+function modelStatisticsAccess(): Plugin {
+    const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        const url = new URL(req.url || "/", "http://localhost");
+        if (url.pathname !== "/api/model-statistics") return next();
+        res.setHeader("Cache-Control", "no-store");
+        if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" });
+        const user = (req as AuthenticatedRequest).infiniteCanvasUser;
+        if (!user) return sendJson(res, 401, { error: "请先登录" });
+        if (!user?.isAdmin) return sendJson(res, 403, { error: "仅管理员可查看模型统计" });
+        try {
+            const workspace = await workspaceContext(req, url);
+            if (!workspace) return sendJson(res, 403, { error: "工作区不存在或无权访问" });
+            const from = url.searchParams.get("from") || "";
+            const to = url.searchParams.get("to") || "";
+            if (!/^\d{4}-\d\d-\d\dT/.test(from) || !/^\d{4}-\d\d-\d\dT/.test(to) || !Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(to)) || Date.parse(from) >= Date.parse(to)) return sendJson(res, 400, { error: "日期范围无效" });
+            return sendJson(res, 200, await readModelStatistics(workspace.id, from, to));
+        } catch (error) {
+            console.error("Model statistics read failed", error);
+            return sendJson(res, 500, { error: "模型统计读取失败" });
+        }
+    };
+    return { name: "model-statistics", configureServer(server) { server.middlewares.use(middleware); }, configurePreviewServer(server) { server.middlewares.use(middleware); } };
+}
+
 function aiProviderProxy(): Plugin {
     const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         const requestUrl = new URL(req.url || "/", "http://localhost");
@@ -1283,6 +1308,10 @@ function aiProviderProxy(): Plugin {
 
         const requestId = randomUUID();
         const started = Date.now();
+        const userId = (req as AuthenticatedRequest).infiniteCanvasUser?.id;
+        if (!userId) return sendJson(res, 401, { error: "请先登录" });
+        let call: Omit<ModelCallStatistic, "createdAt"> | undefined;
+        let usage: ReturnType<typeof collectProviderUsage> | undefined;
         const controller = new AbortController();
         const onClose = () => { if (!res.writableEnded) controller.abort(); };
         res.once("close", onClose);
@@ -1301,6 +1330,21 @@ function aiProviderProxy(): Plugin {
             if (!isAllowedAiProviderPath(channel.apiFormat, normalizedProviderPath)) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
             target.search = requestUrl.search;
             const body = req.method === "GET" || req.method === "DELETE" ? undefined : await readRequestBuffer(req, maxAiRequestBytes, "AI request is too large");
+            if (req.method === "POST") {
+                let fields: Record<string, unknown> = {};
+                if (typeof req.headers["content-type"] === "string" && req.headers["content-type"].includes("application/json") && body) {
+                    try { fields = asRecord(JSON.parse(body.toString("utf8"))) || {}; } catch { /* Provider validates the request. */ }
+                }
+                const modalities = asRecord(fields.generationConfig)?.responseModalities;
+                const kind = normalizedProviderPath.startsWith("/images/") || Array.isArray(modalities) && modalities.includes("IMAGE") ? "image"
+                    : normalizedProviderPath.startsWith("/video") || normalizedProviderPath.startsWith("/contents/generations/tasks") || normalizedProviderPath.includes(":predictLongRunning") ? "video"
+                    : normalizedProviderPath.startsWith("/audio/") ? "audio" : "text";
+                const pathModel = /\/models\/([^/:]+):/.exec(normalizedProviderPath)?.[1];
+                const requestedModel = typeof fields.model === "string" ? fields.model : pathModel;
+                const configuredModels = Array.isArray(channel.models) ? channel.models.map(asRecord) : [];
+                const model = requestedModel && configuredModels.some((item) => item?.name === requestedModel) ? requestedModel : "";
+                call = { id: requestId, channelId, model, kind, status: "uncertain", elapsedMs: 0, inputTokens: null, outputTokens: null };
+            }
             const headers = new Headers();
             const contentType = req.headers["content-type"];
             if (typeof contentType === "string") headers.set("content-type", contentType);
@@ -1309,8 +1353,13 @@ function aiProviderProxy(): Plugin {
             const upstream = await fetch(target, { method: req.method, headers, body, redirect: "error", signal: controller.signal });
             res.statusCode = upstream.status;
             copyProxyHeaders(upstream.headers, res);
+            if (call) {
+                call.status = upstream.ok ? "success" : "failed";
+                const responseType = upstream.headers.get("content-type") || "";
+                if (call.kind === "text" && (responseType.includes("json") || responseType.includes("text/event-stream"))) usage = collectProviderUsage(responseType);
+            }
             if (!upstream.body) return res.end();
-            await forwardAiResponse(upstream, res);
+            await forwardAiResponse(upstream, res, usage?.observe);
             return;
         } catch (error) {
             if (error instanceof RequestBodyError) return sendJson(res, error.status, { error: error.message });
@@ -1319,6 +1368,11 @@ function aiProviderProxy(): Plugin {
             return failAiResponse(res);
         } finally {
             res.off("close", onClose);
+            if (call) {
+                const tokens = usage?.result();
+                await recordModelCall({ ...call, status: tokens?.failed ? "failed" : res.writableFinished && (!tokens || tokens.terminal || call.status === "failed") ? call.status : "uncertain", elapsedMs: Date.now() - started, inputTokens: tokens?.inputTokens ?? null, outputTokens: tokens?.outputTokens ?? null }, userId)
+                    .catch((error) => console.error("Model statistics write failed", { requestId, error }));
+            }
         }
     };
     return {

@@ -1,6 +1,8 @@
 import axios from "axios";
 
+import i18n from "@/i18n";
 import { aiHeaders, apiMessage as apiText, delay, readApiErrorMessage, readStatusError } from "./shared";
+import { requestAnthropicTools, requestChatTools } from "./text-tool-protocols";
 import { buildAiRequestUrl, encodeChannelModel, modelOptionName, resolveModelChannel, resolveModelRequestConfig, resolveModelScript, withLocalProxy, type AiConfig, type ModelChannel } from "@/stores/use-config-store";
 import { notifyImageRetry } from "@/lib/image-retry-notice";
 import { normalizePluginImages, runModelPlugin } from "./model-plugin";
@@ -23,12 +25,12 @@ type ResponseToolCall = {
     thoughtSignature?: string;
 };
 
-type ResponseInputMessage =
+export type ResponseInputMessage =
     | AiTextMessage
     | { type: "function_call"; call_id: string; name: string; arguments: string; thoughtSignature?: string }
     | { role: "tool"; tool_call_id: string; content: string };
 
-type ResponseFunctionTool = {
+export type ResponseFunctionTool = {
     type: "function";
     function: {
         name: string;
@@ -488,7 +490,7 @@ async function requestStreamingResponse(config: AiConfig, body: Record<string, u
         signal: options?.signal,
     });
     if (!response.ok) throw new Error(await readFetchError(response, apiText("requestFailed")));
-    if (!response.body) {
+    if (!response.body || response.headers.get("content-type")?.includes("application/json")) {
         const payload = (await response.json()) as ResponseApiPayload;
         validateResponsePayload(payload);
         return parseToolResponse(payload);
@@ -595,7 +597,7 @@ async function requestGeminiStreamingResponse(config: AiConfig, body: Record<str
         signal: options?.signal,
     });
     if (!response.ok) throw new Error(await readFetchError(response, apiText("requestFailed")));
-    if (!response.body) {
+    if (!response.body || response.headers.get("content-type")?.includes("application/json")) {
         const payload = (await response.json()) as GeminiPayload;
         return parseGeminiToolResponse(payload);
     }
@@ -836,6 +838,27 @@ async function requestEditOnce(config: AiConfig, prompt: string, references: Ref
     return parseImagePayload(response.data);
 }
 
+export async function requestTextTools(config: AiConfig, messages: ResponseInputMessage[], tools: ResponseFunctionTool[], options?: { signal?: AbortSignal; onDelta?: (text: string) => void }) {
+    const model = config.model || config.textModel;
+    if (resolveModelScript(config, model)) throw new Error(i18n.t("channelAssistant.textToolsUnsupported"));
+    const requestConfig = resolveModelRequestConfig(config, model);
+    if (requestConfig.apiFormat === "gemini") {
+        return requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages, toGeminiToolOptions(tools, "auto")), options?.onDelta, options);
+    }
+    if (requestConfig.textProtocol === "chat-completions") {
+        return requestChatTools(requestConfig, withSystemMessage(requestConfig, messages), tools, options?.onDelta, options?.signal);
+    }
+    if (requestConfig.textProtocol === "anthropic") {
+        return requestAnthropicTools(requestConfig, withSystemMessage(requestConfig, messages), tools, options?.onDelta, options?.signal);
+    }
+    return requestStreamingResponse(requestConfig, {
+        model: requestConfig.model,
+        input: toResponseInput(withSystemMessage(requestConfig, messages)),
+        ...(tools.length ? { tools: tools.map(toResponseTool), tool_choice: "auto" } : {}),
+        ...(requestConfig.reasoningEffort === "auto" ? {} : { reasoning: { effort: requestConfig.reasoningEffort } }),
+    }, options?.onDelta, options);
+}
+
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
     const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
     const script = resolveModelScript(config, config.model || config.textModel);
@@ -857,6 +880,11 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
         }
     }
     try {
+        if (requestConfig.apiFormat !== "gemini" && requestConfig.textProtocol !== "responses") {
+            const answer = (await requestTextTools(config, messages, [], { signal: options?.signal, onDelta })).content || apiText("noContent");
+            if (answer === apiText("noContent")) onDelta(answer);
+            return answer;
+        }
         if (requestConfig.apiFormat === "gemini") {
             const answer = (await requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages), onDelta, options)).content || apiText("noContent");
             if (answer === apiText("noContent")) onDelta(answer);

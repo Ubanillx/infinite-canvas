@@ -9,6 +9,8 @@ export type GenerationChannel = {
     apiKey: string;
     apiFormat: "openai" | "gemini" | "ark" | "custom";
     model: string;
+    textProtocol?: "responses" | "chat-completions" | "anthropic";
+    textMaxTokens?: number;
     script?: string;
 };
 export type ResolvedGenerationChannel = Omit<GenerationChannel, "channelId"> & { id: string };

@@ -39,6 +39,13 @@ const configured = (apiFormat: "openai" | "gemini" | "ark" | "custom", capabilit
     channels: [{ id: "managed", name: "Managed", apiFormat, baseUrl: "https://provider.example", apiKey: "", hasApiKey: true, models: [{ name: "model", capability }] }],
 });
 
+test("a cancelled model script cannot enter the user-authored body", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const script = "throw new Error('The model script body ran');";
+    await expect(runModelPlugin({ capability: "image", script, config: configured("openai", "image"), signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+});
+
 test("Gemini create and polling use the authenticated channel instead of a local proxy", async () => {
     response = { name: "models/model/operations/task" };
     const task = await createVideoGenerationTask(configured("gemini"), "prompt");

@@ -5,6 +5,7 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 
 export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom";
+export type TextToolProtocol = "responses" | "chat-completions" | "anthropic";
 export type ModelCapability = "image" | "video" | "text" | "audio";
 export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh";
 
@@ -21,6 +22,8 @@ export type ModelChannel = {
     apiKey: string;
     hasApiKey?: boolean;
     apiFormat: ApiCallFormat;
+    textProtocol?: TextToolProtocol;
+    textMaxTokens?: number;
     models: ChannelModel[];
 };
 
@@ -29,6 +32,8 @@ export type AiConfig = {
     baseUrl: string;
     apiKey: string;
     apiFormat: ApiCallFormat;
+    textProtocol?: TextToolProtocol;
+    textMaxTokens?: number;
     channels: ModelChannel[];
     model: string;
     imageModel: string;
@@ -270,6 +275,10 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
         apiKey: channel?.apiKey || "",
         hasApiKey: channel?.hasApiKey || Boolean(channel?.apiKey),
         apiFormat,
+        textProtocol: apiFormat === "openai" || apiFormat === "ark"
+            ? channel?.textProtocol === "chat-completions" || channel?.textProtocol === "anthropic" ? channel.textProtocol : "responses"
+            : "responses",
+        textMaxTokens: channel?.textMaxTokens,
         models: normalizeChannelModels(channel?.models),
     };
 }
@@ -404,6 +413,8 @@ export function resolveModelRequestConfig(config: AiConfig, value: string) {
         apiKey: channel.apiKey,
         hasApiKey: channel.hasApiKey || Boolean(channel.apiKey),
         apiFormat: channel.apiFormat,
+        textProtocol: channel.textProtocol || "responses",
+        textMaxTokens: channel.textMaxTokens,
     };
 }
 
