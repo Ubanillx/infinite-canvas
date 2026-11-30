@@ -10,7 +10,7 @@ import type { BackupGenerationTask, BackupTaskMedia } from "./generation-task-ba
 import { normalizeCanvasTarget } from "./generation-tasks";
 import { extractMediaReferences, replaceDomainMediaReferences } from "./media-references";
 import { deleteMediaObject, mediaObjectKey, putMediaStream } from "./object-storage";
-import { assertBackupTaskActive, BACKUP_DOMAIN_KEYS, beginBackupTask, createSafetySnapshot, finishBackupTask, objectFilePath, readBackupManifest, readBackupSettings, readWebdavBuffer, setBackupProgress, settleBackupTaskFailure, snapshotFilePath, SystemBackupError, type ManifestFileRef, type ManifestMedia, type ManifestPrompt, type ManifestPromptImage, type SnapshotSource, type WorkspaceManifest } from "./system-backup";
+import { assertBackupTaskActive, BACKUP_DOMAIN_KEYS, beginBackupTask, createSafetySnapshot, EMPTY_DOMAIN_PAYLOADS, finishBackupTask, objectFilePath, readBackupManifest, readBackupSettings, readWebdavBuffer, setBackupProgress, settleBackupTaskFailure, snapshotFilePath, SystemBackupError, type ManifestFileRef, type ManifestMedia, type ManifestPrompt, type ManifestPromptImage, type SnapshotSource, type WorkspaceManifest } from "./system-backup";
 import { getWebdavStream, readServerWebdavConfig, webdavPathSegments } from "./webdav-client";
 
 const MEDIA_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -101,6 +101,11 @@ async function loadDomains(config: ReturnType<typeof readServerWebdavConfig>, so
     const domains = new Map<string, LoadedDomain>();
     for (const domain of BACKUP_DOMAIN_KEYS) {
         const domainEntry = entry.domains[domain];
+        if (!domainEntry && domain === "create-workbench") {
+            // Snapshots made before the conversation workbench have no history for it.
+            domains.set(domain, { payload: JSON.stringify(EMPTY_DOMAIN_PAYLOADS[domain]), refs: [], revision: 0 });
+            continue;
+        }
         if (!domainEntry) throw new SystemBackupError(`备份缺少数据域 ${domain}`);
         const expectedPath = `workspaces/${entry.id}/data/${domain}.json`;
         const file = await readCheckedFile(config, snapshotFilePath(source, snapshotId, expectedPath), domainEntry.file, expectedPath);
@@ -173,7 +178,8 @@ function validateRestoreData(workspaceId: string, domains: Map<string, LoadedDom
             || !["image", "video", "text", "audio"].includes(task.kind) || !["queued", "running", "succeeded", "partial", "failed", "needs_attention"].includes(task.status)
             || !task.request_snapshot || !Array.isArray(task.request_snapshot.references) || !Array.isArray(task.outputs) || !Array.isArray(task.submissions)
             || !task.provider_snapshot || typeof task.provider_snapshot.baseUrl !== "string" || "apiKey" in task.provider_snapshot || "script" in task.provider_snapshot
-            || "raw_result" in task || "worker_id" in task) throw new SystemBackupError("生成任务清单格式无效");
+            || "raw_result" in task || "worker_id" in task || "script_claim_hash" in task || "script_claimed_by" in task || "script_claimed_at" in task
+            || task.script_digest != null && (typeof task.script_digest !== "string" || !/^[a-f0-9]{64}$/.test(task.script_digest))) throw new SystemBackupError("生成任务清单格式无效");
         if (task.request_snapshot.canvasTarget !== undefined) {
             try {
                 const target = normalizeCanvasTarget(task.request_snapshot.canvasTarget);
@@ -347,6 +353,7 @@ async function commitRestore(workspaceId: string, domains: Map<string, LoadedDom
             item.id, workspaceId, actor, item.request_id, item.request_hash, item.kind, JSON.stringify({ ...item.request_snapshot, references }),
             JSON.stringify(item.provider_snapshot), status, item.upstream ? JSON.stringify(item.upstream) : null,
             JSON.stringify(item.submissions), JSON.stringify(item.outputs), errorCode, item.poll_count, item.nextPollAt, revision, item.hidden, item.createdAt);
+            if (item.script_digest) await execute(tx, "UPDATE generation_tasks SET script_digest = $3, status = CASE WHEN status IN ('succeeded','partial','failed') THEN status ELSE 'needs_attention' END, error_code = CASE WHEN status IN ('succeeded','partial','failed') THEN error_code ELSE 'script_claimed' END WHERE id = $1 AND workspace_id = $2", item.id, workspaceId, item.script_digest);
         }
 
         await execute(tx, "DELETE FROM media_references WHERE workspace_id = $1 AND source_domain <> 'generation-tasks'", workspaceId);

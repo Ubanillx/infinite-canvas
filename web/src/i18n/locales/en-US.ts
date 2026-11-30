@@ -312,6 +312,7 @@ export default {
         assets: "Asset library",
         imageWorkbench: "Image history",
         videoWorkbench: "Video history",
+        createWorkbench: "Creative conversations",
         agentSessions: "Agent sessions",
         workspaceData: "Workspace data",
         readFailed: "Could not read workspace data from the server",
@@ -615,6 +616,7 @@ export default {
         },
     },
     navigation: {
+        create: "Create with AI",
         canvas: "My Canvases",
         image: "Image Studio",
         video: "Video Studio",

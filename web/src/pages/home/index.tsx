@@ -28,6 +28,9 @@ export default function IndexPage() {
                         <button className="home-action-primary" type="button" onClick={() => navigate(`/${primaryTool.slug}`)}>
                             {t("home.start")} <ArrowRight size={18} strokeWidth={1.8} />
                         </button>
+                        <button className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-offset-2" type="button" onClick={() => navigate("/create")}>
+                            <Sparkles className="size-4" /> {t("navigation.create")}
+                        </button>
                     </div>
                 </div>
 

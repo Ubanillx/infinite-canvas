@@ -20,6 +20,7 @@ export const navigationTools = [
         slug: "canvas",
         icon: Shapes,
     },
+    { slug: "create", icon: Sparkles },
     {
         slug: "image",
         icon: ImagePlus,
@@ -49,7 +50,7 @@ export const navigationTools = [
 export type NavigationToolSlug = (typeof navigationTools)[number]["slug"];
 
 export const navigationGroups = [
-    { key: "create", tools: navigationTools.slice(0, 3) },
-    { key: "resources", tools: navigationTools.slice(3, 6) },
-    { key: "settings", tools: navigationTools.slice(6) },
+    { key: "create", tools: navigationTools.slice(0, 4) },
+    { key: "resources", tools: navigationTools.slice(4, 7) },
+    { key: "settings", tools: navigationTools.slice(7) },
 ] as const;

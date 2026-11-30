@@ -3,7 +3,7 @@ import { execute, getPool, isoNow, queryMany, type SqlExecutor, withTransaction 
 import { headMediaObject, isMissingObject, listWorkspaceMediaObjects, mediaObjectKey } from "./object-storage";
 import { parseAgentAttachmentManifest } from "../lib/agent/agent-attachment-contract";
 
-export const MEDIA_REFERENCE_DOMAINS = ["canvas", "canvas-templates", "assets", "image-workbench", "video-workbench", "agent-sessions"] as const;
+export const MEDIA_REFERENCE_DOMAINS = ["canvas", "canvas-templates", "assets", "image-workbench", "video-workbench", "create-workbench", "agent-sessions"] as const;
 export type MediaReferenceDomain = (typeof MEDIA_REFERENCE_DOMAINS)[number];
 export const MEDIA_REFERENCE_PARSER_VERSION = 3;
 const storageKeyPattern = /^[a-z][a-z0-9-]*:[A-Za-z0-9_-]+$/;
@@ -57,6 +57,9 @@ export function extractMediaReferences(domain: string, payload: unknown): MediaR
         case "image-workbench": case "video-workbench":
             requireShape(payload.version === undefined, domain);
             entries = payload.logs; path = "/logs"; kind = domain === "image-workbench" ? "image-log" : "video-log"; break;
+        case "create-workbench":
+            requireShape(payload.version === undefined, domain);
+            entries = payload.sessions; path = "/sessions"; kind = "create-session"; break;
         case "generation-tasks":
             entries = payload.tasks; path = "/tasks"; kind = "generation-task"; break;
         default: {
@@ -75,6 +78,7 @@ export function extractMediaReferences(domain: string, payload: unknown): MediaR
         const entryPath = `${path}/${index}`;
         requireShape(record(entry) && typeof entry.id === "string" && entry.id && !ids.has(entry.id), `${domain}${entryPath}`);
         ids.add(entry.id);
+        if (domain === "create-workbench") requireShape(Array.isArray(entry.items), `${domain}${entryPath}/items`);
         if (domain === "canvas" || domain === "canvas-templates") {
             const graph = domain === "canvas" ? entry : entry.content;
             requireShape(record(graph) && Array.isArray(graph.nodes) && Array.isArray(graph.connections), `${domain}${entryPath}/nodes`);

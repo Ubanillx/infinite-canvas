@@ -312,6 +312,7 @@ export default {
         assets: "素材库",
         imageWorkbench: "生图记录",
         videoWorkbench: "视频记录",
+        createWorkbench: "创作对话",
         agentSessions: "Agent 会话",
         workspaceData: "工作区数据",
         readFailed: "无法读取服务器工作区数据",
@@ -616,6 +617,7 @@ export default {
     },
     navigation: {
         canvas: "我的画布",
+        create: "对话创作",
         image: "生图工作台",
         video: "视频工作台",
         prompts: "提示词库",

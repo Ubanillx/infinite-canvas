@@ -7,6 +7,7 @@ import { GENERATION_IMAGE_LIMIT, GENERATION_MEDIA_LIMIT_BYTES, readGenerationByt
 import { submitImage, submitVideo, pollVideo, downloadOutput, providerFailureKind, type ProviderFailureKind, type ResolvedGenerationChannel, type OutputDescriptor, type UpstreamVideoTask, type GenerationRequest } from "./generation-provider";
 import { submitText, submitAudio } from "./generation-text-audio-provider";
 import type { CreateGenerationTask, GenerationTask, GenerationTaskCanvasTarget, GenerationTaskFilter, GenerationTaskKind, GenerationTaskOutput, GenerationTaskStatus } from "../types/generation-task";
+import { SCRIPT_CONFIRMATION_CHANGED } from "../types/generation-task";
 
 // Reuse the existing video polling cadence/window and existing media-upload size boundary.
 export const GENERATION_POLL_MS = 2500;
@@ -25,16 +26,18 @@ export type GenerationTaskRow = {
     request_snapshot: Snapshot; provider_snapshot: ProviderSnapshot; status: GenerationTaskStatus; upstream: UpstreamVideoTask | null;
     raw_result: OutputDescriptor[] | null; outputs: GenerationTaskOutput[]; error_code: string | null; poll_count: number;
     submissions: ImageSubmission[];
+    script_digest: string | null; script_claim_hash: string | null; script_claimed_by: string | null; script_claimed_at: Date | null;
     next_poll_at: Date | null; worker_id: string | null; revision: number; hidden: boolean; created_at: Date; updated_at: Date;
 };
 export type GenerationTaskOptions = {
     resolveChannel: (model: string, kind: GenerationTaskKind, snapshot?: ProviderSnapshot) => Promise<ResolvedGenerationChannel>;
     resolveChannels?: (model: string, kind: GenerationTaskKind, snapshot?: ProviderSnapshot) => Promise<ResolvedGenerationChannel[]>;
+    resolveScriptChannel?: (model: string, kind: GenerationTaskKind) => Promise<ResolvedGenerationChannel>;
     retryDelaysMs?: number[];
     provider?: { submitImage: typeof submitImage; submitVideo: typeof submitVideo; pollVideo: typeof pollVideo; downloadOutput: typeof downloadOutput; submitText?: typeof submitText; submitAudio?: typeof submitAudio };
 };
 export class GenerationTaskError extends Error {
-    constructor(message: string, public status = 400) { super(message); }
+    constructor(message: string, public status = 400, public code?: string) { super(message); }
 }
 const messages: Record<string, string> = {
     submission_uncertain: "供应商提交结果不确定，请核对原请求；不会自动重复生成",
@@ -44,6 +47,7 @@ const messages: Record<string, string> = {
     provider_failed: "供应商报告生成失败",
     permission_revoked: "提交前工作区写权限已撤销",
     configuration_changed: "原渠道配置不可用或已变化，请恢复原配置后核对任务",
+    script_claimed: "浏览器脚本任务已登记，请核对原执行结果；不会自动重复生成",
 };
 const activeStatuses = ["queued", "submitting", "running", "archiving"];
 const retryDelays = (options: GenerationTaskOptions) => options.retryDelaysMs?.length ? options.retryDelaysMs : IMAGE_RETRY_DELAYS_MS;
@@ -122,6 +126,13 @@ function canonical(value: unknown): string {
 }
 export function generationRequestHash(input: CreateGenerationTask) { return createHash("sha256").update(canonical(input)).digest("hex"); }
 
+export function assertCreationGenerationBinding(payload: unknown, sessionId: string, input: CreateGenerationTask) {
+    const session = object(payload) && Array.isArray(payload.sessions) ? payload.sessions.find((item) => object(item) && item.id === sessionId) : null;
+    const entry = object(session) && Array.isArray(session.items) ? session.items.find((item) => object(item) && item.requestId === input.requestId) : null;
+    if (!object(entry) || entry.draft || entry.cancelled || entry.submissionError || !entry.request) throw new GenerationTaskError("创作任务的确认记录已变化，请重新读取创作记录", 409);
+    if (generationRequestHash(normalizeGenerationRequest(entry.request)) !== generationRequestHash(input)) throw new GenerationTaskError("生成参数与已确认的创作记录不一致", 409);
+}
+
 async function writeScope<T>(context: Context, write: (tx: SqlExecutor) => Promise<T>) {
     if (context.role === "viewer") throw new GenerationTaskError("当前工作区为只读权限", 403);
     await getPool();
@@ -136,6 +147,8 @@ async function writeScope<T>(context: Context, write: (tx: SqlExecutor) => Promi
 }
 export async function createGenerationTask(context: Context, body: unknown, options: GenerationTaskOptions) {
     const input = normalizeGenerationRequest(body);
+    const creationSessionId = object(body) ? body.creationSessionId : undefined;
+    if (creationSessionId !== undefined && (typeof creationSessionId !== "string" || !creationSessionId.trim() || input.canvasTarget)) throw new GenerationTaskError("创作任务的会话标识无效");
     const hash = generationRequestHash(input);
     // Resolve only server-owned credentials; never accept endpoint/key fields from the request.
     return writeScope(context, async (tx) => {
@@ -150,12 +163,19 @@ export async function createGenerationTask(context: Context, body: unknown, opti
             try { payload = canvas ? JSON.parse(canvas.payload) : null; } catch { throw new GenerationTaskError("画布数据无效", 409); }
             assertCanvasGenerationBinding(payload, input.canvasTarget, input.requestId);
         }
+        if (typeof creationSessionId === "string") {
+            const stored = await queryOne<{ payload: string }>(tx, "SELECT payload FROM workspace_data WHERE workspace_id = $1 AND domain = 'create-workbench'", context.id);
+            let payload: unknown;
+            try { payload = stored ? JSON.parse(stored.payload) : null; } catch { throw new GenerationTaskError("创作记录无法读取", 409); }
+            assertCreationGenerationBinding(payload, creationSessionId, input);
+        }
         const channels = options.resolveChannels ? await options.resolveChannels(input.model, input.kind) : [await options.resolveChannel(input.model, input.kind)];
         const channel = channels[0];
         if (!channel) throw new GenerationTaskError("生成渠道未配置或模型能力不匹配", 422);
         if (channel.script) throw new GenerationTaskError("脚本模型使用浏览器执行，不支持服务端持久生成");
         if (input.kind === "audio" && channel.apiFormat === "gemini") throw new GenerationTaskError("Gemini 音频生成暂不支持，请使用现有脚本模型");
-        const snapshot: ProviderSnapshot = { id: channel.id, baseUrl: channel.baseUrl, apiFormat: channel.apiFormat, model: channel.model };
+        const snapshot: ProviderSnapshot = { id: channel.id, baseUrl: channel.baseUrl, apiFormat: channel.apiFormat, model: channel.model,
+            ...(input.kind === "text" ? { textProtocol: channel.textProtocol, textMaxTokens: channel.textMaxTokens } : {}) };
         const references: ReferenceSnapshot[] = [];
         for (const reference of input.references) {
             const media = await queryOne<{ object_version: string; mime_type: string; remote_path: string }>(tx, "SELECT object_version, mime_type, remote_path FROM media_files WHERE workspace_id = $1 AND storage_key = $2", context.id, reference.storageKey);
@@ -167,6 +187,97 @@ export async function createGenerationTask(context: Context, body: unknown, opti
             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, 'queued', $9::jsonb) RETURNING *`, randomUUID(), context.id, context.userId, input.requestId, hash, input.kind, JSON.stringify({ kind: input.kind, prompt: input.prompt, model: input.model, settings: input.settings, references, ...(input.canvasTarget ? { canvasTarget: input.canvasTarget } : {}) }), JSON.stringify(snapshot), JSON.stringify(submissions));
         await replaceTaskReferences(tx, row!);
         return publicGenerationTask(row!);
+    });
+}
+
+function scriptTokenHash(token: string) { return createHash("sha256").update(token).digest("hex"); }
+function validScriptDigest(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
+
+/** Atomically records a browser script intent. The row remains needs_attention and is never picked up by the provider worker. */
+export async function claimCreationScript(context: Context, body: unknown, options: GenerationTaskOptions) {
+    const value = object(body) ? body : {};
+    if (typeof value.creationSessionId !== "string" || !value.creationSessionId.trim() || !validScriptDigest(value.scriptDigest)) throw new GenerationTaskError("脚本任务确认记录无效");
+    const input = normalizeGenerationRequest(value) as CreateGenerationTask;
+    if (input.canvasTarget || input.kind === "text") throw new GenerationTaskError("脚本任务仅支持创作工作台媒体生成");
+    const hash = generationRequestHash(input);
+    const sessionId = value.creationSessionId.trim();
+    const digest = value.scriptDigest;
+    return writeScope(context, async (tx) => {
+        const existing = await queryOne<GenerationTaskRow>(tx, "SELECT * FROM generation_tasks WHERE workspace_id = $1 AND request_id = $2 FOR UPDATE", context.id, input.requestId);
+        if (existing) {
+            if (existing.request_hash !== hash || existing.script_digest !== digest) throw new GenerationTaskError("同一脚本请求的参数或脚本已变化，未重复执行", 409);
+            return { task: publicGenerationTask(existing) };
+        }
+        const stored = await queryOne<{ payload: string; updated_by: string }>(tx, "SELECT payload, updated_by FROM workspace_data WHERE workspace_id = $1 AND domain = 'create-workbench'", context.id);
+        if (stored?.updated_by !== context.userId) throw new GenerationTaskError("创作确认人已变化，请重新确认原任务", 409, SCRIPT_CONFIRMATION_CHANGED);
+        let payload: unknown;
+        try { payload = stored ? JSON.parse(stored.payload) : null; } catch { throw new GenerationTaskError("创作记录无法读取", 409); }
+        assertCreationGenerationBinding(payload, sessionId, input);
+        const session = object(payload) && Array.isArray(payload.sessions) ? payload.sessions.find((entry) => object(entry) && entry.id === sessionId) : null;
+        const entry = object(session) && Array.isArray(session.items) ? session.items.find((item) => object(item) && item.requestId === input.requestId) : null;
+        if (!object(entry) || entry.scriptDigest !== digest) throw new GenerationTaskError("脚本确认记录已变化，请重新确认", 409, SCRIPT_CONFIRMATION_CHANGED);
+        const channel = await (options.resolveScriptChannel || options.resolveChannel)(input.model, input.kind);
+        if (!channel?.script) throw new GenerationTaskError("当前模型不是浏览器脚本模型", 422);
+        if (input.model !== `${channel.id}::${channel.model}`) throw new GenerationTaskError("请选择明确的脚本模型渠道", 422);
+        const actualDigest = createHash("sha256").update(channel.script.trim()).digest("hex");
+        if (actualDigest !== digest) throw new GenerationTaskError("脚本版本已变化，请重新确认", 409, SCRIPT_CONFIRMATION_CHANGED);
+        const references: ReferenceSnapshot[] = [];
+        for (const reference of input.references) {
+            const media = await queryOne<{ object_version: string; mime_type: string; remote_path: string }>(tx, "SELECT object_version, mime_type, remote_path FROM media_files WHERE workspace_id = $1 AND storage_key = $2", context.id, reference.storageKey);
+            if (!media || media.remote_path || !media.mime_type.startsWith(`${reference.kind}/`)) throw new GenerationTaskError("参考媒体不存在、类型不符或尚未保存");
+            references.push({ ...reference, objectVersion: media.object_version, mimeType: media.mime_type });
+        }
+        const token = randomUUID();
+        const row = await queryOne<GenerationTaskRow>(tx, `INSERT INTO generation_tasks (id, workspace_id, actor_user_id, request_id, request_hash, kind, request_snapshot, provider_snapshot, status, error_code, script_digest, script_claim_hash, script_claimed_by, script_claimed_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,'needs_attention','script_claimed',$9,$10,$3,now()) RETURNING *`,
+        randomUUID(), context.id, context.userId, input.requestId, hash, input.kind,
+        JSON.stringify({ kind: input.kind, prompt: input.prompt, model: input.model, settings: input.settings, references, ...(input.canvasTarget ? { canvasTarget: input.canvasTarget } : {}) }),
+        JSON.stringify({ id: channel.id, baseUrl: channel.baseUrl, apiFormat: channel.apiFormat, model: channel.model }), digest, scriptTokenHash(token));
+        if (!row) throw new GenerationTaskError("脚本任务创建失败", 503);
+        await replaceTaskReferences(tx, row);
+        return { task: publicGenerationTask(row), claimToken: token };
+    });
+}
+
+/** Finalizes a claimed browser script task without allowing a second browser to execute it. */
+export async function finishCreationScript(context: Context, id: string, token: string, body: unknown) {
+    if (!id || !token || !object(body) || (body.outputs !== undefined && !Array.isArray(body.outputs))) throw new GenerationTaskError("脚本结果无效");
+    const finish = body as { outputs?: unknown[] };
+    return writeScope(context, async (tx) => {
+        const row = await queryOne<GenerationTaskRow>(tx, "SELECT * FROM generation_tasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE", context.id, id);
+        if (!row || !row.script_claim_hash) throw new GenerationTaskError("脚本任务不存在", 404);
+        if (row.script_claimed_by !== context.userId || row.script_claim_hash !== scriptTokenHash(token)) throw new GenerationTaskError("脚本任务领取凭据无效", 403);
+        const outputs = finish.outputs || [];
+        if (!outputs.length) throw new GenerationTaskError("脚本执行结果尚未确认，请核对原任务", 409);
+        const expected = row.kind === "image" || row.kind === "text" ? Number(row.request_snapshot.settings.count || 1) : 1;
+        if (outputs.length > expected || row.kind === "text") throw new GenerationTaskError("脚本结果数量或类型无效");
+        const saved: GenerationTaskOutput[] = [];
+        const keys = new Set<string>();
+        for (let index = 0; index < outputs.length; index++) {
+            const output = outputs[index];
+            if (!object(output) || typeof output.storageKey !== "string" || !/^[a-z][a-z0-9-]*:[A-Za-z0-9_-]+$/.test(output.storageKey)) throw new GenerationTaskError("脚本结果媒体标识无效");
+            const candidate = output as Partial<GenerationTaskOutput>;
+            if (keys.has(candidate.storageKey!)) throw new GenerationTaskError("脚本结果媒体重复");
+            keys.add(candidate.storageKey!);
+            const media = await queryOne<{ mime_type: string; bytes: number | string; remote_path: string }>(tx, "SELECT mime_type, bytes, remote_path FROM media_files WHERE workspace_id = $1 AND storage_key = $2", context.id, candidate.storageKey);
+            const bytes = Number(media?.bytes);
+            if (!media || media.remote_path || media.mime_type !== candidate.mimeType || bytes !== candidate.bytes || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MEDIA_LIMIT_BYTES || !media.mime_type.startsWith(`${row.kind}/`)) throw new GenerationTaskError("脚本结果媒体尚未保存或类型不匹配", 409);
+            const metadata: Partial<GenerationTaskOutput> = {};
+            for (const field of ["width", "height", "durationMs"] as const) {
+                const number = candidate[field];
+                if (number !== undefined && (typeof number !== "number" || !Number.isFinite(number) || number < 0)) throw new GenerationTaskError("脚本结果媒体元信息无效");
+                if (number !== undefined) metadata[field] = number;
+            }
+            saved.push({ id: `${row.id}-script-${index}`, slotIndex: index, storageKey: candidate.storageKey!, mimeType: media.mime_type, bytes: Number(media.bytes), ...metadata });
+        }
+        if (["succeeded", "partial", "failed"].includes(row.status)) {
+            if (canonical(saved) !== canonical(row.outputs)) throw new GenerationTaskError("脚本任务已有不同的结果回执", 409);
+            return publicGenerationTask(row);
+        }
+        const status = saved.length >= expected ? "succeeded" : "partial";
+        const updated = await queryOne<GenerationTaskRow>(tx, "UPDATE generation_tasks SET outputs = $3::jsonb, status = $4, error_code = NULL, revision = revision + 1, updated_at = now() WHERE id = $1 AND workspace_id = $2 RETURNING *", id, context.id, JSON.stringify(saved), status);
+        await replaceTaskReferences(tx, updated!);
+        return publicGenerationTask(updated!);
     });
 }
 export async function listGenerationTasks(workspaceId: string, kind?: string, filter: GenerationTaskFilter = {}) {
@@ -202,7 +313,7 @@ export async function hideGenerationTask(context: Context, id: string) {
         const row = await queryOne<GenerationTaskRow>(tx, "SELECT * FROM generation_tasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE", context.id, id);
         if (!row) throw new GenerationTaskError("生成任务不存在", 404);
         if (activeStatuses.includes(row.status)) throw new GenerationTaskError("任务仍在执行，不能删除；关闭网页不会取消生成", 409);
-        await execute(tx, "UPDATE generation_tasks SET hidden = TRUE, revision = revision + 1, updated_at = now() WHERE id = $1", id);
+        await execute(tx, "UPDATE generation_tasks SET hidden = TRUE, revision = revision + 1 WHERE id = $1", id);
     });
 }
 async function replaceTaskReferences(tx: SqlExecutor, row: GenerationTaskRow) {

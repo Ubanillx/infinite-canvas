@@ -67,6 +67,35 @@ test("portable package contains bytes but no original keys, then imports indepen
     expect(uploadCount).toBe(2);
 });
 
+test("portable package remaps scene attachment keys but keeps the scene's stable slots", async () => {
+    template.content.nodes.push({ id: "desk", type: "director-desk:studio", title: "Desk", position: { x: 240, y: 0 }, width: 350, height: 350,
+        metadata: { pluginScene: { data: { assets: [{ url: "scene-asset" }] }, attachments: [{ slot: "scene-asset", storageKey: "file:scene" }] } },
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url, options) => String(url).includes("file%3Ascene")
+        ? new Response(source, { headers: { "content-type": "application/octet-stream" } })
+        : originalFetch(url, options)) as typeof fetch;
+    const exported = await runMediaTool("templates_export", { workspaceId: workspace.id, templateId: template.id }) as any;
+    expect(exported.package.media).toHaveLength(3);
+    expect(JSON.stringify(exported.package)).not.toContain("file:scene");
+    await runMediaTool("templates_import", { workspaceId: workspace.id, package: exported.package });
+    const desk = commit.content.nodes.find((node: { type: string }) => node.type === "director-desk:studio");
+    expect(desk.metadata.pluginScene.data).toEqual({ assets: [{ url: "scene-asset" }] });
+    expect(desk.metadata.pluginScene.attachments).toEqual([{ slot: "scene-asset", storageKey: expect.stringMatching(/^file:new-/) }]);
+});
+
+test("portable export accepts only the matching workspace media display URL", async () => {
+    const metadata = template.content.nodes[0].metadata;
+    const url = `/api/media/blob/image%3Anode?workspaceId=${workspace.id}`;
+    metadata.content = url;
+    metadata.images[0].content = url;
+    const exported = await runMediaTool("templates_export", { workspaceId: workspace.id, templateId: template.id }) as any;
+    expect(exported.package.media).toHaveLength(2);
+    expect(JSON.stringify(exported.package)).not.toContain("/api/media");
+    metadata.content = url.replace(workspace.id, "other");
+    await expect(runMediaTool("templates_export", { workspaceId: workspace.id, templateId: template.id })).rejects.toThrow("当前工作区引用");
+});
+
 test("invalid package references and unknown metadata never upload or commit", async () => {
     const exported = await runMediaTool("templates_export", { workspaceId: workspace.id, templateId: template.id }) as any;
     const missing = structuredClone(exported.package);

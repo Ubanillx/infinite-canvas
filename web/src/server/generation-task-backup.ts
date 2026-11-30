@@ -8,7 +8,7 @@ import type { GenerationTaskRow } from "./generation-tasks";
 import type { ManifestMedia } from "./system-backup";
 import { putWebdavBuffer, type WebdavConfig } from "./webdav-client";
 
-export type BackupGenerationTask = Omit<GenerationTaskRow, "workspace_id" | "actor_user_id" | "raw_result" | "worker_id" | "next_poll_at" | "created_at" | "updated_at"> & {
+export type BackupGenerationTask = Omit<GenerationTaskRow, "workspace_id" | "actor_user_id" | "raw_result" | "worker_id" | "next_poll_at" | "created_at" | "updated_at" | "script_claim_hash" | "script_claimed_by" | "script_claimed_at"> & {
     actorUserId: string; createdAt: string; updatedAt: string; nextPollAt: string | null;
 };
 export type BackupTaskMedia = ManifestMedia & { historical?: boolean };
@@ -86,7 +86,9 @@ export async function backupGenerationTasks(config: WebdavConfig, workspaceId: s
                 ? { id: row.upstream.id, provider: row.upstream.provider, model: row.upstream.model, channelId: row.upstream.channelId } : null;
             if (row.kind === "video" && row.status === "running" && !upstream) throw new Error("视频任务缺少可安全核对的供应商 ID");
             tasks.push({ id: row.id, actorUserId: row.actor_user_id, request_id: row.request_id, request_hash: row.request_hash, kind: row.kind,
-                request_snapshot: row.request_snapshot, provider_snapshot: { id: provider.id, baseUrl: url.href, apiFormat: provider.apiFormat, model: provider.model },
+                script_digest: row.script_digest,
+                request_snapshot: row.request_snapshot, provider_snapshot: { id: provider.id, baseUrl: url.href, apiFormat: provider.apiFormat, model: provider.model,
+                    ...(row.kind === "text" ? { textProtocol: provider.textProtocol, textMaxTokens: provider.textMaxTokens } : {}) },
                 status, upstream, outputs, error_code: errorCode, poll_count: row.poll_count, submissions,
                 revision: row.revision, hidden: row.hidden, createdAt: date(row.created_at), updatedAt: date(row.updated_at), nextPollAt: row.next_poll_at ? date(row.next_poll_at) : null });
         } catch (error) {

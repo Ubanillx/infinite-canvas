@@ -22,6 +22,7 @@ export const EMPTY_DOMAIN_PAYLOADS: Record<BackupDomain, unknown> = {
     assets: { version: 0, state: { assets: [] } },
     "image-workbench": { logs: [] },
     "video-workbench": { logs: [] },
+    "create-workbench": { sessions: [] },
     "agent-sessions": { version: 1, sessions: [] },
 };
 

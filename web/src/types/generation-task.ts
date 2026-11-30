@@ -55,3 +55,4 @@ export type CreateGenerationTask = Pick<GenerationTask, "requestId" | "kind" | "
 export function isGenerationTaskActive(task: GenerationTask) {
     return ["queued", "submitting", "running", "archiving"].includes(task.status);
 }
+export const SCRIPT_CONFIRMATION_CHANGED = "script_confirmation_changed";

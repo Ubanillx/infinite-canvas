@@ -93,6 +93,8 @@ import { positionTemplateContent } from "@/lib/canvas/canvas-template";
 import { createReversePromptWorkflow, type CanvasReversePromptOptions } from "@/lib/canvas/canvas-reverse-prompt";
 import { copyCanvasTemplateContent, requireTemplateWorkspace } from "@/services/canvas-templates";
 import { getActiveWorkspace } from "@/lib/workspace";
+import { addCanvasConflictCopy, registerCanvasConflictCopy, snapshotCanvasConflictCopy } from "@/lib/canvas/canvas-conflict-copy";
+import { saveCanvasConflictCopy } from "@/services/workspace-data";
 import { buildAgentGenerationPreferences } from "@/lib/agent/agent-generation-preferences";
 import type { CanvasTemplateContent } from "@/types/canvas-template";
 import { CanvasTemplateEditorDialog, type TemplateSource } from "@/components/canvas/canvas-template-editor-dialog";
@@ -274,6 +276,7 @@ function InfiniteCanvasPage() {
     const [nodes, setNodes] = useState<CanvasNodeData[]>([]);
     const [connections, setConnections] = useState<CanvasConnection[]>([]);
     const [chatSessions, setChatSessions] = useState<CanvasAssistantSession[]>([]);
+    const [channelAssistantOpen, setChannelAssistantOpen] = useState(false);
     const [activeChatId, setActiveChatId] = useState<string | null>(null);
     const [viewport, setViewport] = useState<ViewportTransform>({ x: 0, y: 0, k: 1 });
     const [canvasTool, setCanvasTool] = useState<"select" | "pan">("pan");
@@ -519,9 +522,10 @@ function InfiniteCanvasPage() {
         }
 
         const restore = async () => {
-            const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(project.nodes));
-            if (!active) return;
-            const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
+            const workspaceId = getActiveWorkspace()?.id;
+            if (!workspaceId) throw new Error("未选择工作区");
+            const restoredNodes = canvasMediaUrls(resetInterruptedGeneration(project.nodes), workspaceId);
+            const restoredSessions = project.chatSessions || [];
             if (!active) return;
             setNodes(restoredNodes);
             setConnections(project.connections);
@@ -3549,6 +3553,7 @@ function InfiniteCanvasPage() {
             agentOpen={agentPanelOpen}
             compactAgentStatus={{ connected: localAgentConnected, enabled: localAgentEnabled, activity: localAgentActivity, engine: localAgentEngine }}
             onToggleAgent={toggleAgentPanel}
+            onOpenChannelAssistant={() => setChannelAssistantOpen(true)}
         />
     ), [currentProject, t, titleDraft, titleEditing, startTitleEditing, finishTitleEditing, historyState.canUndo, historyState.canRedo, navigate, createAndOpenProject, deleteCurrentProject, exportCurrentProject, saveTemplateSnapshot, selectedNodeIds.size, handleUploadRequest, undoCanvas, redoCanvas, arrangeCanvas, nodes.length, isNodeDragging, isNodeResizing, agentPanelOpen, localAgentConnected, localAgentEnabled, localAgentActivity, localAgentEngine, toggleAgentPanel]);
 

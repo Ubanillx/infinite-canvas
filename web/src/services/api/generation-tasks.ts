@@ -1,6 +1,6 @@
 import localforage from "localforage";
 import { getActiveWorkspace } from "@/lib/workspace";
-import type { CreateGenerationTask, GenerationTask, GenerationTaskCanvasTarget, GenerationTaskFilter, GenerationTaskKind } from "@/types/generation-task";
+import type { CreateGenerationTask, GenerationTask, GenerationTaskCanvasTarget, GenerationTaskFilter, GenerationTaskKind, GenerationTaskOutput } from "@/types/generation-task";
 
 const pendingSubmissions = localforage.createInstance({ name: "infinite-canvas", storeName: "generation_task_intents" });
 const pendingKey = (workspaceId: string, kind: GenerationTaskKind) => `${workspaceId}:${kind}`;
@@ -16,19 +16,33 @@ async function taskRequest<T>(workspaceId: string, path: string, init?: RequestI
     const response = await fetch(`/api/generation-tasks${path}`, {
         ...init,
         cache: "no-store",
-        headers: { "x-infinite-canvas-workspace": workspaceId, ...(init?.body ? { "content-type": "application/json" } : {}) },
+        headers: { ...(init?.headers || {}), "x-infinite-canvas-workspace": workspaceId, ...(init?.body ? { "content-type": "application/json" } : {}) },
     });
-    const result = await response.json().catch(() => ({})) as T & { error?: string };
+    const result = await response.json().catch(() => ({})) as T & { error?: string; code?: string };
     if (!response.ok) {
-        const error = new Error(result.error || `生成任务请求失败（${response.status}）`) as Error & { status: number };
+        const error = new Error(result.error || `生成任务请求失败（${response.status}）`) as Error & { status: number; code?: string };
         error.status = response.status;
+        error.code = result.code;
         throw error;
     }
     return result;
 }
 
-export async function submitGenerationTask(workspaceId: string, input: CreateGenerationTask): Promise<GenerationTask> {
-    const task = (await taskRequest<{ task: GenerationTask }>(workspaceId, "", { method: "POST", body: JSON.stringify(input) })).task;
+export async function claimCreationScript(workspaceId: string, input: CreateGenerationTask, creationSessionId: string, scriptDigest: string): Promise<{ task: GenerationTask; claimToken?: string }> {
+    const result = await taskRequest<{ task: GenerationTask; claimToken?: string }>(workspaceId, "/script/claim", { method: "POST", body: JSON.stringify({ ...input, creationSessionId, scriptDigest }) });
+    if (!result.task?.id || result.task.workspaceId !== workspaceId || result.task.requestId !== input.requestId) throw new Error("脚本任务领取回执无效，请按请求 ID 核对");
+    return result;
+}
+
+export async function finishCreationScript(workspaceId: string, taskId: string, claimToken: string, receipt: { outputs?: GenerationTaskOutput[] }): Promise<GenerationTask> {
+    if (!claimToken) throw new Error("脚本任务领取凭据缺失，请先核对原任务");
+    const result = await taskRequest<{ task: GenerationTask }>(workspaceId, `/script/${encodeURIComponent(taskId)}/complete`, { method: "POST", headers: { "x-infinite-canvas-script-token": claimToken }, body: JSON.stringify(receipt) });
+    if (!result.task?.id || result.task.workspaceId !== workspaceId || result.task.id !== taskId) throw new Error("脚本任务完成回执无效，请按任务 ID 核对");
+    return result.task;
+}
+
+export async function submitGenerationTask(workspaceId: string, input: CreateGenerationTask, creationSessionId?: string): Promise<GenerationTask> {
+    const task = (await taskRequest<{ task: GenerationTask }>(workspaceId, "", { method: "POST", body: JSON.stringify(creationSessionId ? { ...input, creationSessionId } : input) })).task;
     if (!task?.id || task.workspaceId !== workspaceId || task.requestId !== input.requestId || task.kind !== input.kind) throw new Error("生成任务回执无效，请按请求 ID 核对后再试");
     if (task.canvasTarget?.projectId !== input.canvasTarget?.projectId || task.canvasTarget?.nodeId !== input.canvasTarget?.nodeId) throw new Error("生成任务目标回执不一致，请核对原请求");
     return task;
