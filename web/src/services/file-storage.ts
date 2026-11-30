@@ -10,14 +10,15 @@ export type UploadedFile = { url: string; storageKey: string; bytes: number; mim
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("media_files") });
 const objectUrls = new Map<string, string>();
 
-export async function uploadMediaFile(input: string | Blob, prefix = "file"): Promise<UploadedFile> {
-    const response = typeof input === "string" ? await fetch(remoteMediaUrl(input)) : null;
+export async function uploadMediaFile(input: string | Blob, prefix = "file", options?: { workspaceId: string; signal?: AbortSignal }): Promise<UploadedFile> {
+    const response = typeof input === "string" ? await fetch(remoteMediaUrl(input), { signal: options?.signal }) : null;
     if (response && !response.ok) throw new Error(`媒体下载失败（${response.status}）`);
     const blob = response ? await response.blob() : input as Blob;
     const storageKey = `${prefix}:${nanoid()}`;
-    await saveMediaBlob(storageKey, blob);
+    const cacheKey = mediaCacheKey(storageKey);
+    await saveMediaBlob(storageKey, blob, options);
     const url = URL.createObjectURL(blob);
-    objectUrls.set(mediaCacheKey(storageKey), url);
+    objectUrls.set(cacheKey, url);
     const meta = blob.type.startsWith("video/") ? await readVideoMeta(url) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {};
     return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
 }

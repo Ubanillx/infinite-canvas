@@ -11,20 +11,37 @@ function localCache(key: string) {
 
 export function mediaCacheKey(key: string) { return `${getActiveWorkspace()?.id || "unselected"}:${key}`; }
 
-export async function saveMediaBlob(key: string, blob: Blob) {
-    const response = await fetch(url(key), { method: "PUT", headers: { ...workspaceHeaders(), "content-type": blob.type || "application/octet-stream" }, body: blob });
+export async function saveMediaBlob(key: string, blob: Blob, options?: { workspaceId: string; signal?: AbortSignal }) {
+    if (options && getActiveWorkspace()?.id !== options.workspaceId) throw new Error("工作区已切换");
+    const headers = options ? { "x-infinite-canvas-workspace": options.workspaceId } : workspaceHeaders();
+    const response = await fetch(url(key), { method: "PUT", headers: { ...headers, "content-type": blob.type || "application/octet-stream" }, body: blob, signal: options?.signal });
     if (response.status === 413) throw new Error(i18n.t("common.mediaTooLarge"));
     if (!response.ok) throw new Error(i18n.t("common.mediaSaveFailedStatus", { status: response.status }));
 }
 
+/** Read a committed object in an explicitly selected workspace without local migration. */
+export async function readWorkspaceMediaBlob(workspaceId: string, key: string, signal?: AbortSignal) {
+    if (getActiveWorkspace()?.id !== workspaceId) throw new Error("工作区已切换");
+    const response = await fetch(url(key), { headers: { "x-infinite-canvas-workspace": workspaceId }, signal });
+    if (!response.ok) throw new Error(`当前工作区媒体读取失败（${response.status}）`);
+    const blob = await response.blob();
+    if (getActiveWorkspace()?.id !== workspaceId) throw new Error("工作区已切换");
+    return blob;
+}
+
 export async function loadMediaBlob(key: string): Promise<Blob | null> {
+    const cacheKey = mediaCacheKey(key);
+    const cache = localCache(key);
     const response = await fetch(url(key), { headers: workspaceHeaders() });
     if (response.ok) return response.blob();
     if (response.status !== 404) throw new Error(`媒体读取失败（${response.status}）`);
-    const existing = await localCache(key).getItem<Blob>(key);
+    if (mediaCacheKey(key) !== cacheKey) throw new Error("工作区已切换");
+    const existing = await cache.getItem<Blob>(key);
     if (!existing) return null;
+    if (mediaCacheKey(key) !== cacheKey) throw new Error("工作区已切换");
     await saveMediaBlob(key, existing);
-    await localCache(key).removeItem(key).catch(() => undefined);
+    if (mediaCacheKey(key) !== cacheKey) throw new Error("工作区已切换");
+    await cache.removeItem(key).catch(() => undefined);
     return existing;
 }
 

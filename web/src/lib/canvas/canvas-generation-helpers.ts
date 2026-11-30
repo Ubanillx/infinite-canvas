@@ -7,7 +7,8 @@ import type { NodeGenerationInput } from "@/components/canvas/canvas-node-genera
 import type { CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import type { CanvasImageAngleParams } from "@/components/canvas/canvas-node-angle-dialog";
 import type { ReferenceImage } from "@/types/image";
-import { CanvasNodeType, type CanvasAssistantSession, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { canvasTaskMediaUrl } from "@/lib/canvas/canvas-generation-tasks";
 
 export function imageExtension(dataUrl: string) {
     return dataUrl.match(/^data:image[/]([^;]+)/)?.[1] || dataUrl.match(/image[/]([^;]+)/)?.[1] || "png";
@@ -67,26 +68,14 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
     );
 }
 
-export async function hydrateAssistantImages(sessions: CanvasAssistantSession[]) {
-    const hydrateItem = async <T extends { dataUrl?: string; storageKey?: string }>(item: T) => {
-        if (item.storageKey) return { ...item, dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl) };
-        if (item.dataUrl?.startsWith("data:image/")) {
-            const image = await uploadImage(item.dataUrl);
-            return { ...item, dataUrl: image.url, storageKey: image.storageKey };
-        }
-        return item;
-    };
-    return Promise.all(
-        sessions.map(async (session) => ({
-            ...session,
-            messages: await Promise.all(
-                session.messages.map(async (message) => ({
-                    ...message,
-                    references: await Promise.all((message.references || []).map(hydrateItem)),
-                })),
-            ),
-        })),
-    );
+export function canvasMediaUrls(nodes: CanvasNodeData[], workspaceId: string) {
+    return nodes.map((node) => {
+        const metadata = node.metadata;
+        if (!metadata) return node;
+        const content = metadata.storageKey ? canvasTaskMediaUrl(workspaceId, metadata.storageKey) : metadata.content;
+        const images = metadata.images?.map((image) => image.storageKey ? { ...image, content: canvasTaskMediaUrl(workspaceId, image.storageKey) } : image);
+        return { ...node, metadata: { ...metadata, content, images } };
+    });
 }
 
 export function getGenerationCount(count: string) {

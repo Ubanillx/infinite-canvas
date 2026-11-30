@@ -6,6 +6,8 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
 import { pickImageSource } from "@/lib/image-thumbnail";
 import { useImagePreview } from "@/hooks/use-image-preview";
+import { ensureImagePreview, resolveImageUrl } from "@/services/image-storage";
+import { getActiveWorkspace } from "@/lib/workspace";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { createFrameTask } from "@/lib/canvas/frame-task";
@@ -19,6 +21,22 @@ import { useTranslation } from "react-i18next";
 type ResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 const selectionBlue = "#2f80ff";
 const EMPTY_REFERENCES: CanvasResourceReference[] = [];
+
+function useCanvasImageLoaded(storageKey?: string) {
+    const [result, setResult] = useState<{ key: string; url: string }>();
+    useEffect(() => {
+        if (!storageKey) return;
+        let active = true;
+        const workspaceId = getActiveWorkspace()?.id;
+        void ensureImagePreview(storageKey).then((preview) => preview || resolveImageUrl(storageKey)).then((url) => {
+            if (active && getActiveWorkspace()?.id === workspaceId) setResult({ key: storageKey, url });
+        }).catch(() => {
+            if (active && getActiveWorkspace()?.id === workspaceId) setResult({ key: storageKey, url: "" });
+        });
+        return () => { active = false; };
+    }, [storageKey]);
+    return result?.key === storageKey ? result.url : undefined;
+}
 
 type CanvasNodeProps = {
     data: CanvasNodeData;
@@ -748,7 +766,7 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
                 <span className="text-sm">{t("canvas.node.emptyVideo")}</span>
             </div>
         );
-    return <video src={node.metadata.content} controls className="h-full w-full rounded-[18px] bg-black object-contain" data-canvas-video={node.id} data-canvas-no-zoom />;
+    return <video src={node.metadata.content} preload="none" controls className="h-full w-full rounded-[18px] bg-black object-contain" data-canvas-video={node.id} data-canvas-no-zoom />;
 }
 
 function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
@@ -766,7 +784,7 @@ function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
                 <Music2 className="size-4 shrink-0" />
                 <span className="truncate">{t("canvas.node.audio")}</span>
             </div>
-            <audio src={node.metadata.content} controls className="w-full" data-canvas-no-zoom />
+            <audio src={node.metadata.content} preload="none" controls className="w-full" data-canvas-no-zoom />
         </div>
     );
 }
@@ -802,11 +820,13 @@ function ImageContent({
     const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
     const primaryImage = images.find((image) => image.id === primaryImageId);
     const primaryContent = primaryImage?.content || node.metadata?.content;
-    const primaryPreviewUrl = useImagePreview(primaryImage?.storageKey || node.metadata?.storageKey);
-    const primarySource = primaryContent
+    const primaryStorageKey = primaryImage?.storageKey || node.metadata?.storageKey;
+    const primaryPreviewUrl = useImagePreview(primaryStorageKey);
+    const primaryLoaded = useCanvasImageLoaded(primaryStorageKey);
+    const primarySource = primaryContent && (!primaryStorageKey || primaryPreviewUrl || primaryLoaded)
         ? pickImageSource({
               previewUrl: primaryPreviewUrl,
-              originalUrl: primaryContent,
+              originalUrl: primaryLoaded && primaryLoaded !== primaryPreviewUrl ? primaryLoaded : primaryContent,
               naturalWidth: primaryImage?.naturalWidth || node.metadata?.naturalWidth,
               naturalHeight: primaryImage?.naturalHeight || node.metadata?.naturalHeight,
               renderedWidth: node.width,
@@ -823,7 +843,7 @@ function ImageContent({
                       .map((image, index) => <ExpandedImageCard key={image.id} node={node} image={image} index={index} scale={scale} onView={() => onViewBatchImage?.(image.id)} onSetPrimary={() => onSetBatchPrimary?.(image.id)} onDuplicate={() => onDuplicateBatchImage?.(image.id)} onDownload={() => onDownloadBatchImage?.(image.id)} onRetry={() => onRetryBatchImage?.(image.id)} onDelete={() => onDeleteBatchImage?.(image.id)} />)
                 : null}
             <div className="h-full w-full overflow-hidden rounded-3xl">
-                {primaryContent ? (
+                {primarySource ? (
                     <img
                         src={primarySource}
                         alt={node.title}
@@ -833,7 +853,7 @@ function ImageContent({
                         className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
                     />
                 ) : (
-                    <ImageSlotStatus image={primaryImage} />
+                    primaryContent ? <ImageLoadStatus failed={primaryLoaded === ""} /> : <ImageSlotStatus image={primaryImage} />
                 )}
             </div>
             {primaryImage?.status === "error" ? <BatchImageFailureActions placement="left" onRetry={() => onRetryBatchImage?.(primaryImage.id)} onDelete={() => onDeleteBatchImage?.(primaryImage.id)} /> : null}
@@ -868,6 +888,7 @@ function ExpandedImageCard({ node, image, index, scale, onView, onSetPrimary, on
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const previewUrl = useImagePreview(image.storageKey);
+    const loaded = useCanvasImageLoaded(image.storageKey);
     const count = node.metadata?.images?.length || 0;
     const columns = Math.min(count, 4);
     const rows = Math.ceil(count / columns);
@@ -877,10 +898,10 @@ function ExpandedImageCard({ node, image, index, scale, onView, onSetPrimary, on
     const row = Math.floor(slot / columns);
     const x = column * (node.width + 18);
     const y = (row - rows + 1) * (node.height + 18);
-    const source = image.content
+    const source = image.content && (!image.storageKey || previewUrl || loaded)
         ? pickImageSource({
               previewUrl,
-              originalUrl: image.content,
+              originalUrl: loaded && loaded !== previewUrl ? loaded : image.content,
               naturalWidth: image.naturalWidth,
               naturalHeight: image.naturalHeight,
               renderedWidth: node.width,
@@ -914,7 +935,7 @@ function ExpandedImageCard({ node, image, index, scale, onView, onSetPrimary, on
                 onView();
             }}
         >
-            {image.content ? <img src={source} alt={node.title} decoding="async" draggable={false} className="pointer-events-none h-full w-full select-none object-contain" /> : <ImageSlotStatus image={image} />}
+            {source ? <img src={source} alt={node.title} decoding="async" draggable={false} className="pointer-events-none h-full w-full select-none object-contain" /> : image.content ? <ImageLoadStatus failed={loaded === ""} /> : <ImageSlotStatus image={image} />}
             {image.content ? (
                 <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/node:pointer-events-auto group-hover/node:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     <button type="button" className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] transition hover:scale-[1.02] group-hover/node:backdrop-blur-md [@media(hover:none)]:backdrop-blur-md" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }} title={t("common.download")} onClick={(event) => (event.stopPropagation(), onDownload())}>
@@ -950,6 +971,14 @@ function BatchImageFailureActions({ placement, onRetry, onDelete }: { placement:
             </button>
         </div>
     );
+}
+
+function ImageLoadStatus({ failed }: { failed: boolean }) {
+    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const { t } = useTranslation();
+    return <div role="status" className="flex h-full w-full items-center justify-center" style={{ background: theme.node.fill, color: theme.node.placeholder }}>
+        {failed ? <span className="text-xs">{t("common.imageReadFailed")}</span> : <><span className="sr-only">{t("common.loading")}</span><div className="size-8 motion-safe:animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} aria-hidden="true" /></>}
+    </div>;
 }
 
 function ImageSlotStatus({ image }: { image?: CanvasNodeImage }) {

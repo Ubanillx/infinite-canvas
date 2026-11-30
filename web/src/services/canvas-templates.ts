@@ -73,6 +73,7 @@ export async function copyCanvasTemplateContent(source: CanvasTemplateContent, w
             if (contentMediaKeyPattern.test(text.content)) text.content = await copy(undefined, text.content, storageKeyPattern.exec(text.content)?.[1]);
         }));
         if (metadata.references) metadata.references = await Promise.all(metadata.references.map((reference) => reference.startsWith("template-input:") ? reference : copy(undefined, reference, storageKeyPattern.exec(reference)?.[1])));
+        if (metadata.pluginScene) metadata.pluginScene.attachments = await Promise.all(metadata.pluginScene.attachments.map(async ({ slot, storageKey }) => ({ slot, storageKey: await copy(storageKey, "") })));
     }));
     await Promise.allSettled([...copies.values()]);
     const failure = results.find((result) => result.status === "rejected");

@@ -1,5 +1,6 @@
 import { type ReactNode, useState } from "react";
 import { ConfigProvider, Switch } from "antd";
+import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { OptionPill } from "@/components/settings/option-pill";
@@ -31,9 +32,10 @@ type ImageSettingsPanelProps = {
     maxCount?: number;
     quickCount?: number;
     subtleSelection?: boolean;
+    compact?: boolean;
 };
 
-export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5", maxCount = 15, quickCount = 10, subtleSelection = false }: ImageSettingsPanelProps) {
+export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5", maxCount = 15, quickCount = 10, subtleSelection = false, compact = false }: ImageSettingsPanelProps) {
     const { t } = useTranslation();
     const [snapDimensionToStep, setSnapDimensionToStep] = useState(true);
     const quality = config.quality || "auto";
@@ -52,6 +54,22 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
         const height = key === "height" ? next : dimensions.height;
         onConfigChange("size", `${alignDimension(width, snapDimensionToStep)}x${alignDimension(height, snapDimensionToStep)}`);
     };
+    const dimensionControls = <div className="min-w-0 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+            <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.size")}</SettingTitle>
+            <div className="flex items-center gap-2">
+                <span className="text-xs font-medium" style={{ color: theme.node.muted }}>{t("settingsPanels.image.align16")}</span>
+                <span title={t("settingsPanels.image.align16Hint")} onMouseDown={(event) => event.stopPropagation()}>
+                    <Switch size="small" aria-label={t("settingsPanels.image.align16")} checked={snapDimensionToStep} onChange={setSnapDimensionToStep} />
+                </span>
+            </div>
+        </div>
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2.5">
+            <DimensionInput prefix="W" value={dimensions.width} disabled={selectedRatio === "auto"} theme={theme} subtle={subtleSelection} alignToStep={snapDimensionToStep} onChange={(value) => updateDimension("width", value)} />
+            <span className="text-lg opacity-45">↔</span>
+            <DimensionInput prefix="H" value={dimensions.height} disabled={selectedRatio === "auto"} theme={theme} subtle={subtleSelection} alignToStep={snapDimensionToStep} onChange={(value) => updateDimension("height", value)} />
+        </div>
+    </div>;
 
     return (
         <ImageSettingsTheme theme={theme}>
@@ -67,7 +85,7 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 {showTitle ? <div className="text-lg font-semibold">{t("settingsPanels.image.title")}</div> : null}
                 <div className="space-y-2.5">
                     <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.quality")}</SettingTitle>
-                    <div className="grid grid-cols-3 gap-2.5">
+                    <div className={`grid grid-cols-3 gap-2.5 ${compact ? "sm:grid-cols-6" : ""}`}>
                         {qualityOptions.map((item) => (
                             <OptionPill key={item.value} selected={quality === item.value} theme={theme} subtle={subtleSelection} onClick={() => onConfigChange("quality", item.value)}>
                                 {t(`settingsPanels.common.${item.labelKey}`)}
@@ -75,24 +93,7 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                         ))}
                     </div>
                 </div>
-                <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-3">
-                        <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.size")}</SettingTitle>
-                        <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium" style={{ color: theme.node.muted }}>
-                                {t("settingsPanels.image.align16")}
-                            </span>
-                            <span title={t("settingsPanels.image.align16Hint")} onMouseDown={(event) => event.stopPropagation()}>
-                                <Switch size="small" checked={snapDimensionToStep} onChange={setSnapDimensionToStep} />
-                            </span>
-                        </div>
-                    </div>
-                    <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2.5">
-                        <DimensionInput prefix="W" value={dimensions.width} disabled={selectedRatio === "auto"} theme={theme} subtle={subtleSelection} alignToStep={snapDimensionToStep} onChange={(value) => updateDimension("width", value)} />
-                        <span className="text-lg opacity-45">↔</span>
-                        <DimensionInput prefix="H" value={dimensions.height} disabled={selectedRatio === "auto"} theme={theme} subtle={subtleSelection} alignToStep={snapDimensionToStep} onChange={(value) => updateDimension("height", value)} />
-                    </div>
-                </div>
+                {!compact && dimensionControls}
                 <div className="space-y-2.5">
                     <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.resolution")}</SettingTitle>
                     <div className="grid grid-cols-4 gap-2.5">
@@ -105,13 +106,13 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 </div>
                 <div className="space-y-2.5">
                     <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.aspectRatio")}</SettingTitle>
-                    <div className="grid grid-cols-4 gap-2.5">
+                    <div className={`grid grid-cols-4 gap-2.5 ${compact ? "sm:grid-cols-5" : ""}`}>
                         {mediaRatioOptions.map((item) => (
                             <button
                                 key={item.value}
                                 type="button"
                                 aria-pressed={selectedRatio === item.value}
-                                className="flex h-[72px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border bg-transparent text-sm transition hover:opacity-80"
+                                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border bg-transparent text-sm transition hover:opacity-80 ${compact ? "h-14 gap-1" : "h-[72px] gap-1.5"}`}
                                 style={{ borderColor: selectedRatio === item.value && !subtleSelection ? theme.node.text : theme.node.stroke, background: selectedRatio === item.value && subtleSelection ? theme.toolbar.activeBg : "transparent", color: theme.node.text }}
                                 onMouseDown={(event) => event.stopPropagation()}
                                 onClick={() => selectRatio(item.value)}
@@ -135,7 +136,7 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 </div>
                 <div className="space-y-2.5">
                     <SettingTitle color={theme.node.muted}>{t("settingsPanels.image.count")}</SettingTitle>
-                    <div className="grid grid-cols-4 gap-2.5">
+                    <div className={`grid grid-cols-4 gap-2.5 ${compact ? "sm:grid-cols-6" : ""}`}>
                         {Array.from({ length: quickCount }, (_, index) => index + 1).map((value) => (
                             <OptionPill key={value} selected={count === value} theme={theme} subtle={subtleSelection} onClick={() => onConfigChange("count", String(value))}>
                                 {t("settingsPanels.image.images", { count: value })}
@@ -144,6 +145,15 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                         <CountInput value={count} max={maxCount} theme={theme} subtle={subtleSelection} onChange={(value) => onConfigChange("count", String(value || 1))} />
                     </div>
                 </div>
+                {compact && <details className="group/size rounded-lg border border-border px-3">
+                    <summary className="cursor-pointer list-none rounded-sm [&::-webkit-details-marker]:hidden">
+                        <span className="flex min-h-10 items-center justify-between gap-2 text-sm">
+                            {t("settingsPanels.image.customSize")}
+                            <ChevronDown size={15} className="shrink-0 group-open/size:rotate-180" aria-hidden />
+                        </span>
+                    </summary>
+                    <div className="border-t border-border pb-3 pt-2.5">{dimensionControls}</div>
+                </details>}
             </div>
         </ImageSettingsTheme>
     );

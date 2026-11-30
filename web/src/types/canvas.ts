@@ -62,6 +62,7 @@ export type CanvasGenerationTaskBinding = {
 };
 
 export type CanvasNodeMetadata = {
+    pluginScene?: { data: unknown; attachments: Array<{ slot: string; storageKey: string }> };
     generationTask?: CanvasGenerationTaskBinding;
     generationDispatchError?: { requestId?: string; kind: CanvasGenerationMode; message: string; createdAt: string };
     templateInput?: { name: string; description: string; required: boolean };

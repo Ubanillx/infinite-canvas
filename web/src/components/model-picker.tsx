@@ -17,10 +17,12 @@ type ModelPickerProps = {
     flat?: boolean;
     deferOptions?: boolean;
     placeholder?: string;
+    ariaLabel?: string;
+    disabled?: boolean;
     onMissingConfig?: () => void;
 };
 
-export function ModelPicker({ config, value, onChange, capability, className, fullWidth = false, flat = false, deferOptions = false, placeholder, onMissingConfig }: ModelPickerProps) {
+export function ModelPicker({ config, value, onChange, capability, className, fullWidth = false, flat = false, deferOptions = false, placeholder, ariaLabel, disabled, onMissingConfig }: ModelPickerProps) {
     const { t } = useTranslation();
     const pickerId = useId();
     const [open, setOpen] = useState(false);
@@ -28,6 +30,7 @@ export function ModelPicker({ config, value, onChange, capability, className, fu
     const options = useMemo(() => Array.from(new Set([...(config.channelMode === "local" && !capability ? [value] : []), ...selectableModelsByCapability(config, capability)].filter((model): model is string => Boolean(model)))), [capability, config, value]);
     const current = value || "";
     const pickerPlaceholder = placeholder || t("settingsPanels.model.select");
+    const currentLabel = current ? modelOptionLabel(config, current) : pickerPlaceholder;
     // A focused closed trigger needs its options for Radix keyboard typeahead.
     const showOptions = !deferOptions || focused || open;
 
@@ -41,7 +44,8 @@ export function ModelPicker({ config, value, onChange, capability, className, fu
 
     return (
         <Select
-            open={open}
+            open={open && !disabled}
+            disabled={disabled}
             value={current}
             onOpenChange={(nextOpen) => {
                 if (nextOpen && !options.length && config.channelMode === "local") onMissingConfig?.();
@@ -62,10 +66,11 @@ export function ModelPicker({ config, value, onChange, capability, className, fu
                 onPointerDown={(event) => event.stopPropagation()}
                 onFocus={deferOptions ? () => setFocused(true) : undefined}
                 onBlur={deferOptions ? () => setFocused(false) : undefined}
-                title={current ? modelOptionLabel(config, current) : pickerPlaceholder}
+                aria-label={ariaLabel ? `${ariaLabel}：${currentLabel}` : undefined}
+                title={currentLabel}
             >
                 <ModelIcon model={current} />
-                <span className="canvas-model-picker-text min-w-0 flex-1 truncate text-left">{current ? modelOptionLabel(config, current) : pickerPlaceholder}</span>
+                <span className="canvas-model-picker-text min-w-0 flex-1 truncate text-left">{currentLabel}</span>
             </SelectTrigger>
             {showOptions ? <SelectContent
                 data-canvas-no-zoom

@@ -6,6 +6,7 @@ import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@/lib/media-size";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
+import { readWorkspaceMediaBlob } from "@/services/workspace-media";
 import { boolConfig, buildSeedancePromptText, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
 import { buildAiRequestUrl, modelOptionName, resolveModelRequestConfig, resolveModelScript, type AiConfig } from "@/stores/use-config-store";
 import { remoteMediaUrl } from "./remote-media";
@@ -36,6 +37,13 @@ const pluginVideoResults = new Map<string, VideoGenerationResult>();
 
 export async function requestVideoGeneration(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationResult> {
     return waitForVideoGenerationTask(config, await createVideoGenerationTask(config, prompt, references, options), options);
+}
+
+export async function requestScriptVideo(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions & { workspaceId: string; beforeRun: () => void }) {
+    const model = (config.model || config.videoModel).trim();
+    const script = resolveModelScript(config, model);
+    if (!script) throw new Error("生成脚本已变化，请重新确认");
+    return runScriptVideo(resolveModelRequestConfig(config, model), script, prompt, references, options);
 }
 
 export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationResult> {
@@ -92,12 +100,20 @@ export async function pollVideoGenerationTask(config: AiConfig, task: VideoGener
 }
 
 async function createPluginVideoTask(config: AiConfig, model: string, script: string, prompt: string, references: ReferenceImage[], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
+    const result = await runScriptVideo(config, script, prompt, references, options);
+    const id = nanoid();
+    pluginVideoResults.set(id, result);
+    return { id, provider: "plugin", model };
+}
+
+async function runScriptVideo(config: AiConfig, script: string, prompt: string, references: ReferenceImage[], options?: VideoMediaOptions & { workspaceId?: string; beforeRun?: () => void }) {
     if (!config.baseUrl.trim()) throw new Error(apiText("baseUrlRequired"));
     if (!hasConfiguredApiKey(config)) throw new Error(apiText("apiKeyRequired"));
-    const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
+    const refs = await Promise.all(references.map((image) => imageToDataUrl(image, options)));
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
-    const result = videoPluginResult(
+    options?.beforeRun?.();
+    return videoPluginResult(
         await runModelPlugin({
             capability: "video",
             script,
@@ -118,9 +134,6 @@ async function createPluginVideoTask(config: AiConfig, model: string, script: st
             signal: options?.signal,
         }),
     );
-    const id = nanoid();
-    pluginVideoResults.set(id, result);
-    return { id, provider: "plugin", model };
 }
 
 function videoPluginResult(result: unknown): VideoGenerationResult {
@@ -460,8 +473,8 @@ async function fileToGeminiInline(file: File): Promise<GeminiInlineData> {
     return parseDataUrlInline(await readFileAsDataUrl(file), file.type || "application/octet-stream");
 }
 
-async function referenceMediaToFile(item: { name: string; type?: string; url?: string; storageKey?: string }, fallbackName: string, errorKey: "invalidReferenceVideo" | "invalidReferenceAudio", options?: RequestOptions) {
-    let blob = item.storageKey ? await getMediaBlob(item.storageKey) : null;
+async function referenceMediaToFile(item: { name: string; type?: string; url?: string; storageKey?: string }, fallbackName: string, errorKey: "invalidReferenceVideo" | "invalidReferenceAudio", options?: RequestOptions & { workspaceId?: string }) {
+    let blob = item.storageKey ? options?.workspaceId ? await readWorkspaceMediaBlob(options.workspaceId, item.storageKey, options.signal) : await getMediaBlob(item.storageKey) : null;
     if (!blob) {
         const url = item.storageKey ? await resolveMediaUrl(item.storageKey, item.url || "") : item.url || "";
         if (!url) throw new Error(apiText(errorKey));

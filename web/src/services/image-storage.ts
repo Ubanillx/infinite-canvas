@@ -5,7 +5,7 @@ import i18n from "@/i18n";
 import { readFileAsDataUrl } from "@/lib/image-utils";
 import { workspaceStoreName } from "@/lib/workspace";
 import { createImageThumbnail } from "@/lib/image-thumbnail";
-import { loadMediaBlob, mediaCacheKey, removeMediaBlob, saveMediaBlob } from "@/services/workspace-media";
+import { loadMediaBlob, mediaCacheKey, readWorkspaceMediaBlob, removeMediaBlob, saveMediaBlob } from "@/services/workspace-media";
 import { remoteMediaUrl } from "@/services/api/remote-media";
 
 export type UploadedImage = {
@@ -18,7 +18,7 @@ export type UploadedImage = {
 };
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_files") });
-const previewStore = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_previews") });
+const previewStore = () => localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_previews") });
 const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_generation_logs") });
 const videoLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("video_generation_logs") });
 const objectUrls = new Map<string, string>();
@@ -39,12 +39,14 @@ type StoredImagePreview = { version: number; blob?: Blob };
 
 type ImageReadOptions = { signal?: AbortSignal };
 
-export async function uploadImage(input: string | Blob, options?: ImageReadOptions): Promise<UploadedImage> {
+type ImageUploadOptions = ImageReadOptions & { workspaceId?: string };
+
+export async function uploadImage(input: string | Blob, options?: ImageUploadOptions): Promise<UploadedImage> {
     if (typeof input !== "string") return storeImage(input, options);
     return storeImage(await fetchImageBlob(input, options), options);
 }
 
-async function storeImage(blob: Blob, options?: ImageReadOptions): Promise<UploadedImage> {
+async function storeImage(blob: Blob, options?: ImageUploadOptions): Promise<UploadedImage> {
     if (!blob.type.startsWith("image/")) {
         const { fileTypeFromBlob } = await import("file-type");
         const type = await fileTypeFromBlob(blob, { signal: options?.signal });
@@ -52,19 +54,24 @@ async function storeImage(blob: Blob, options?: ImageReadOptions): Promise<Uploa
         blob = blob.slice(0, blob.size, type.mime);
     }
     const storageKey = `image:${nanoid()}`;
+    const cacheKey = mediaCacheKey(storageKey);
+    const previewStorage = previewStore();
     const url = URL.createObjectURL(blob);
     try {
         const meta = await loadImageMeta(url, options);
         if (!meta) throw new Error(i18n.t("common.imageReadFailed"));
         throwIfAborted(options?.signal);
-        await saveMediaBlob(storageKey, blob);
+        if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
+        await saveMediaBlob(storageKey, blob, options?.workspaceId ? { workspaceId: options.workspaceId, signal: options.signal } : undefined);
         throwIfAborted(options?.signal);
-        objectUrls.set(mediaCacheKey(storageKey), url);
-        await storeImagePreview(storageKey, blob);
+        if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
+        objectUrls.set(cacheKey, url);
+        await storeImagePreview(storageKey, blob, cacheKey, previewStorage);
+        if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
         return { url, storageKey, width: meta.width, height: meta.height, bytes: blob.size, mimeType: blob.type.startsWith("image/") ? blob.type : "" };
     } catch (error) {
         URL.revokeObjectURL(url);
-        await removeMediaBlob(storageKey).catch(() => undefined);
+        if (mediaCacheKey(storageKey) === cacheKey) await removeMediaBlob(storageKey).catch(() => undefined);
         throw error;
     }
 }
@@ -161,19 +168,20 @@ export async function getImageBlob(storageKey: string) {
 
 // 缩略图按图片的 storageKey 另存一份 WebP，只放在本地 IndexedDB 里，不写进节点数据，也不参与导出和 WebDAV 同步。
 export function previewUrlFor(storageKey?: string) {
-    return storageKey ? previewUrls.get(storageKey) : undefined;
+    return storageKey ? previewUrls.get(mediaCacheKey(storageKey)) : undefined;
 }
 
 // 缩略图在后台补，生成完成后再让用到它的界面重渲染一次。
 export function subscribeImagePreviews(listener: () => void, storageKey?: string) {
     if (storageKey) {
-        let listeners = previewListenersByKey.get(storageKey);
-        if (!listeners) previewListenersByKey.set(storageKey, listeners = new Set());
+        const cacheKey = mediaCacheKey(storageKey);
+        let listeners = previewListenersByKey.get(cacheKey);
+        if (!listeners) previewListenersByKey.set(cacheKey, listeners = new Set());
         const subscribers = listeners;
         subscribers.add(listener);
         return () => {
             subscribers.delete(listener);
-            if (!subscribers.size && previewListenersByKey.get(storageKey) === subscribers) previewListenersByKey.delete(storageKey);
+            if (!subscribers.size && previewListenersByKey.get(cacheKey) === subscribers) previewListenersByKey.delete(cacheKey);
         };
     }
     previewListeners.add(listener);
@@ -186,69 +194,82 @@ export function getImagePreviewRevision() {
     return previewRevision;
 }
 
-function notifyImagePreviews(storageKey: string) {
+function notifyImagePreviews(cacheKey: string) {
     previewRevision += 1;
     previewListeners.forEach((listener) => listener());
-    previewListenersByKey.get(storageKey)?.forEach((listener) => listener());
+    previewListenersByKey.get(cacheKey)?.forEach((listener) => listener());
 }
 
-export async function ensureImagePreview(storageKey?: string) {
+export async function ensureImagePreview(storageKey?: string, options?: { cachedOnly?: boolean }) {
     if (!storageKey) return undefined;
-    const cached = previewUrls.get(storageKey);
+    const cacheKey = mediaCacheKey(storageKey);
+    const cached = previewUrls.get(cacheKey);
     if (cached) return cached;
-    const stored = await previewStore.getItem<StoredImagePreview>(storageKey).catch(() => null);
-    const loaded = previewUrls.get(storageKey);
+    const stored = await previewStore().getItem<StoredImagePreview>(storageKey).catch(() => null);
+    if (mediaCacheKey(storageKey) !== cacheKey) return undefined;
+    const loaded = previewUrls.get(cacheKey);
     if (loaded) return loaded;
-    if (stored?.version === IMAGE_PREVIEW_VERSION) return stored.blob ? cacheImagePreview(storageKey, stored.blob) : undefined;
-    queueImagePreview(storageKey);
+    if (stored?.version === IMAGE_PREVIEW_VERSION) return stored.blob ? cacheImagePreview(cacheKey, stored.blob) : undefined;
+    if (!options?.cachedOnly) queueImagePreview(storageKey, cacheKey, previewStore());
     return undefined;
 }
 
 // 缩略图生成排成一队，避免一次打开大量图片时同时解码。
-function queueImagePreview(storageKey: string) {
-    if (queuedPreviewKeys.has(storageKey)) return;
-    queuedPreviewKeys.add(storageKey);
+function queueImagePreview(storageKey: string, cacheKey: string, store: ReturnType<typeof previewStore>) {
+    if (queuedPreviewKeys.has(cacheKey)) return;
+    queuedPreviewKeys.add(cacheKey);
     previewQueue = previewQueue
         .then(async () => {
-            if (previewUrls.has(storageKey)) return;
+            if (mediaCacheKey(storageKey) !== cacheKey || previewUrls.has(cacheKey)) return;
             const url = await resolveImageUrl(storageKey);
-            if (url) await storeImagePreview(storageKey, await fetch(url).then((response) => response.blob()));
+            if (!url || mediaCacheKey(storageKey) !== cacheKey) return;
+            const original = await fetch(url).then((response) => response.blob());
+            if (mediaCacheKey(storageKey) !== cacheKey) return;
+            await storeImagePreview(storageKey, original, cacheKey, store);
         })
         .catch(() => undefined)
-        .finally(() => queuedPreviewKeys.delete(storageKey));
+        .finally(() => queuedPreviewKeys.delete(cacheKey));
 }
 
-async function storeImagePreview(storageKey: string, original: Blob) {
+async function storeImagePreview(storageKey: string, original: Blob, cacheKey = mediaCacheKey(storageKey), store = previewStore()) {
     const preview = await createImageThumbnail(original).catch(() => undefined);
-    await previewStore.setItem<StoredImagePreview>(storageKey, { version: IMAGE_PREVIEW_VERSION, blob: preview }).catch(() => undefined);
-    return preview ? cacheImagePreview(storageKey, preview) : undefined;
+    if (mediaCacheKey(storageKey) !== cacheKey) return undefined;
+    await store.setItem<StoredImagePreview>(storageKey, { version: IMAGE_PREVIEW_VERSION, blob: preview }).catch(() => undefined);
+    return preview && mediaCacheKey(storageKey) === cacheKey ? cacheImagePreview(cacheKey, preview) : undefined;
 }
 
-function cacheImagePreview(storageKey: string, preview: Blob) {
+function cacheImagePreview(cacheKey: string, preview: Blob) {
     const url = URL.createObjectURL(preview);
-    previewUrls.set(storageKey, url);
-    notifyImagePreviews(storageKey);
+    previewUrls.set(cacheKey, url);
+    notifyImagePreviews(cacheKey);
     return url;
 }
 
 async function deleteImagePreview(storageKey: string) {
-    const url = previewUrls.get(storageKey);
+    const cacheKey = mediaCacheKey(storageKey);
+    const url = previewUrls.get(cacheKey);
     if (url) URL.revokeObjectURL(url);
-    previewUrls.delete(storageKey);
-    if (url) notifyImagePreviews(storageKey);
-    await previewStore.removeItem(storageKey).catch(() => undefined);
+    previewUrls.delete(cacheKey);
+    if (url) notifyImagePreviews(cacheKey);
+    await previewStore().removeItem(storageKey).catch(() => undefined);
 }
 
 export async function setImageBlob(storageKey: string, blob: Blob) {
+    const cacheKey = mediaCacheKey(storageKey);
+    const store = previewStore();
     await saveMediaBlob(storageKey, blob);
+    if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
     await deleteImagePreview(storageKey);
-    await storeImagePreview(storageKey, blob);
+    if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
+    await storeImagePreview(storageKey, blob, cacheKey, store);
+    if (mediaCacheKey(storageKey) !== cacheKey) throw new Error("工作区已切换");
     const url = URL.createObjectURL(blob);
-    objectUrls.set(mediaCacheKey(storageKey), url);
+    objectUrls.set(cacheKey, url);
     return url;
 }
 
-export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }, options?: ImageReadOptions) {
+export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }, options?: ImageReadOptions & { workspaceId?: string }) {
+    if (!image.dataUrl && image.storageKey && options?.workspaceId) return readFileAsDataUrl(await readWorkspaceMediaBlob(options.workspaceId, image.storageKey, options.signal));
     const url = image.dataUrl || (await resolveImageUrl(image.storageKey, image.url || ""));
     if (!url || url.startsWith("data:")) return url;
     return readFileAsDataUrl(await fetchImageBlob(url, options));
@@ -282,7 +303,7 @@ export async function cleanupUnusedImages(usedData: unknown) {
         if (!usedKeys.has(key)) unused.push(key);
     });
     const orphanPreviews: string[] = [];
-    await previewStore.iterate((_value, key) => {
+    await previewStore().iterate((_value, key) => {
         if (!usedKeys.has(key)) orphanPreviews.push(key);
     });
     // Cached files can be discarded here; server files may still belong to another client.

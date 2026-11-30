@@ -7,8 +7,8 @@ export function remoteMediaUrl(url: string) {
     return `/api/remote-media?url=${encodeURIComponent(url)}`;
 }
 
-export async function readRemoteMediaBlob(url: string) {
-    const response = await fetch(remoteMediaUrl(url));
+export async function readRemoteMediaBlob(url: string, signal?: AbortSignal) {
+    const response = await fetch(remoteMediaUrl(url), { signal });
     if (!response.ok) throw new Error(i18n.t("common.imageDownloadFailed", { status: response.status }));
     return response.blob();
 }

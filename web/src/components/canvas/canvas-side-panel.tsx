@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
 import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dialog";
 import { fetchSourcePrompts, type Prompt } from "@/services/api/prompts";
 import { uploadMediaFile } from "@/services/file-storage";
-import { uploadImage } from "@/services/image-storage";
+import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { useImagePreview } from "@/hooks/use-image-preview";
 import { useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
@@ -410,7 +410,9 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
 
 const NodeThumbnail = memo(function NodeThumbnail({ storageKey, content, title }: { storageKey?: string; content?: string; title: string }) {
     const previewUrl = useImagePreview(storageKey);
-    return <img src={previewUrl || content} alt={title} loading="lazy" decoding="async" className="size-full object-cover" />;
+    useEffect(() => { void ensureImagePreview(storageKey, { cachedOnly: true }); }, [storageKey]);
+    const source = previewUrl || (!storageKey ? content : undefined);
+    return source ? <img src={source} alt={title} loading="lazy" decoding="async" className="size-full object-cover" /> : <ImageIcon className="size-5 opacity-60" aria-hidden="true" />;
 });
 
 function CheckMark({ checked, theme }: { checked: boolean; theme: CanvasTheme }) {
