@@ -30,7 +30,7 @@ import { canvasAgentProxyPath, forwardCanvasAgent } from "./src/server/canvas-ag
 import { homedir } from "node:os";
 import { consumeRegistrationCode, normalizeRegistrationEmail, readRegistrationConfig, redactRegistrationConfig, registrationPolicy, RegistrationError, saveRegistrationConfig, sendRegistrationCode, verifiedSsoRegistrationEmail, verifyRegistrationSmtp } from "./src/server/registration";
 import { normalizeUserPreferences } from "./src/lib/user-preferences";
-import { createGenerationTask, createGenerationWorker, GenerationTaskError, hideGenerationTask, listGenerationTasks, readGenerationTask, resumeGenerationTask } from "./src/server/generation-tasks";
+import { claimCreationScript, createGenerationTask, createGenerationWorker, finishCreationScript, GenerationTaskError, hideGenerationTask, listGenerationTasks, readGenerationTask, resumeGenerationTask } from "./src/server/generation-tasks";
 import type { ResolvedGenerationChannel } from "./src/server/generation-provider";
 import { GENERATION_MEDIA_LIMIT_BYTES, GENERATION_REQUEST_LIMIT_BYTES } from "./src/server/generation-media";
 
@@ -455,7 +455,17 @@ async function resolveGenerationChannel(model: string, kind: "image" | "video" |
 }
 
 function generationTaskAccess(): Plugin {
-    const options = { resolveChannel: resolveGenerationChannel, resolveChannels: resolveGenerationChannels };
+    const options = { resolveChannel: resolveGenerationChannel, resolveChannels: resolveGenerationChannels, resolveScriptChannel: async (model: string, kind: "image" | "video" | "text" | "audio"): Promise<ResolvedGenerationChannel> => {
+        const stored = asRecord(await readStoredServerConfig());
+        const config = asRecord(stored?.config);
+        const channels = Array.isArray(config?.channels) ? config.channels.map(asRecord) : [];
+        const separator = model.indexOf("::");
+        if (separator < 0) throw new GenerationTaskError("请选择明确的脚本模型渠道", 422);
+        const channel = channels.find((entry) => entry?.id === model.slice(0, separator));
+        const entry = Array.isArray(channel?.models) ? channel.models.map(asRecord).find((item) => item?.name === model.slice(separator + 2) && item.capability === kind) : null;
+        if (!channel || !entry || typeof entry.script !== "string" || !entry.script.trim() || typeof channel.baseUrl !== "string") throw new GenerationTaskError("脚本模型已变化或不可用", 422);
+        return { id: String(channel.id), baseUrl: providerBaseUrl(channel.baseUrl, channel.apiFormat), apiKey: "", apiFormat: channel.apiFormat as ResolvedGenerationChannel["apiFormat"], model: model.slice(separator + 2), script: entry.script };
+    } };
     const worker = createGenerationWorker(options);
     const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         const url = new URL(req.url || "/", "http://localhost");
@@ -464,6 +474,22 @@ function generationTaskAccess(): Plugin {
         try {
             const context = await workspaceContext(req, url);
             if (!context) return sendJson(res, 403, { error: "工作区不存在或无权访问" });
+            if (req.method === "POST" && url.pathname === "/api/generation-tasks/script/claim") {
+                if (!canWriteWorkspace(context)) return sendJson(res, 403, { error: "当前工作区为只读权限" });
+                const raw = await readRequestBuffer(req, maxAiRequestBytes, "生成请求过大");
+                let body: unknown;
+                try { body = JSON.parse(raw.toString("utf8")); } catch { return sendJson(res, 400, { error: "生成请求不是有效 JSON" }); }
+                return sendJson(res, 200, { ...(await claimCreationScript(context, body, options)) });
+            }
+            const scriptFinish = /^\/api\/generation-tasks\/script\/([^/]+)\/complete$/.exec(url.pathname);
+            if (req.method === "POST" && scriptFinish) {
+                if (!canWriteWorkspace(context)) return sendJson(res, 403, { error: "当前工作区为只读权限" });
+                const token = typeof req.headers["x-infinite-canvas-script-token"] === "string" ? req.headers["x-infinite-canvas-script-token"] : "";
+                const raw = await readRequestBuffer(req, maxAiRequestBytes, "生成结果过大");
+                let body: unknown;
+                try { body = JSON.parse(raw.toString("utf8")); } catch { return sendJson(res, 400, { error: "生成结果不是有效 JSON" }); }
+                return sendJson(res, 200, { task: await finishCreationScript(context, decodeURIComponent(scriptFinish[1]), token, body as { outputs?: unknown[] }) });
+            }
             const match = /^\/api\/generation-tasks(?:\/([^/]+)(?:\/(resume))?)?$/.exec(url.pathname);
             if (!match) return sendJson(res, 404, { error: "生成任务接口不存在" });
             const id = match[1] ? decodeURIComponent(match[1]) : "";
@@ -483,7 +509,7 @@ function generationTaskAccess(): Plugin {
             if (req.method === "DELETE" && id && !match[2]) { await hideGenerationTask(context, id); return sendJson(res, 200, { hidden: true }); }
             return sendJson(res, 405, { error: "Method not allowed" });
         } catch (error) {
-            if (error instanceof GenerationTaskError || error instanceof RequestBodyError) return sendJson(res, error.status, { error: error.message });
+            if (error instanceof GenerationTaskError || error instanceof RequestBodyError) return sendJson(res, error.status, { error: error.message, ...(error instanceof GenerationTaskError && error.code ? { code: error.code } : {}) });
             // Provider payloads and credentials never enter request logs or public error responses.
             return sendJson(res, 500, { error: "持久化生成任务服务暂时不可用" });
         }

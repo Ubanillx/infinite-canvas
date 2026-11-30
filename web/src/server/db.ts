@@ -188,6 +188,24 @@ async function ensureSchema(pool: Pool) {
         CREATE INDEX IF NOT EXISTS idx_generation_tasks_work ON generation_tasks(status, next_poll_at);
         ALTER TABLE generation_tasks DROP CONSTRAINT IF EXISTS generation_tasks_kind_check;
         ALTER TABLE generation_tasks ADD CONSTRAINT generation_tasks_kind_check CHECK (kind IN ('image', 'video', 'text', 'audio'));
+        ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_digest TEXT;
+        ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claim_hash TEXT;
+        ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claimed_by TEXT;
+        ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claimed_at TIMESTAMPTZ;
+        CREATE TABLE IF NOT EXISTS model_call_events (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            channel_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'uncertain')),
+            elapsed_ms INTEGER NOT NULL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_call_events_date ON model_call_events(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_generation_tasks_workspace_date ON generation_tasks(workspace_id, created_at DESC) WHERE script_digest IS NULL;
         ALTER TABLE media_files ADD COLUMN IF NOT EXISTS lifecycle_state TEXT NOT NULL DEFAULT 'staged' CHECK (lifecycle_state IN ('staged', 'ready'));
         ALTER TABLE media_files ADD COLUMN IF NOT EXISTS last_referenced_at TIMESTAMPTZ;
         ALTER TABLE media_files ADD COLUMN IF NOT EXISTS object_version TEXT NOT NULL DEFAULT '';
