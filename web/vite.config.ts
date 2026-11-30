@@ -429,10 +429,15 @@ async function resolveGenerationChannels(model: string, kind: "image" | "video" 
     if (entryOf(channels.find((channel) => channel.id === selectedId))?.script) throw new GenerationTaskError("脚本模型尚不支持持久化执行，请选择内建渠道模型", 422);
     const candidates = channels.flatMap((channel) => {
         const entry = entryOf(channel);
-        if (!entry || entry.script) return [];
+        if (!entry || entry.script || channel.textProtocol === "anthropic" && kind !== "text") return [];
         try {
             if (typeof channel.apiKey !== "string" || !channel.apiKey || typeof channel.baseUrl !== "string") return [];
-            const resolved: ResolvedGenerationChannel = { id: String(channel.id), baseUrl: providerBaseUrl(channel.baseUrl, channel.apiFormat), apiKey: channel.apiKey, apiFormat: channel.apiFormat as ResolvedGenerationChannel["apiFormat"], model: modelName };
+            const textProtocol = kind === "text" && (channel.apiFormat === "openai" || channel.apiFormat === "ark") ? channel.textProtocol : undefined;
+            const textMaxTokens = channel.textMaxTokens;
+            if (textProtocol === "anthropic" && (typeof textMaxTokens !== "number" || !Number.isSafeInteger(textMaxTokens) || textMaxTokens < 1)) return [];
+            const resolved: ResolvedGenerationChannel = { id: String(channel.id), baseUrl: providerBaseUrl(channel.baseUrl, channel.apiFormat), apiKey: channel.apiKey, apiFormat: channel.apiFormat as ResolvedGenerationChannel["apiFormat"], model: modelName,
+                ...(textProtocol === "anthropic" || textProtocol === "chat-completions" ? { textProtocol } : {}),
+                ...(textProtocol === "anthropic" && typeof textMaxTokens === "number" ? { textMaxTokens } : {}) };
             return [resolved];
         } catch {
             return [];
@@ -440,7 +445,7 @@ async function resolveGenerationChannels(model: string, kind: "image" | "video" 
     });
     if (!candidates.length) throw new GenerationTaskError("生成渠道未配置或模型能力不匹配", 422);
     if (!original && kind !== "image" && selectedId && !candidates.some((candidate) => candidate.id === selectedId)) throw new GenerationTaskError("生成渠道未配置或模型能力不匹配", 422);
-    const exact = original ? candidates.find((candidate) => candidate.id === original.id && candidate.baseUrl === original.baseUrl && candidate.apiFormat === original.apiFormat && candidate.model === original.model) : undefined;
+    const exact = original ? candidates.find((candidate) => candidate.id === original.id && candidate.baseUrl === original.baseUrl && candidate.apiFormat === original.apiFormat && candidate.model === original.model && (kind !== "text" || ((candidate.textProtocol || "responses") === (original.textProtocol || "responses") && (original.textProtocol !== "anthropic" || candidate.textMaxTokens === original.textMaxTokens)))) : undefined;
     if (original && !exact && kind !== "image") throw new GenerationTaskError("原生成渠道已变化，请恢复原配置后核对任务", 409);
     const first = exact || candidates.find((candidate) => candidate.id === selectedId);
     return first ? [first, ...candidates.filter((candidate) => candidate !== first)] : candidates;
@@ -1328,7 +1333,9 @@ function aiProviderProxy(): Plugin {
             const target = new URL(providerPath.replace(/^\/+/, ""), providerBase);
             if (target.origin !== providerBase.origin || !target.pathname.startsWith(providerBase.pathname)) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
             const normalizedProviderPath = `/${target.pathname.slice(providerBase.pathname.length)}`;
-            if (!isAllowedAiProviderPath(channel.apiFormat, normalizedProviderPath)) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
+            if ((channel.apiFormat === "openai" || channel.apiFormat === "ark") && channel.textProtocol === "anthropic"
+                ? !/^\/(?:messages|models)(?:\/|$)/.test(normalizedProviderPath)
+                : !isAllowedAiProviderPath(channel.apiFormat, normalizedProviderPath)) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
             target.search = requestUrl.search;
             const body = req.method === "GET" || req.method === "DELETE" ? undefined : await readRequestBuffer(req, maxAiRequestBytes, "AI request is too large");
             if (req.method === "POST") {
@@ -1349,7 +1356,10 @@ function aiProviderProxy(): Plugin {
             const headers = new Headers();
             const contentType = req.headers["content-type"];
             if (typeof contentType === "string") headers.set("content-type", contentType);
-            if (channel.apiFormat === "gemini") headers.set("x-goog-api-key", apiKey);
+            if ((channel.apiFormat === "openai" || channel.apiFormat === "ark") && channel.textProtocol === "anthropic") {
+                headers.set("x-api-key", apiKey);
+                headers.set("anthropic-version", "2023-06-01");
+            } else if (channel.apiFormat === "gemini") headers.set("x-goog-api-key", apiKey);
             else headers.set("authorization", `Bearer ${apiKey}`);
             const upstream = await fetch(target, { method: req.method, headers, body, redirect: "error", signal: controller.signal });
             res.statusCode = upstream.status;
