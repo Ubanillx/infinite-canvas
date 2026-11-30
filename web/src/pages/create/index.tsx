@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { App, Button, Drawer, Dropdown, Grid, Input, Modal, Tooltip } from "antd";
-import { ArrowUp, AudioLines, Check, ChevronDown, Download, Ellipsis, FolderPlus, History, ImageIcon, ImagePlus, MessageSquarePlus, PanelRight, Paperclip, Pencil, SlidersHorizontal, Sparkles, Trash2, Video, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, Download, Ellipsis, FolderPlus, History, ImageIcon, ImagePlus, MessageSquarePlus, PanelRight, Paperclip, Pencil, SlidersHorizontal, Sparkles, Square, Trash2, Video, X } from "lucide-react";
 import { nanoid } from "nanoid";
 import { useNavigate, useParams } from "react-router-dom";
 
@@ -25,11 +25,14 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { isGenerationTaskActive, SCRIPT_CONFIRMATION_CHANGED, type CreateGenerationTask, type GenerationTask, type GenerationTaskOutput, type GenerationTaskReference } from "@/types/generation-task";
 import { acceptsReference, creationAgentTools, getNextStep, getStepState, imageCountLimit, mediaKinds, mediaLabels, parseToolArguments, readCreationPlan, readGenerationProposal, suggestedModel, suggestedSettings, type CreationPlan, type GenerationProposal, type MediaKind } from "./create-agent";
 import { digestScript, finishSavedCreationScript, hasSavedScriptResult, startCreationScript } from "./creation-script";
+import { ReplyMarkdown } from "./reply-markdown";
+import { StreamingReply, type ReplyBuffer, type StreamingReplyHandle } from "./streaming-reply";
 
 type Entry = { id: string; role: "user" | "assistant"; text: string; languageModel?: string; kind?: MediaKind; requestId?: string; references?: GenerationTaskReference[]; request?: CreateGenerationTask; draft?: boolean; cancelled?: boolean; suggestion?: GenerationProposal["suggestion"]; draftSettings?: Record<string, unknown>; scriptDigest?: string; submissionError?: string; replacementId?: string };
 type Session = { id: string; title: string; createdAt: number; updatedAt: number; items: Entry[]; plans?: CreationPlan[]; languageModel?: string };
 type Reference = GenerationTaskReference & { url: string };
 type ComposerDraft = { prompt: string; references: Reference[]; languageModel?: string; sentEntryId?: string };
+type Reply = { sessionId: string; userId: string; languageModel: string; buffer: ReplyBuffer; draft: ComposerDraft; status: "streaming" | "saving" | "stopped" | "failed"; error?: string; result?: Session };
 
 const newSession = (): Session => ({ id: nanoid(), title: "新创作", createdAt: Date.now(), updatedAt: Date.now(), items: [] });
 const emptyComposer: ComposerDraft = { prompt: "", references: [] };
@@ -90,6 +93,8 @@ export default function CreatePage() {
     const inputRef = useRef<HTMLInputElement>(null);
     const historyButtonRef = useRef<HTMLButtonElement>(null);
     const threadRef = useRef<HTMLDivElement>(null);
+    const threadContentsRef = useRef<HTMLDivElement>(null);
+    const streamingReplyRef = useRef<StreamingReplyHandle>(null);
     const followLatest = useRef(true);
     const displayedThread = useRef("");
     const [sessions, setSessions] = useState<Session[]>([]);
@@ -98,6 +103,8 @@ export default function CreatePage() {
     const [historyOpen, setHistoryOpen] = useState(false);
     const [saving, setSaving] = useState(false);
     const [busy, setBusy] = useState(false);
+    const [replies, setReplies] = useState<Record<string, Reply>>({});
+    const [showLatest, setShowLatest] = useState(false);
     const [composers, setComposers] = useState<Record<string, ComposerDraft>>({});
     const [tasks, setTasks] = useState<GenerationTask[]>([]);
     const [loadError, setLoadError] = useState("");
@@ -108,6 +115,7 @@ export default function CreatePage() {
     const [verifiedRejections, setVerifiedRejections] = useState<Set<string>>(() => new Set());
     const [savedScriptResults, setSavedScriptResults] = useState<Set<string>>(() => new Set());
     const active = sessions.find((session) => session.id === activeId);
+    const activeReply = replies[activeId];
     const emptyConversation = !active?.items.length;
     const unresolved = active?.items.some((entry) => entry.requestId && !verifiedRejections.has(entry.requestId) && !tasks.some((task) => task.requestId === entry.requestId));
     const pendingPlan = active?.plans?.find((plan) => !plan.stopped && plan.steps.some((_, index) => getStepState(plan.entryIds[index], active.items, tasks) !== "done"));
@@ -124,7 +132,7 @@ export default function CreatePage() {
     const latestRequestId = latestEntry?.requestId;
     const latestTaskStatus = latestRequestId && tasks.find((task) => task.requestId === latestRequestId)?.status;
     const readOnly = getActiveWorkspace()?.role === "viewer";
-    const composerDisabled = busy || saving || readOnly;
+    const composerDisabled = busy || saving || readOnly || !!activeReply?.result;
 
     function editComposer(update: (current: ComposerDraft) => Partial<ComposerDraft>) {
         setComposers((current) => {
@@ -147,9 +155,22 @@ export default function CreatePage() {
         if (displayedThread.current !== activeId || followLatest.current) {
             scroller.scrollTop = scroller.scrollHeight;
             followLatest.current = true;
+            setShowLatest(false);
         }
         displayedThread.current = activeId;
     }, [activeId, dockHistory, historyOpen, latestEntryId, latestRequestId, latestTaskStatus, ready]);
+
+    useEffect(() => {
+        const scroller = threadRef.current;
+        const contents = threadContentsRef.current;
+        if (!scroller || !contents) return;
+        const observer = new ResizeObserver(() => {
+            if (followLatest.current) scroller.scrollTop = scroller.scrollHeight;
+            else setShowLatest(scroller.scrollHeight > scroller.scrollTop + scroller.clientHeight + 16);
+        });
+        observer.observe(contents);
+        return () => observer.disconnect();
+    }, [ready, activeId]);
 
     useEffect(() => {
         let mounted = true;
@@ -218,7 +239,7 @@ export default function CreatePage() {
         persisting.current = true;
         setSaving(true);
         try {
-            await saveWorkspaceData("create-workbench", { sessions: next }, { retryable: false });
+            await saveWorkspaceData("create-workbench", { sessions: next }, { retryable: false, reconcileLostResponse: true });
             assertWritable();
             sessionsRef.current = next;
             setSessions(next);
@@ -230,6 +251,36 @@ export default function CreatePage() {
 
     function saveSession(session: Session) {
         return persist([{ ...session, updatedAt: Date.now() }, ...sessionsRef.current.filter((item) => item.id !== session.id)]);
+    }
+
+    function clearReply(id: string) {
+        setReplies((current) => {
+            const next = { ...current };
+            delete next[id];
+            return next;
+        });
+    }
+
+    async function saveReply(reply: Reply) {
+        if (!reply.result) return;
+        setReplies((current) => ({ ...current, [reply.sessionId]: { ...reply, status: "saving", error: undefined } }));
+        try {
+            const saved = sessionsRef.current.find((item) => item.id === reply.sessionId);
+            if (!saved) throw new Error("创作记录已删除，无法保存回复");
+            await saveSession({ ...reply.result, title: saved.title });
+            clearReply(reply.sessionId);
+            setComposers((current) => {
+                const draft = current[reply.sessionId] || emptyComposer;
+                return { ...current, [reply.sessionId]: {
+                    ...draft,
+                    sentEntryId: undefined,
+                    prompt: draft.prompt === reply.draft.prompt ? "" : draft.prompt,
+                    references: draft.references.filter((reference) => !reply.draft.references.includes(reference)),
+                } };
+            });
+        } catch (error) {
+            setReplies((current) => ({ ...current, [reply.sessionId]: { ...reply, status: "failed", error: error instanceof Error ? error.message : "保存回复失败" } }));
+        }
     }
 
     function rememberTask(task: GenerationTask) {
@@ -357,6 +408,7 @@ export default function CreatePage() {
     async function send() {
         const text = prompt.trim();
         if (!text || submitting.current || persisting.current || uploading || !ready) return;
+        if (activeReply?.result) return void message.warning("请先保存已收到的回复");
         if (unresolved) return void message.warning("请先核对上一条生成任务，再继续提交");
         if (pendingPlan) return void message.warning("请先完成或结束当前创作计划");
         try { assertWritable(); } catch (error) { return void message.error(error instanceof Error ? error.message : "工作区不可写"); }
@@ -371,8 +423,16 @@ export default function CreatePage() {
         const entry: Entry = retryEntry || { id: nanoid(), role: "user", text, languageModel, references: capturedReferences };
         const controller = new AbortController();
         turn.current = controller;
+        const reply: Reply = { sessionId: session.id, userId: entry.id, languageModel, buffer: { current: "" }, draft: composer, status: "streaming" };
+        const onDelta = (value: string) => {
+            if (turn.current !== controller || controller.signal.aborted || getActiveWorkspace()?.id !== workspaceId) return;
+            reply.buffer.current = value;
+            streamingReplyRef.current?.refresh();
+        };
         try {
             const updated = retryEntry ? session : await saveEntry({ ...session, languageModel }, entry);
+            controller.signal.throwIfAborted();
+            setReplies((current) => ({ ...current, [updated.id]: reply }));
             if (!retryEntry) setComposers((current) => {
                 const draft = current[activeId] || emptyComposer;
                 const next = { ...current, [updated.id]: draft === composer ? { ...draft, sentEntryId: entry.id } : draft };
@@ -388,13 +448,16 @@ export default function CreatePage() {
                 return { role: item.role, content: [{ type: "text" as const, text: content }, ...images.map((url) => ({ type: "image_url" as const, image_url: { url } }))] };
             }));
             assertWritable();
-            if (controller.signal.aborted) return;
+            controller.signal.throwIfAborted();
+            let resultSession: Session;
             if (languageScript) {
-                const answer = await requestImageQuestion({ ...config, model: languageModel }, messages, () => {}, { signal: controller.signal });
-                if (!controller.signal.aborted) await saveSession({ ...updated, items: [...updated.items, { id: nanoid(), role: "assistant", text: answer }] });
+                const answer = await requestImageQuestion({ ...config, model: languageModel }, messages, onDelta, { signal: controller.signal });
+                controller.signal.throwIfAborted();
+                reply.buffer.current = answer;
+                resultSession = { ...updated, items: [...updated.items, { id: nanoid(), role: "assistant", text: answer }] };
             } else {
-                const result = await requestTextTools({ ...config, model: languageModel }, [{ role: "system", content: systemPrompt }, ...messages], creationAgentTools, { signal: controller.signal });
-                if (controller.signal.aborted) return;
+                const result = await requestTextTools({ ...config, model: languageModel }, [{ role: "system", content: systemPrompt }, ...messages], creationAgentTools, { signal: controller.signal, onDelta });
+                controller.signal.throwIfAborted();
                 const response: Entry[] = [];
                 if (result.content) response.push({ id: nanoid(), role: "assistant", text: result.content });
                 const plan = result.toolCalls.filter((call) => call.function.name === "create_plan").map((call) => readCreationPlan(parseToolArguments(call.function.arguments))).find((steps) => steps !== null);
@@ -404,13 +467,17 @@ export default function CreatePage() {
                     if (draft) response.push({ id: nanoid(), role: "assistant", text: draft.prompt, kind: draft.kind, suggestion: draft.suggestion, references: capturedReferences.filter((reference) => acceptsReference(draft.kind, reference.kind)), draft: true });
                 }
                 if (!response.length && !plan) response.push({ id: nanoid(), role: "assistant", text: "模型没有返回可用内容，请重试。" });
-                await saveSession({ ...updated, items: [...updated.items, ...response], plans: plan ? [...(updated.plans || []), { sourceId: entry.id, steps: plan, entryIds: [] }] : updated.plans });
+                reply.buffer.current = result.content;
+                resultSession = { ...updated, items: [...updated.items, ...response], plans: plan ? [...(updated.plans || []), { sourceId: entry.id, steps: plan, entryIds: [] }] : updated.plans };
             }
-            setComposers((current) => {
-                const draft = current[updated.id] || emptyComposer;
-                return { ...current, [updated.id]: { prompt: draft.prompt === prompt ? "" : draft.prompt, references: draft.references.filter((reference) => !references.includes(reference)) } };
-            });
-        } catch (error) { if (!controller.signal.aborted) message.error(error instanceof Error ? error.message : "请求未完成，请核对记录后重试"); }
+            await saveReply({ ...reply, result: resultSession });
+        } catch (error) {
+            const stopped = controller.signal.aborted;
+            const reason = error instanceof Error ? error.message : "请求未完成，请重试";
+            if (getActiveWorkspace()?.id === workspaceId && sessionsRef.current.some((item) => item.id === reply.sessionId && item.items.some((saved) => saved.id === reply.userId))) {
+                setReplies((current) => ({ ...current, [reply.sessionId]: { ...reply, status: stopped ? "stopped" : "failed", error: stopped ? undefined : reason } }));
+            } else if (!stopped) message.error(reason);
+        }
         finally { turn.current = null; submitting.current = false; setBusy(false); }
     }
 
@@ -509,6 +576,7 @@ export default function CreatePage() {
         onOk: async () => {
             const next = sessionsRef.current.filter((item) => item.id !== session.id);
             await persist(next);
+            clearReply(session.id);
             if (activeId === session.id) navigate("/create");
         },
     });
@@ -568,8 +636,9 @@ export default function CreatePage() {
         <div ref={threadRef} className={emptyConversation ? "mt-auto shrink-0 px-3 pt-5 sm:px-5" : "thin-scrollbar min-h-0 flex-1 overflow-y-auto px-3 sm:px-5"} onScroll={(event) => {
             const element = event.currentTarget;
             followLatest.current = element.scrollHeight - element.scrollTop - element.clientHeight <= 16;
+            setShowLatest(!followLatest.current);
         }}>
-            <div className="mx-auto max-w-3xl space-y-4 py-5 sm:py-6">
+            <div ref={threadContentsRef} className="mx-auto max-w-3xl space-y-4 py-5 sm:py-6">
                 {emptyConversation ? <div className="text-center">
                     <div className="mx-auto mb-4 grid size-10 place-items-center rounded-xl border border-border bg-card"><Sparkles size={19} aria-hidden /></div>
                     <h2 className="text-2xl font-semibold sm:text-[28px]">开始创作</h2>
@@ -598,7 +667,8 @@ export default function CreatePage() {
                                 {turnModel && <span className="truncate text-xs font-normal text-muted-foreground" title={modelOptionLabel(config, turnModel)}>{modelOptionLabel(config, turnModel)}</span>}
                             </div>
                             {entry.draft && entry.kind ? <GenerationDraft entry={entry} kind={entry.kind} title={stepTitle} config={config} disabled={composerDisabled} readOnly={readOnly} confirmationBlocked={Boolean(unresolved)} onCancel={() => void cancelDraft(entry)} onConfirm={(text, selected, draftConfig, refs) => void confirmDraft(entry, text, selected, draftConfig, refs)} /> :
-                                <div className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${user ? "ml-auto w-fit max-w-full rounded-xl rounded-br-sm bg-muted px-3 py-2.5 sm:max-w-[90%] sm:px-4" : compactResult ? "text-muted-foreground" : ""}`}>{entry.text}{entry.cancelled && <span className="ml-2 text-xs text-muted-foreground">已取消</span>}</div>}
+                                user ? <div className="ml-auto w-fit max-w-full whitespace-pre-wrap break-words rounded-xl rounded-br-sm bg-muted px-3 py-2.5 text-sm leading-relaxed sm:max-w-[90%] sm:px-4">{entry.text}</div> :
+                                    <div className={compactResult ? "text-muted-foreground" : undefined}><ReplyMarkdown text={entry.text} />{entry.cancelled && <span className="text-xs text-muted-foreground">已取消</span>}</div>}
                             {generatedWith && <div className={`break-words text-xs text-muted-foreground ${user ? "text-right" : ""}`}>生成模型 · {modelOptionLabel(config, generatedWith)}</div>}
                             {plan && stepStates && <section aria-label="创作计划" className="relative space-y-1.5 rounded-xl border border-border bg-card px-3 py-2 text-sm sm:px-4">
                                 <details className="group/plan">
@@ -658,8 +728,27 @@ export default function CreatePage() {
                         </div>
                     </article>;
                 })}
+                {activeReply && <article aria-label="当前助手回复" className="grid grid-cols-[1.75rem_minmax(0,1fr)] items-start gap-2 sm:gap-3">
+                    <span className="grid size-7 place-items-center rounded-lg border border-border bg-card" aria-hidden><Sparkles size={14} /></span>
+                    <div className="min-w-0 space-y-2">
+                        <div className="flex min-h-7 min-w-0 items-center gap-2 text-sm font-medium">
+                            <span className="shrink-0">创作助手</span><span className="truncate text-xs font-normal text-muted-foreground">{modelOptionLabel(config, activeReply.languageModel)}</span>
+                        </div>
+                        <StreamingReply key={activeReply.userId} ref={streamingReplyRef} buffer={activeReply.buffer} streaming={activeReply.status === "streaming"} />
+                        {activeReply.status === "saving" && <p role="status" className="text-xs text-muted-foreground">正在保存回复…</p>}
+                        {activeReply.status === "stopped" && <p role="status" className="text-xs text-muted-foreground">回复已停止，当前内容尚未完成。</p>}
+                        {activeReply.status === "failed" && <p role="alert" className="break-words text-sm text-muted-foreground">{activeReply.result ? "回复已收到，保存失败。" : "回复中断。"}{activeReply.error}</p>}
+                        {!readOnly && activeReply.status === "failed" && activeReply.result && <Button size="small" disabled={busy || saving} onClick={() => void saveReply(activeReply)}>重新保存回复</Button>}
+                        {!readOnly && !activeReply.result && activeReply.status !== "streaming" && composer.sentEntryId === activeReply.userId && <Button size="small" disabled={busy || saving} onClick={() => void send()}>重试回复</Button>}
+                    </div>
+                </article>}
             </div>
         </div>
+        {!emptyConversation && showLatest && <div className="flex shrink-0 justify-center py-1"><Button size="small" icon={<ArrowDown size={14} />} onClick={() => {
+            followLatest.current = true;
+            setShowLatest(false);
+            if (threadRef.current) threadRef.current.scrollTop = threadRef.current.scrollHeight;
+        }}>回到最新</Button></div>}
         <div className={`shrink-0 px-3 pb-3 sm:px-5 sm:pb-5 ${emptyConversation ? "mb-auto" : ""}`}>
             <div className="mx-auto max-w-3xl rounded-xl border border-border bg-card p-2 transition-colors focus-within:border-muted-foreground/40 sm:p-3">
                 {references.length > 0 && <div className="thin-scrollbar mb-2 flex max-h-24 flex-wrap gap-2 overflow-y-auto p-1">{references.map((reference, index) => <div className="relative" key={`${reference.storageKey}-${index}`}>
@@ -678,7 +767,8 @@ export default function CreatePage() {
                         <Tooltip title="添加参考素材"><Button type="text" icon={<Paperclip size={16} />} aria-label="添加参考素材" disabled={composerDisabled || uploading} onClick={() => inputRef.current?.click()} /></Tooltip>
                         {languageScript && <span className="text-xs text-muted-foreground">此模型仅支持对话</span>}
                     </div>
-                    <Button className="shrink-0" type="primary" icon={<ArrowUp size={17} />} aria-label="发送" loading={busy || uploading} disabled={!prompt.trim() || saving || readOnly} onClick={() => void send()} />
+                    {busy && activeReply?.status === "streaming" ? <Button className="shrink-0" icon={<Square size={14} />} aria-label="停止回复" onClick={() => turn.current?.abort()} /> :
+                        <Button className="shrink-0" type="primary" icon={<ArrowUp size={17} />} aria-label="发送" loading={busy || uploading} disabled={!prompt.trim() || saving || readOnly || !!activeReply?.result} onClick={() => void send()} />}
                 </div>
             </div>
         </div>
