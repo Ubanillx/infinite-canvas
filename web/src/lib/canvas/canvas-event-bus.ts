@@ -1,5 +1,6 @@
 import localforage from "localforage";
 
+import { getActiveWorkspace } from "@/lib/workspace";
 import type { PluginStorage } from "@/types/canvas-plugin";
 
 // Lightweight canvas event bus for communication between nodes and plugins.
@@ -27,21 +28,26 @@ export function onCanvasEvent(event: string, handler: Handler) {
 }
 
 // Private plugin storage isolated by pluginId namespace.
-const stores = new Map<string, LocalForage>();
+const storage = localforage.createInstance({ name: "infinite-canvas-plugins", storeName: "workspace_data" });
 
 export function createPluginStorage(pluginId: string): PluginStorage {
-    let store = stores.get(pluginId);
-    if (!store) {
-        store = localforage.createInstance({ name: "infinite-canvas-plugins", storeName: pluginId });
-        stores.set(pluginId, store);
+    const workspaceId = getActiveWorkspace()?.id;
+    function scopedKey(key: string, write = false) {
+        const workspace = getActiveWorkspace();
+        if (!workspaceId || workspace?.id !== workspaceId || write && workspace.role === "viewer") throw new Error("插件数据不可访问");
+        return JSON.stringify([workspaceId, pluginId, key]);
     }
     return {
-        get: (key) => store!.getItem(key),
+        async get<T>(key: string) {
+            const value = await storage.getItem<T>(scopedKey(key));
+            scopedKey(key);
+            return value;
+        },
         set: async (key, value) => {
-            await store!.setItem(key, value);
+            await storage.setItem(scopedKey(key, true), value);
         },
         remove: async (key) => {
-            await store!.removeItem(key);
+            await storage.removeItem(scopedKey(key, true));
         },
     };
 }

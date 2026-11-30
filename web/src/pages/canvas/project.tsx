@@ -56,7 +56,9 @@ import { flushCanvasSave, useCanvasStore } from "@/stores/canvas/use-canvas-stor
 import type { TemplateCanvasContext } from "@/lib/agent/agent-template-tools";
 import { useCanvasGenerationTasks } from "@/pages/canvas/hooks/use-canvas-generation-tasks";
 import { useAgentBridge } from "@/pages/canvas/hooks/use-agent-bridge";
-import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
+import { FullscreenPluginPanel, usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
+import type { PluginProjectHost } from "@/lib/canvas/plugin-project";
+import { readWorkspaceDataReceipt } from "@/services/workspace-data";
 import { CanvasScene } from "@/pages/canvas/components/canvas-scene";
 import { buildNodeMentionReferences, getGroupResourceNodes, isCanvasReferenceNode, reuseCanvasResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
@@ -877,7 +879,9 @@ function InfiniteCanvasPage() {
         setContextMenu,
     });
 
-    const { pluginHost, renderPluginPanel, buildNodeToolbarItems } = usePluginHost({
+    const pluginWorkspaceId = useRef(getActiveWorkspace()?.id || "").current;
+    const isPluginProjectActive = useCallback(() => templateActiveRef.current && templateLoadedProjectRef.current === projectId && window.location.pathname === `/canvas/${encodeURIComponent(projectId)}` && Boolean(openProject(projectId)), [openProject, projectId]);
+    const { pluginHost, renderPluginPanel, buildNodeToolbarItems, closePanel } = usePluginHost({
         effectiveConfig,
         isAiConfigReady,
         openConfigDialog,
@@ -888,7 +892,105 @@ function InfiniteCanvasPage() {
         setNodes,
         setDialogNodeId,
         applyAgentOps,
+        workspaceId: pluginWorkspaceId,
+        isActive: isPluginProjectActive,
     });
+    const pluginImports = useRef(new Map<string, {
+        nodes: CanvasNodeData[];
+        connections: CanvasConnection[];
+        attempted: boolean;
+        pending?: ReturnType<PluginProjectHost["importMedia"]>;
+        commit?: Awaited<ReturnType<PluginProjectHost["importMedia"]>>;
+    }>());
+    const pluginProjectHost = useMemo<PluginProjectHost>(() => {
+        async function commit(nodes: CanvasNodeData[], connections = connectionsRef.current) {
+            const workspace = getActiveWorkspace();
+            if (workspace?.id !== pluginWorkspaceId || workspace.role === "viewer" || !isPluginProjectActive()) throw new Error("当前画布或工作区不可写");
+            nodesRef.current = nodes;
+            connectionsRef.current = connections;
+            setNodes(nodes);
+            setConnections(connections);
+            updateProject(projectId, { nodes, connections });
+            return flushCanvasSave(pluginWorkspaceId, { reconcileLostResponse: true });
+        }
+        return {
+            workspaceId: pluginWorkspaceId,
+            projectId,
+            isActive: isPluginProjectActive,
+            getNode: (id) => getCanvasNodeIndex(nodesRef.current).byId.get(id) || null,
+            getUpstream: (id) => (getCanvasConnectionIndex(connectionsRef.current).incoming.get(id) || []).flatMap(({ fromNodeId }) => {
+                const node = getCanvasNodeIndex(nodesRef.current).byId.get(fromNodeId);
+                return node ? [node] : [];
+            }),
+            saveScene: (id, pluginScene) => commit(nodesRef.current.map((node) => node.id === id ? { ...node, metadata: { ...node.metadata, pluginScene } } : node)),
+            async importMedia(id, files, importId, check, signal) {
+                const key = `${pluginWorkspaceId}:${projectId}:${id}:${importId}`;
+                let operation = pluginImports.current.get(key);
+                if (!operation) {
+                    operation = { nodes: [], connections: [], attempted: false };
+                    const index = getCanvasNodeIndex(nodesRef.current).byId;
+                    for (let item = 0; item < files.length; item++) {
+                        const node = index.get(`plugin-import:${id}:${importId}:${item}`);
+                        if (!node) break;
+                        operation.nodes.push(node);
+                        operation.connections.push({ id: `plugin-import-edge:${id}:${importId}:${item}`, fromNodeId: id, toNodeId: node.id });
+                    }
+                    operation.attempted = operation.nodes.length > 0;
+                    pluginImports.current.set(key, operation);
+                }
+                if (operation.commit) return operation.commit;
+                if (operation.pending) return operation.pending;
+                const staged = operation;
+                staged.pending = (async () => {
+                    check();
+                    if (staged.attempted) {
+                        const receipt = await readWorkspaceDataReceipt<{ state?: { projects?: Array<{ id: string; nodes: CanvasNodeData[]; connections: CanvasConnection[] }> } }>("canvas", pluginWorkspaceId, signal);
+                        check();
+                        const projects = receipt.payload?.state?.projects;
+                        const saved = Array.isArray(projects) ? projects.find((item) => item?.id === projectId) : undefined;
+                        const savedNodes = new Map((Array.isArray(saved?.nodes) ? saved.nodes : []).map((node) => [node.id, node]));
+                        const savedEdges = new Map((Array.isArray(saved?.connections) ? saved.connections : []).map((edge) => [edge.id, edge]));
+                        if (staged.nodes.length === files.length && staged.nodes.every((node) => savedNodes.get(node.id)?.metadata?.storageKey === node.metadata?.storageKey) && staged.connections.every((edge) => {
+                            const savedEdge = savedEdges.get(edge.id);
+                            return savedEdge?.fromNodeId === edge.fromNodeId && savedEdge.toNodeId === edge.toNodeId;
+                        })) {
+                            staged.commit = { ...receipt.commit, nodeIds: staged.nodes.map((node) => node.id) };
+                            return staged.commit;
+                        }
+                    }
+                    const source = getCanvasNodeIndex(nodesRef.current).byId.get(id)!;
+                    for (let index = staged.nodes.length; index < files.length; index++) {
+                        check();
+                        const file = files[index];
+                        const media = file.type.startsWith("image/") ? await uploadImage(file, { workspaceId: pluginWorkspaceId, signal }) : await uploadMediaFile(file, "video", { workspaceId: pluginWorkspaceId, signal });
+                        check();
+                        const image = file.type.startsWith("image/");
+                        const downstream = new Set((getCanvasConnectionIndex(connectionsRef.current).outgoing.get(id) || []).map((edge) => edge.toNodeId));
+                        const y = [...nodesRef.current, ...staged.nodes].reduce((bottom, node) => downstream.has(node.id) || staged.nodes.includes(node) ? Math.max(bottom, node.position.y + node.height + 32) : bottom, source.position.y);
+                        const node: CanvasNodeData = {
+                            id: `plugin-import:${id}:${importId}:${index}`,
+                            title: file.name,
+                            type: image ? CanvasNodeType.Image : CanvasNodeType.Video,
+                            ...fitNodeSize(media.width || 1280, media.height || 720, image ? undefined : VIDEO_NODE_MAX_WIDTH, image ? undefined : VIDEO_NODE_MAX_HEIGHT),
+                            metadata: image ? imageMetadata(media as Awaited<ReturnType<typeof uploadImage>>) : videoMetadata(media as UploadedFile),
+                            position: { x: source.position.x + source.width + 32, y },
+                        };
+                        staged.nodes.push(node);
+                        staged.connections.push({ id: `plugin-import-edge:${id}:${importId}:${index}`, fromNodeId: id, toNodeId: node.id });
+                    }
+                    check();
+                    const existingNodes = new Set(nodesRef.current.map((node) => node.id));
+                    const existingEdges = new Set(connectionsRef.current.map((edge) => edge.id));
+                    staged.attempted = true;
+                    const result = await commit(appendPlacedNodes(nodesRef.current, staged.nodes.filter((node) => !existingNodes.has(node.id))), [...connectionsRef.current, ...staged.connections.filter((edge) => !existingEdges.has(edge.id))]);
+                    staged.commit = { ...result, nodeIds: staged.nodes.map((node) => node.id) };
+                    return staged.commit;
+                })();
+                try { return await staged.pending; }
+                finally { staged.pending = undefined; }
+            },
+        };
+    }, [isPluginProjectActive, pluginWorkspaceId, projectId, updateProject]);
     const createNode = useCallback(
         (type: CanvasNodeTypeId, position?: Position) => {
             const targetPosition = position || getCanvasCenter();
@@ -1586,7 +1688,7 @@ function InfiniteCanvasPage() {
     const handleGlobalMouseUp = useCallback(
         (event: MouseEvent) => {
             connectionMoveTask.cancel();
-            finishNodeDrag(event.clientX, event.clientY);
+            if (dragRef.current.pointerId == null) finishNodeDrag(event.clientX, event.clientY);
 
             selectionBoxRef.current = null;
             setSelectionBox(null);
@@ -1619,7 +1721,8 @@ function InfiniteCanvasPage() {
                 selectionBoxRef.current = null;
                 setSelectionBox(null);
             }
-            finishNodeDrag(event.clientX, event.clientY);
+            const pointerId = dragRef.current.pointerId;
+            if (pointerId === event.pointerId || (pointerId == null && event.pointerType === "mouse")) finishNodeDrag(event.clientX, event.clientY);
         };
         const cancelNodeDrag = () => {
             selectionMoveTask.flush();
@@ -1627,6 +1730,10 @@ function InfiniteCanvasPage() {
             selectionBoxRef.current = null;
             setSelectionBox(null);
             finishNodeDrag();
+        };
+        const handlePointerCancel = (event: PointerEvent) => {
+            const pointerId = dragRef.current.pointerId;
+            if (pointerId == null || pointerId === event.pointerId) cancelNodeDrag();
         };
         window.addEventListener("mousemove", handleGlobalMouseMove);
         window.addEventListener("mouseup", handleGlobalMouseUp);

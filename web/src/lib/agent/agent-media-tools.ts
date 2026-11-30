@@ -27,7 +27,7 @@ type TemplatePackage = {
 const storageKeyPattern = /^(image|video|audio|file|video-reference|audio-reference):[A-Za-z0-9_-]+$/;
 const mediaRefPattern = /^@media\/\d+$/;
 const nodeFields = ["id", "type", "title", "position", "width", "height", "metadata"];
-const metadataFields = ["templateInput", "content", "composerContent", "prompt", "status", "fontSize", "generationMode", "generationType", "model", "reasoningEffort", "size", "quality", "background", "count", "textCount", "texts", "primaryTextId", "seconds", "vquality", "generateAudio", "watermark", "videoMode", "audioVoice", "audioFormat", "audioSpeed", "audioInstructions", "references", "naturalWidth", "naturalHeight", "freeResize", "images", "primaryImageId", "storageKey", "mimeType", "bytes", "durationMs", "groupId"];
+const metadataFields = ["templateInput", "content", "composerContent", "prompt", "status", "fontSize", "generationMode", "generationType", "model", "reasoningEffort", "size", "quality", "background", "count", "textCount", "texts", "primaryTextId", "seconds", "vquality", "generateAudio", "watermark", "videoMode", "audioVoice", "audioFormat", "audioSpeed", "audioInstructions", "references", "naturalWidth", "naturalHeight", "freeResize", "images", "primaryImageId", "storageKey", "mimeType", "bytes", "durationMs", "groupId", "pluginScene"];
 
 function record(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === "object" && !Array.isArray(value);
@@ -152,6 +152,17 @@ function validateGraph(content: unknown) {
         if (node.metadata === undefined) continue;
         fields(node.metadata, metadataFields, "节点元数据");
         validateMetadata(node.metadata);
+        if (node.metadata.pluginScene !== undefined) {
+            fields(node.metadata.pluginScene, ["data", "attachments"], "插件场景");
+            const { data, attachments } = node.metadata.pluginScene;
+            if (!node.type.includes(":") || !record(data) || !Array.isArray(attachments)) throw new Error("插件场景无效");
+            const slots = new Set<string>();
+            for (const attachment of attachments) {
+                fields(attachment, ["slot", "storageKey"], "插件场景附件");
+                if (typeof attachment.slot !== "string" || !attachment.slot || slots.has(attachment.slot) || typeof attachment.storageKey !== "string") throw new Error("插件场景附件无效");
+                slots.add(attachment.slot);
+            }
+        }
         if (node.metadata.templateInput && node.type !== "text" && node.type !== "image") throw new Error("只有文本和图片节点可作为模板输入");
     }
     for (const node of content.nodes) {
@@ -213,6 +224,7 @@ function mapMedia(content: CanvasTemplateContent, map: (value: string) => string
             }
         });
         if (metadata.references) metadata.references = metadata.references.map((value) => value.startsWith("template-input:") ? value : reference(value));
+        if (metadata.pluginScene) metadata.pluginScene.attachments.forEach((item) => { item.storageKey = reference(item.storageKey); });
         if (metadata.texts) metadata.texts.forEach((item) => { item.content = exactContent(item.content); });
     });
     return content;

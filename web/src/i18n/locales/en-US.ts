@@ -323,6 +323,11 @@ export default {
         dataUnsaved: "Workspace data was not saved",
         refresh: "Refresh",
     },
+    directorDeskPlugin: { title: "3D Director Desk", description: "Stage scenes, position cameras, and add shots to the canvas", bundled: "Built in" },
+    channelAssistant: {
+        insertReply: "Insert into canvas", insertFailed: "Couldn't insert the reply into the canvas.", context: "Canvas references (selected and upstream)", imageReadFailed: "Couldn't read image \"{{title}}\".", referenceImages: "View reference images",
+        title: "Channel model assistant", model: "Text model", chooseModel: "Choose a text model with tool support", placeholder: "Describe what to do on this canvas…", send: "Send", stop: "Stop", newChat: "New chat", history: "Chat history", empty: "Ask about this canvas or have the assistant prepare edits and generation.", readOnly: "This workspace is read-only. The assistant can inspect the canvas.", confirm: "Apply actions", decline: "Cancel actions", working: "Replying…", noReply: "The model returned no reply.", actionCanceled: "Canvas actions canceled.", actionDone: "Canvas actions submitted.", actionStale: "Canvas nodes have changed. Request the action again.", invalidAction: "The model returned invalid canvas actions.", textToolsUnsupported: "This text model's custom script does not support canvas tools.", remove: "Delete chat",
+    },
     workbench: {
         logs: "Generation history",
         settings: "Settings",

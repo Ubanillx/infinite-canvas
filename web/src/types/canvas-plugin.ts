@@ -65,6 +65,32 @@ export type CanvasNodeContext = {
     closePanel: () => void;
     // Plugin-private persistence isolated by namespace.
     storage: PluginStorage;
+    project?: CanvasPluginProject;
+};
+
+export type CanvasExtensionPoint<T = unknown> = { id: string; parse: (value: unknown) => T };
+export type CanvasExtensionContribution = { point: CanvasExtensionPoint | string; id: string; value: unknown };
+export type CanvasPluginCommit = { workspaceId: string; domain: string; revision: number; updatedAt: string | null };
+export type CanvasPluginCommand<Input, Output> = {
+    id: string;
+    write?: boolean;
+    parseInput: (value: unknown) => Input;
+    parseOutput: (value: unknown) => Output;
+};
+export type CanvasPluginProject = {
+    workspaceId: string;
+    projectId: string;
+    nodeId: string;
+    readOnly: boolean;
+    signal: AbortSignal;
+    getNode: () => CanvasNodeData;
+    getUpstream: () => CanvasNodeData[];
+    listExtensions: <T>(point: CanvasExtensionPoint<T>) => Array<{ id: string; value: T; signal: AbortSignal }>;
+    registerCommand: <Input, Output>(command: CanvasPluginCommand<Input, Output>, run: (input: Input, signal: AbortSignal) => Promise<Output> | Output) => () => void;
+    executeCommand: <Input, Output>(command: CanvasPluginCommand<Input, Output>, input: Input, signal?: AbortSignal) => Promise<Output>;
+    readMedia: (storageKey: string, signal?: AbortSignal) => Promise<Blob>;
+    saveScene: (scene: unknown, keys: string[], added: Array<{ key: string; file: Blob }>, signal?: AbortSignal) => Promise<CanvasPluginCommit>;
+    importMedia: (files: File[], importId: string, signal?: AbortSignal) => Promise<CanvasPluginCommit & { nodeIds: string[] }>;
 };
 
 export type PluginStorage = {
@@ -110,7 +136,9 @@ export type CanvasNodeDefinition = {
     hasSourceHandle?: boolean; // Right-side output handle; defaults to true.
     hidePanel?: boolean; // Prevents click/create from opening a lower panel; intended for display-only nodes.
     transparentBackground?: boolean; // Makes the node card transparent so SVG or vector content blends into the canvas.
+    touchDrag?: boolean; // Allows direct touch and pen dragging on the card surface.
     autoOpenPanel?: boolean; // Opens a custom Panel on click; automatic opening otherwise applies only to built-ins.
+    panelPresentation?: "fullscreen";
     useBuiltinPanel?: CanvasBuiltinPanelConfig; // Reuses the built-in generation panel instead of a custom Panel.
     // Lets the host provide an Interaction/Move toolbar toggle and control pointer events through metadata.interactive.
     interactionToggle?: boolean;
@@ -143,5 +171,6 @@ export type CanvasPlugin = {
     minAppVersion?: string;
     css?: string; // Injected when enabled and removed when uninstalled or disabled.
     nodes: CanvasNodeDefinition[];
+    extensions?: CanvasExtensionContribution[];
     setup?: (app: CanvasPluginApp) => void | (() => void);
 };

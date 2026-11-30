@@ -1,4 +1,5 @@
 import { PLUGIN_REGISTRY_URL } from "@/constant/env";
+import i18n from "@/i18n";
 
 // An official registry item whose entry has been resolved to an absolute URL.
 export type OfficialPluginEntry = {

@@ -323,6 +323,11 @@ export default {
         dataUnsaved: "工作区数据未保存",
         refresh: "刷新",
     },
+    directorDeskPlugin: { title: "3D 导演台", description: "布置场景、规划机位并将分镜添加到画布", bundled: "内置" },
+    channelAssistant: {
+        insertReply: "插入画布", insertFailed: "无法将回复插入画布。", context: "画布引用（选中及上游）", imageReadFailed: "无法读取图片「{{title}}」。", referenceImages: "查看引用图片",
+        title: "渠道模型助手", model: "文本模型", chooseModel: "选择支持工具调用的文本模型", placeholder: "描述要在此画布完成的操作…", send: "发送", stop: "停止", newChat: "新对话", history: "对话记录", empty: "可以询问当前画布，或让助手准备节点修改和生成。", readOnly: "此工作区为只读，助手可读取画布。", confirm: "执行操作", decline: "取消操作", working: "正在回复…", noReply: "模型未返回回复。", actionCanceled: "已取消画布操作。", actionDone: "已提交画布操作。", actionStale: "画布节点已变动，请重新请求此操作。", invalidAction: "模型返回的画布操作无效。", textToolsUnsupported: "此文本模型的自定义脚本不支持画布工具调用。", remove: "删除对话",
+    },
     workbench: {
         logs: "生成记录",
         settings: "参数",

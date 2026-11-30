@@ -12,6 +12,7 @@ import { forwardAiResponse, failAiResponse } from "./src/server/ai-response";
 import { collectProviderUsage, readModelStatistics, recordModelCall, type ModelCallStatistic } from "./src/server/model-statistics";
 import { openRemoteMedia, publicHttpsAddress, RemoteMediaError } from "./src/server/remote-media";
 import react from "@vitejs/plugin-react";
+import { directorStudioDocument } from "./director-studio-plugin";
 import { defineConfig, type Plugin } from "vite";
 
 import { parseChangelog } from "./src/lib/release";
@@ -1779,7 +1780,7 @@ function localPluginsManifest(): Plugin {
 export default defineConfig({
     base: process.env.VITE_BASE || "/",
     optimizeDeps: { include: ["file-type"] },
-    plugins: [react(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), generationTaskAccess(), serverConfigStorage(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
+    plugins: [react(), directorStudioDocument(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), generationTaskAccess(), serverConfigStorage(), modelStatisticsAccess(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
     preview: { allowedHosts: (process.env.INFINITE_CANVAS_ALLOWED_HOSTS || "ubuntu-server").split(",").map((host) => host.trim()).filter(Boolean) },
     resolve: {
         alias: {

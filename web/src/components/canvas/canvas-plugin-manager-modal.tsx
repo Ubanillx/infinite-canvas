@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { App, Button, Input, Modal, Popconfirm, Switch, Tabs } from "antd";
-import { AlertTriangle, Download, Puzzle, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, Box, Download, Puzzle, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { installPluginFromUrl, setPluginEnabled, uninstallPlugin, updatePlugin } from "@/lib/canvas/plugin-loader";
+import { directorDeskPluginId, installPluginFromUrl, setPluginEnabled, uninstallPlugin, updatePlugin } from "@/lib/canvas/plugin-loader";
 import { fetchOfficialPlugins, hasUpgrade, type OfficialPluginEntry } from "@/lib/canvas/plugin-registry";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { usePluginStore, type InstalledPlugin } from "@/stores/canvas/use-plugin-store";
@@ -13,7 +13,8 @@ export function CanvasPluginManagerModal({ open, onClose }: { open: boolean; onC
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { message } = App.useApp();
-    const plugins = usePluginStore((state) => state.plugins);
+    const installedPlugins = usePluginStore((state) => state.plugins);
+    const plugins = useMemo(() => installedPlugins.filter((plugin) => plugin.id !== directorDeskPluginId), [installedPlugins]);
     const [url, setUrl] = useState("");
     const [installing, setInstalling] = useState(false);
     const [busyId, setBusyId] = useState<string | null>(null);
@@ -30,7 +31,7 @@ export function CanvasPluginManagerModal({ open, onClose }: { open: boolean; onC
         setLoadingOfficial(true);
         setOfficialError(null);
         try {
-            setOfficial(await fetchOfficialPlugins());
+            setOfficial((await fetchOfficialPlugins()).filter((plugin) => plugin.id !== directorDeskPluginId));
         } catch (error) {
             setOfficialError(error instanceof Error ? error.message : String(error));
         } finally {
@@ -193,7 +194,10 @@ export function CanvasPluginManagerModal({ open, onClose }: { open: boolean; onC
         </div>
     );
 
-    const localTab = <div className="thin-scrollbar max-h-[52vh] space-y-2 overflow-auto">{localPlugins.map((record) => row(record.id, <Puzzle className="size-4" />, record.name, record.version, record.description || record.url, installedControls(record)))}</div>;
+    const localTab = <div className="thin-scrollbar max-h-[52vh] space-y-2 overflow-auto">
+        {row(directorDeskPluginId, <Box className="size-4" />, t("directorDeskPlugin.title"), "1.0.0", t("directorDeskPlugin.description"), <span className="text-xs text-muted-foreground">{t("directorDeskPlugin.bundled")}</span>)}
+        {localPlugins.map((record) => row(record.id, <Puzzle className="size-4" />, record.name, record.version, record.description || record.url, installedControls(record)))}
+    </div>;
 
     const thirdPartyTab = (
         <div className="space-y-3">
@@ -209,7 +213,7 @@ export function CanvasPluginManagerModal({ open, onClose }: { open: boolean; onC
 
     const tabs = [
         { key: "official", label: t("canvas.plugins.official"), children: officialTab },
-        ...(localPlugins.length > 0 ? [{ key: "local", label: t("canvas.plugins.local"), children: localTab }] : []),
+        { key: "local", label: t("canvas.plugins.local"), children: localTab },
         { key: "third", label: t("canvas.plugins.thirdParty"), children: thirdPartyTab },
     ];
 

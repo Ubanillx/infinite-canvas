@@ -1,10 +1,13 @@
-import { registerNodeDefinitions, unregisterPluginNodes } from "@/lib/canvas/node-registry";
+import { getNodeDefinition, getNodePluginId, registerNodeDefinitions, unregisterPluginNodes } from "@/lib/canvas/node-registry";
+import { registerCanvasExtensions } from "@/lib/canvas/plugin-extensions";
 import { getPluginRuntime } from "@/lib/canvas/plugin-runtime";
 import { usePluginStore, type InstalledPlugin } from "@/stores/canvas/use-plugin-store";
 import type { CanvasPlugin } from "@/types/canvas-plugin";
 import i18n from "@/i18n";
 
 const cleanups = new Map<string, () => void>();
+export const directorDeskPluginId = "director-desk";
+const bundledPlugins = new Set(["builtin", directorDeskPluginId]);
 
 // A remote plugin may export CanvasPlugin directly or a factory that receives runtime and returns CanvasPlugin.
 // The factory uses runtime.React so the bundle does not need its own React copy.
@@ -25,21 +28,30 @@ async function evaluatePluginSource(source: string): Promise<CanvasPlugin> {
 function assertPlugin(plugin: unknown): asserts plugin is CanvasPlugin {
     const value = plugin as Partial<CanvasPlugin> | null;
     if (!value || typeof value !== "object") throw new Error(i18n.t("canvas.pluginErrors.invalidExport"));
-    if (!value.id || !Array.isArray(value.nodes) || !value.nodes.length) throw new Error(i18n.t("canvas.pluginErrors.missingFields"));
+    if (typeof value.id !== "string" || !value.id || !Array.isArray(value.nodes) || !value.nodes.length && !value.extensions?.length) throw new Error(i18n.t("canvas.pluginErrors.missingFields"));
 }
 
-export function activatePlugin(plugin: CanvasPlugin) {
-    registerNodeDefinitions(plugin.nodes, plugin.id);
+export function activatePlugin(plugin: CanvasPlugin, bundled = false) {
+    if ((!bundled && bundledPlugins.has(plugin.id)) || plugin.nodes.some(({ type }) => (
+        (bundledPlugins.has(type.split(":", 1)[0]) && !bundled) || (getNodeDefinition(type) && getNodePluginId(type) !== plugin.id)
+    ))) throw new Error("插件与现有插件或内置节点重名");
     const runtime = getPluginRuntime();
     const disposers: Array<() => void> = [];
-    // Inject declared styles when enabled and remove them when disabled or uninstalled.
-    if (plugin.css) disposers.push(runtime.injectCSS(plugin.css, plugin.id));
-    const cleanup = plugin.setup?.(runtime);
-    if (typeof cleanup === "function") disposers.push(cleanup);
-    if (disposers.length) cleanups.set(plugin.id, () => disposers.forEach((dispose) => dispose()));
+    try {
+        if (plugin.extensions?.length) disposers.push(registerCanvasExtensions(plugin.id, plugin.extensions));
+        if (plugin.css) disposers.push(runtime.injectCSS(plugin.css, plugin.id));
+        const cleanup = plugin.setup?.(runtime);
+        if (typeof cleanup === "function") disposers.push(cleanup);
+        registerNodeDefinitions(plugin.nodes, plugin.id);
+        if (disposers.length) cleanups.set(plugin.id, () => disposers.forEach((dispose) => dispose()));
+    } catch (error) {
+        disposers.forEach((dispose) => dispose());
+        throw error;
+    }
 }
 
 export function deactivatePlugin(pluginId: string) {
+    if (bundledPlugins.has(pluginId)) return;
     cleanups.get(pluginId)?.();
     cleanups.delete(pluginId);
     unregisterPluginNodes(pluginId);
@@ -62,8 +74,8 @@ export async function installPluginFromUrl(url: string, opts?: { official?: bool
     const source = await fetchPluginSource(opts?.bustCache ? withCacheBust(url) : url);
     const plugin = await evaluatePluginSource(source);
     deactivatePlugin(plugin.id); // Replace the previous version.
-    usePluginStore.getState().upsert({ id: plugin.id, name: plugin.name || plugin.id, version: plugin.version || "0.0.0", description: plugin.description, url, source, enabled: true, official: opts?.official });
     activatePlugin(plugin);
+    usePluginStore.getState().upsert({ id: plugin.id, name: plugin.name || plugin.id, version: plugin.version || "0.0.0", description: plugin.description, url, source, enabled: true, official: opts?.official });
     return plugin;
 }
 
@@ -73,15 +85,17 @@ export async function updatePlugin(record: InstalledPlugin) {
 }
 
 export async function setPluginEnabled(record: InstalledPlugin, enabled: boolean) {
-    usePluginStore.getState().setEnabled(record.id, enabled);
     if (!enabled) {
         deactivatePlugin(record.id);
+        usePluginStore.getState().setEnabled(record.id, false);
         return;
     }
     // Reload local plugins from their URL when enabled because the cached source may be stale.
     const source = record.local ? await fetchPluginSource(withCacheBust(record.url)) : record.source;
     const plugin = await evaluatePluginSource(source);
+    if (plugin.id !== record.id) throw new Error("插件身份已变化");
     activatePlugin(plugin);
+    usePluginStore.getState().setEnabled(record.id, true);
 }
 
 export function uninstallPlugin(id: string) {
@@ -95,6 +109,12 @@ let loaded = false;
 export async function ensurePluginsLoaded() {
     if (loaded) return;
     loaded = true;
+    try {
+        const directorDesk = (await import("@/director-studio/host/plugin")).default;
+        activatePlugin(directorDesk, true);
+    } catch (error) {
+        console.error("[plugin] Failed to load the director desk", error);
+    }
     await usePluginStore.persist.rehydrate();
     await loadLocalPlugins(); // Discover disabled local plugins first, then activate all enabled records.
     const records = usePluginStore.getState().plugins.filter((record) => record.enabled);
@@ -130,6 +150,7 @@ async function loadLocalPlugins() {
             try {
                 const source = await fetchPluginSource(withCacheBust(url));
                 const plugin = await evaluatePluginSource(source);
+                if (bundledPlugins.has(plugin.id)) return;
                 const existing = store.plugins.find((item) => item.id === plugin.id);
                 store.upsert({
                     id: plugin.id,
