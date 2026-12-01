@@ -35,7 +35,7 @@ function useCanvasImageLoaded(storageKey?: string) {
         });
         return () => { active = false; };
     }, [storageKey]);
-    return result?.key === storageKey ? result.url : undefined;
+    return result && result.key === storageKey ? result.url : undefined;
 }
 
 type CanvasNodeProps = {

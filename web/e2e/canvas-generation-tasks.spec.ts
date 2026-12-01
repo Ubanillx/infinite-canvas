@@ -136,6 +136,14 @@ async function stableMedia(request: APIRequestContext, headers: Record<string, s
 }
 
 test("image batch preserves slot IDs and partial results after the canvas is closed", async ({ page, request }) => {
+    const renderErrors: string[] = [];
+    const collectRenderErrors = (target: Page) => {
+        target.on("pageerror", (error) => renderErrors.push(error.message));
+        target.on("console", (message) => {
+            if (message.type() === "error" && /Cannot read properties of undefined|ErrorBoundary|error during render/.test(message.text())) renderErrors.push(message.text());
+        });
+    };
+    collectRenderErrors(page);
     const workspace = await currentWorkspace(request);
     const scene = await seed(request, workspace, [node("batch", "image", 2)]);
     await selectWorkspace(page, workspace);
@@ -151,6 +159,10 @@ test("image batch preserves slot IDs and partial results after the canvas is clo
         const slotIds = before.metadata!.images!.map((image) => image.id);
         expect(slotIds).toHaveLength(2);
         expect(before.metadata!.generationTask).toMatchObject({ requestId: created.requestId, slotIds });
+        await expect(page.locator('[data-node-id="batch"]')).toBeVisible();
+        await page.getByRole("button", { name: "图片组已收起", exact: true }).click();
+        await expect(page.getByRole("button", { name: "图片组已展开", exact: true })).toBeVisible();
+        expect(renderErrors).toEqual([]);
         await page.close();
         await worker.tick();
         await expect.poll(async () => (await scene.task(created.id)).status).toBe("needs_attention");
@@ -158,6 +170,7 @@ test("image batch preserves slot IDs and partial results after the canvas is clo
         expect(result.outputs).toHaveLength(1);
         await stableMedia(request, scene.headers, result);
         const reopened = await page.context().newPage();
+        collectRenderErrors(reopened);
         await open(reopened);
         await expect.poll(async () => (await snapshot(reopened)).find((item) => item.id === "batch")?.metadata?.images?.filter((image) => image.storageKey).length).toBe(1);
         const restored = (await snapshot(reopened)).find((item) => item.id === "batch")!;
@@ -175,6 +188,10 @@ test("image batch preserves slot IDs and partial results after the canvas is clo
         expect(restored.width).toBe(restored.height);
         await reopened.reload();
         await expect.poll(async () => (await snapshot(reopened)).find((item) => item.id === "batch")?.metadata?.storageKey).toBe(result.outputs[0].storageKey);
+        await reopened.getByRole("button", { name: "图片组已收起", exact: true }).press("Enter");
+        await expect(reopened.getByRole("button", { name: "图片组已展开", exact: true })).toBeVisible();
+        await expect.poll(() => reopened.locator('[data-node-id="batch"] img').first().evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+        expect(renderErrors).toEqual([]);
         expect((await snapshot(reopened)).find((item) => item.id === "batch")!.metadata!.primaryImageId).toBe(primary);
         expect(posts).toHaveLength(1);
         expect(submits).toBe(2);
