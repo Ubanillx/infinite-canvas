@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Image Studio history loading
+
+- Open or return to Image Studio while either history source is slow. Check that the prompt editor, New creation, and navigation are usable, that records from a completed source appear immediately, and that the history area shows skeleton cards while it waits. With reduced motion enabled, the skeleton stays static.
+- Check that titles and counts appear before thumbnails, which load as they scroll into view. The badge on each compact card shows the number of images actually generated, including zero for failed generations and the available count for partial results. Opening a record should allow previewing and downloading its originals.
+- Simulate a history failure and verify that the inline retry preserves visible records and prompt text. Quickly switch between records and verify that a late image stays with its original record.
+- Isolated Chromium with mock responses covered slow history and media, non-overlapping polls, navigation away and back, stale responses, inline retry, the static skeleton and count badge at 390px in dark mode, the history drawer, and downloading an original from a legacy record. Live workspace acceptance is pending.
+
 ## Canvas sidebar prompt library
 
 - With no external sources configured, open the canvas sidebar’s Prompt Library and check that it shows prompts visible to the active workspace and their example thumbnails. Search the list, open a prompt to view its text and example image, and insert it as a text node with its original title.

@@ -1,8 +1,9 @@
 import { BookOpen, CheckSquare, ClipboardPaste, Download, FolderPlus, History, ImagePlus, LoaderCircle, PenLine, Plus, SlidersHorizontal, Sparkles, Trash2, Upload } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { App, Button, Checkbox, ConfigProvider, Drawer, Image, Input, Modal, Tag, Tooltip, Typography } from "antd";
 import localforage from "localforage";
 import { useMediaDownload } from "@/hooks/use-media-download";
+import { useImagePreview } from "@/hooks/use-image-preview";
 import { useTranslation } from "react-i18next";
 
 import { ReferenceOrderButtons } from "@/components/workbench/reference-order-buttons";
@@ -17,7 +18,7 @@ import { modelOptionLabel, resolveModelScript, useConfigStore, useEffectiveConfi
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
 import { formatDuration } from "@/lib/image-utils";
-import { deleteStoredImages, getImageBlob, ensureImagePreview, getImagePreviewRevision, previewUrlFor, resolveImageUrl, subscribeImagePreviews, uploadImage } from "@/services/image-storage";
+import { deleteStoredImages, getImageBlob, ensureImagePreview, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { requestEdit, requestGeneration } from "@/services/api/image";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
@@ -71,20 +72,20 @@ type GenerationLog = {
     quality: string;
     status: "success" | "failed";
     images: GeneratedImage[];
+    taskResults?: GenerationResult[];
 };
 
 type GenerationLogConfig = Pick<AiConfig, "model" | "imageModel" | "quality" | "size" | "count">;
 
 type UpdateAiConfig = <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
 
-const LOG_STORE_KEY = "infinite-canvas:image_generation_logs";
-const logStore = localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_generation_logs") });
+type HistorySource = { logs: GenerationLog[]; status: "loading" | "ready" | "error" };
+const initialHistory: HistorySource = { logs: [], status: "loading" };
 
 export default function ImagePage() {
     const { message } = App.useApp();
     const { t } = useTranslation();
     const downloadMedia = useMediaDownload();
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const dragDepthRef = useRef(0);
     const composerRef = useRef<HTMLElement>(null);
@@ -99,7 +100,9 @@ export default function ImagePage() {
     const [prompt, setPrompt] = useState("");
     const [references, setReferences] = useState<ReferenceImage[]>([]);
     const [results, setResults] = useState<GenerationResult[]>([]);
-    const [logs, setLogs] = useState<GenerationLog[]>([]);
+    const [legacyHistory, setLegacyHistory] = useState(initialHistory);
+    const [taskHistory, setTaskHistory] = useState(initialHistory);
+    const [logStore] = useState(() => localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName("image_generation_logs") }));
     const [running, setRunning] = useState(false);
     const [logsOpen, setLogsOpen] = useState(false);
     const [settingsOpen, setSettingsOpen] = useState(false);
@@ -121,12 +124,18 @@ export default function ImagePage() {
     const agentTaskIdRef = useRef<string | undefined>(undefined);
     const submittingRef = useRef(false);
     const selectedTaskIdRef = useRef<string | null>(null);
-    const refreshSequenceRef = useRef(0);
+    const historyMountedRef = useRef(false);
+    const taskHistoryRequestRef = useRef<Promise<void> | null>(null);
+    const legacyHistoryRequestRef = useRef<Promise<void> | null>(null);
     const taskRetryCountsRef = useRef(new Map<string, number>());
     const taskRetryCountsSeededRef = useRef(false);
     const pageWorkspaceIdRef = useRef(getActiveWorkspace()?.id);
     const workspaceChangedRef = useRef(false);
     const pageWorkspaceIsCurrent = () => getActiveWorkspace()?.id === pageWorkspaceIdRef.current;
+    const canApplyHistory = () => historyMountedRef.current && pageWorkspaceIsCurrent();
+    const logs = useMemo(() => [...taskHistory.logs, ...legacyHistory.logs].sort((a, b) => b.createdAt - a.createdAt), [taskHistory.logs, legacyHistory.logs]);
+    const historyLoading = taskHistory.status === "loading" || legacyHistory.status === "loading";
+    const historyFailed = taskHistory.status === "error" || legacyHistory.status === "error";
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim());
@@ -140,9 +149,13 @@ export default function ImagePage() {
     }, [running, startedAt]);
 
     useEffect(() => {
-        void refreshLogs().catch(() => undefined);
-        const timer = window.setInterval(() => { void refreshLogs().catch(() => undefined); }, 2500);
-        return () => window.clearInterval(timer);
+        historyMountedRef.current = true;
+        refreshHistory();
+        const timer = window.setInterval(refreshHistory, 2500);
+        return () => {
+            historyMountedRef.current = false;
+            window.clearInterval(timer);
+        };
     }, []);
 
     const addReferences = async (files?: FileList | null) => {
@@ -264,8 +277,11 @@ export default function ImagePage() {
             submitted = true;
             if (getActiveWorkspace()?.id !== workspaceId) { setRunning(false); return; }
             selectedTaskIdRef.current = task.id;
-            setPreviewLog(await imageTaskLog(task));
-            await refreshLogs().catch(() => undefined);
+            const log = imageTaskLog(task);
+            setPreviewLog(log);
+            setResults(log.taskResults || []);
+            setRunning(isGenerationTaskActive(task));
+            void refreshTasksAfterChange().catch(() => undefined);
             if (agentTaskId) updateAgentTask(agentTaskId, { status: "running", error: undefined });
         } catch (error) {
             const detail = error instanceof Error ? error.message : t("workbench.generationFailed");
@@ -306,9 +322,16 @@ export default function ImagePage() {
     };
 
     const addResultToReferences = async (image: GeneratedImage, index: number) => {
-        const stored = await uploadImage(image.dataUrl);
-        setReferences((value) => [...value, { id: nanoid(), name: `result-${index + 1}.png`, type: stored.mimeType, dataUrl: stored.url, storageKey: stored.storageKey }]);
-        message.success(t("imageWorkbench.addedReference"));
+        try {
+            if (!pageWorkspaceIsCurrent()) throw new Error(t("common.imageReadFailed"));
+            const input = image.storageKey ? await resolveImageUrl(image.storageKey, image.dataUrl) : image.dataUrl;
+            if (!input || !pageWorkspaceIsCurrent()) throw new Error(t("common.imageReadFailed"));
+            const stored = await uploadImage(input);
+            setReferences((value) => [...value, { id: nanoid(), name: `result-${index + 1}.png`, type: stored.mimeType, dataUrl: stored.url, storageKey: stored.storageKey }]);
+            message.success(t("imageWorkbench.addedReference"));
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("common.imageReadFailed"));
+        }
     };
 
     const saveResultToAssets = async (image: GeneratedImage, index: number) => {
@@ -357,15 +380,30 @@ export default function ImagePage() {
         setSelectedLogIds([]);
         setPreviewLog(null);
         selectedTaskIdRef.current = null;
+        if (!submittingRef.current) setRunning(false);
     };
 
-    const saveLegacyLog = async (log: GenerationLog) => {
-        if (!pageWorkspaceIsCurrent()) return;
-        await logStore.setItem(log.id, serializeLog(log));
-        if (!pageWorkspaceIsCurrent()) return;
-        const next = await refreshLogs(false);
-        if (pageWorkspaceIsCurrent()) await saveWorkspaceData("image-workbench", { logs: next.filter((item) => !item.taskId).map(serializeLog) }).catch(() => undefined);
+    const changeLegacyLogs = async (update: (logs: GenerationLog[]) => GenerationLog[], updateCache: () => Promise<unknown>) => {
+        const previous = legacyHistoryRequestRef.current;
+        const request = (async () => {
+            await previous?.catch(() => undefined);
+            if (!pageWorkspaceIsCurrent()) return;
+            const current = await readStoredLogs(logStore);
+            if (!pageWorkspaceIsCurrent()) return;
+            const logs = update(current);
+            await saveWorkspaceData("image-workbench", { logs: logs.map(serializeLog) });
+            if (canApplyHistory()) setLegacyHistory({ logs, status: "ready" });
+            await updateCache().catch(() => undefined);
+        })();
+        legacyHistoryRequestRef.current = request;
+        try { await request; }
+        finally { if (legacyHistoryRequestRef.current === request) legacyHistoryRequestRef.current = null; }
     };
+
+    const saveLegacyLog = (log: GenerationLog) => changeLegacyLogs(
+        (current) => [log, ...current],
+        () => logStore.setItem(log.id, serializeLog(log)),
+    ).catch(() => message.error(t("imageWorkbench.saveLogFailed")));
 
     const deleteSelectedLogs = () => {
         if (!pageWorkspaceIsCurrent()) return message.error("工作区已切换，请刷新工作台后再操作");
@@ -374,54 +412,94 @@ export default function ImagePage() {
         const imageKeys = legacy.flatMap((log) => log.images.map((image) => image.storageKey).filter((key): key is string => Boolean(key)));
         void (async () => {
             const workspaceId = getActiveWorkspace()?.id;
-            if (workspaceId) await Promise.all(selected.filter((log) => log.taskId).map((log) => hideGenerationTask(workspaceId, log.taskId!)));
-            await Promise.all([deleteStoredImages(imageKeys), ...legacy.map((log) => logStore.removeItem(log.id))]);
-            const next = await readStoredLogs(false);
-            await saveWorkspaceData("image-workbench", { logs: next.filter((log) => !log.taskId).map(serializeLog) });
-            await refreshLogs();
+            const taskIds = selected.flatMap((log) => log.taskId ? [log.taskId] : []);
+            if (workspaceId && taskIds.length) {
+                await Promise.all(taskIds.map((id) => hideGenerationTask(workspaceId, id)));
+                void refreshTasksAfterChange().catch(() => undefined);
+            }
+            if (legacy.length) {
+                await changeLegacyLogs(
+                    (current) => current.filter((log) => !selectedLogIds.includes(log.id)),
+                    () => Promise.all(legacy.map((log) => logStore.removeItem(log.id))),
+                );
+                if (pageWorkspaceIsCurrent()) await deleteStoredImages(imageKeys);
+            }
         })().catch((error) => message.error(error instanceof Error ? error.message : t("workbench.generationFailed")));
         if (previewLog && selectedLogIds.includes(previewLog.id)) {
+            selectedTaskIdRef.current = null;
             setPreviewLog(null);
             setResults([]);
+            if (!submittingRef.current) setRunning(false);
         }
         setSelectedLogIds([]);
         setDeleteConfirmOpen(false);
     };
 
-    const refreshLogs = async (preferRemote = true) => {
+    const refreshHistory = (retryOnly = false) => {
         if (!pageWorkspaceIsCurrent()) {
             if (!workspaceChangedRef.current) {
                 workspaceChangedRef.current = true;
                 selectedTaskIdRef.current = null;
                 taskRetryCountsRef.current.clear();
                 taskRetryCountsSeededRef.current = false;
-                setPrompt(""); setReferences([]); setResults([]); setLogs([]); setPreviewLog(null);
+                setPrompt(""); setReferences([]); setResults([]); setPreviewLog(null);
+                setTaskHistory({ logs: [], status: "ready" }); setLegacyHistory({ logs: [], status: "ready" });
                 setRunning(false); setSelectedLogIds([]); setSelectedResultIndex(0);
             }
-            return [];
+            return;
         }
-        const sequence = ++refreshSequenceRef.current;
-        const workspaceId = getActiveWorkspace()?.id;
-        const [legacy, tasks] = await Promise.all([readStoredLogs(preferRemote), workspaceId ? listGenerationTasks(workspaceId, "image") : Promise.resolve([])]);
-        if (!pageWorkspaceIsCurrent()) return [];
-        tasks.forEach((task) => {
-            if (taskRetryCountsSeededRef.current) notifyImageTaskRetry(taskRetryCountsRef.current, task);
-            else taskRetryCountsRef.current.set(task.id, task.retryCount || 0);
-        });
-        taskRetryCountsSeededRef.current = true;
-        const next = [...await Promise.all(tasks.map(imageTaskLog)), ...legacy].sort((a, b) => b.createdAt - a.createdAt);
-        if (sequence !== refreshSequenceRef.current || !pageWorkspaceIsCurrent() || getActiveWorkspace()?.id !== workspaceId) return next;
-        setLogs(next);
-        const selected = tasks.find((task) => task.id === selectedTaskIdRef.current);
-        if (selected) {
-            setPreviewLog(next.find((log) => log.id === selected.id) || null);
-            setResults(imageTaskResults(selected));
-            setRunning(isGenerationTaskActive(selected));
+        if (!retryOnly || taskHistory.status === "error") void refreshTaskHistory().catch(() => undefined);
+        if ((!retryOnly || legacyHistory.status === "error") && !legacyHistoryRequestRef.current) {
+            const request = readStoredLogs(logStore).then((logs) => {
+                if (canApplyHistory()) setLegacyHistory({ logs, status: "ready" });
+            }).catch(() => {
+                if (canApplyHistory()) setLegacyHistory((value) => value.status === "error" ? value : { ...value, status: "error" });
+            }).finally(() => {
+                if (legacyHistoryRequestRef.current === request) legacyHistoryRequestRef.current = null;
+            });
+            legacyHistoryRequestRef.current = request;
         }
-        return next;
     };
 
-    const previewGenerationLog = async (log: GenerationLog) => {
+    const refreshTaskHistory = () => {
+        if (taskHistoryRequestRef.current) return taskHistoryRequestRef.current;
+        const workspaceId = pageWorkspaceIdRef.current;
+        if (!workspaceId || !canApplyHistory()) return Promise.resolve();
+        const request = listGenerationTasks(workspaceId, "image").then((tasks) => {
+            if (!canApplyHistory()) return;
+            for (const task of tasks) {
+                if (taskRetryCountsSeededRef.current) notifyImageTaskRetry(taskRetryCountsRef.current, task);
+                else taskRetryCountsRef.current.set(task.id, task.retryCount || 0);
+            }
+            taskRetryCountsSeededRef.current = true;
+            const logs = tasks.map(imageTaskLog);
+            setTaskHistory({ logs, status: "ready" });
+            const selected = logs.find((log) => log.taskId === selectedTaskIdRef.current);
+            if (selected && !submittingRef.current) {
+                setPreviewLog(selected);
+                setResults(selected.taskResults || []);
+                setRunning(Boolean(selected.taskResults?.some((result) => result.status === "pending")));
+            }
+        }).catch((error) => {
+            if (canApplyHistory()) setTaskHistory((value) => value.status === "error" ? value : { ...value, status: "error" });
+            throw error;
+        }).finally(() => { taskHistoryRequestRef.current = null; });
+        taskHistoryRequestRef.current = request;
+        return request;
+    };
+
+    const refreshTasksAfterChange = async () => {
+        await taskHistoryRequestRef.current?.catch(() => undefined);
+        await refreshTaskHistory();
+    };
+
+    const retryHistory = () => {
+        setTaskHistory((value) => value.status === "error" ? { ...value, status: "loading" } : value);
+        setLegacyHistory((value) => value.status === "error" ? { ...value, status: "loading" } : value);
+        refreshHistory(true);
+    };
+
+    const previewGenerationLog = (log: GenerationLog) => {
         if (!pageWorkspaceIsCurrent()) return message.error("工作区已切换，请刷新工作台后再操作");
         selectedTaskIdRef.current = log.taskId || null;
         setPreviewLog(log);
@@ -432,11 +510,23 @@ export default function ImagePage() {
         if (log.config.quality) updateConfig("quality", log.config.quality);
         if (log.config.size) updateConfig("size", log.config.size);
         if (log.config.count) updateConfig("count", log.config.count);
-        if (log.taskId) {
-            const task = (await listGenerationTasks(getActiveWorkspace()!.id, "image")).find((item) => item.id === log.taskId);
-            setResults(task ? imageTaskResults(task) : []);
-        } else setResults(log.images.map((image) => ({ id: image.id, status: "success", image })));
+        setResults(log.taskResults || log.images.map((image) => ({ id: image.id, status: "success", image })));
+        if (!submittingRef.current) setRunning(Boolean(log.taskResults?.some((result) => result.status === "pending")));
         setSelectedResultIndex(0);
+        if (log.taskId) return;
+        const workspaceId = pageWorkspaceIdRef.current;
+        for (const item of log.references) {
+            if (!item.storageKey) continue;
+            void resolveHistoryImage(item, workspaceId).then((dataUrl) => {
+                if (canApplyHistory()) setReferences((value) => value.map((entry) => entry === item ? { ...entry, dataUrl } : entry));
+            });
+        }
+        for (const image of log.images) {
+            if (!image.storageKey) continue;
+            void resolveHistoryImage(image, workspaceId).then((dataUrl) => {
+                if (canApplyHistory()) setResults((value) => value.map((entry) => entry.image === image ? { ...entry, image: { ...image, dataUrl } } : entry));
+            });
+        }
     };
 
     const buildRequestSnapshot = () => {
@@ -457,7 +547,7 @@ export default function ImagePage() {
         if (!pageWorkspaceIsCurrent()) return message.error("工作区已切换，请刷新工作台后再操作");
         if (previewLog?.taskId) {
             if (previewLog.taskStatus === "needs_attention" && ["archive_failed", "poll_error", "poll_exhausted", "configuration_changed"].includes(previewLog.errorCode || "")) {
-                try { await resumeGenerationTask(getActiveWorkspace()!.id, previewLog.taskId); await refreshLogs(); }
+                try { await resumeGenerationTask(getActiveWorkspace()!.id, previewLog.taskId); await refreshTasksAfterChange(); }
                 catch (error) { message.error(error instanceof Error ? error.message : t("workbench.generationFailed")); }
                 return;
             }
@@ -469,6 +559,7 @@ export default function ImagePage() {
     };
 
     const selectedResult = results[selectedResultIndex] || results[0];
+    const selectedImageSrc = useImagePreview(selectedResult?.image?.storageKey) || selectedResult?.image?.dataUrl;
 
     const resizeComposer = (height: number) => {
         const minimum = composerMinHeightRef.current ?? composerRef.current?.getBoundingClientRect().height ?? 0;
@@ -488,19 +579,28 @@ export default function ImagePage() {
 
                         <section aria-label={t("workbench.logs")}>
                             <div className="mb-1 flex items-center justify-between gap-3">
-                                <h2 className="text-base font-semibold">{t("workbench.logs")} <span className="ml-1 font-normal text-muted-foreground">{logs.length}</span></h2>
+                                <h2 className="flex items-center gap-2 text-base font-semibold">
+                                    {t("workbench.logs")}
+                                    {historyLoading && logs.length > 0 ? <LoaderCircle aria-hidden="true" className="size-3.5 text-muted-foreground motion-safe:animate-spin" /> : null}
+                                    {!historyLoading && !historyFailed ? <span className="font-normal text-muted-foreground">{logs.length}</span> : null}
+                                </h2>
                                 <Button type="text" icon={<History className="size-4" />} onClick={() => { setSettingsOpen(false); setLogsOpen(true); }}>{t("imageWorkbench.manageLogs")}</Button>
                             </div>
-                            <div className="thin-scrollbar flex gap-2.5 overflow-x-auto pb-1">
+                            <div className="thin-scrollbar flex min-h-[68px] gap-2.5 overflow-x-auto pb-1">
                                 <Button icon={<Plus className="size-4" />} onClick={createSession} className="!h-9 !shrink-0 !gap-2 !rounded-lg !border-border !px-3 !text-sm !font-medium !text-foreground hover:!border-input hover:!bg-muted/40">{t("imageWorkbench.newCreation")}</Button>
                                 {logs.map((log) => (
-                                    <button key={log.id} type="button" onClick={() => void previewGenerationLog(log)} className={`flex h-16 w-56 shrink-0 items-center gap-2.5 rounded-lg border p-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring ${previewLog?.id === log.id ? "border-border bg-muted/70" : "border-border bg-card hover:bg-muted/40"}`}>
-                                        {log.images[0] ? <img src={previewUrlFor(log.images[0].storageKey) || log.images[0].dataUrl} alt="" className="h-full w-16 shrink-0 rounded-md object-cover" /> : <div className="flex h-full w-16 shrink-0 items-center justify-center rounded-md bg-muted"><ImagePlus className="size-5 text-muted-foreground" /></div>}
-                                        <span className="min-w-0"><span className="line-clamp-2 block text-sm font-medium">{log.title}</span><span className="mt-1 block truncate text-xs text-muted-foreground">{log.time} · {t("workbench.itemCount", { count: log.imageCount })}</span></span>
+                                    <button key={log.id} type="button" aria-pressed={previewLog?.id === log.id} onClick={() => previewGenerationLog(log)} className={`flex h-16 w-56 shrink-0 items-center gap-2.5 rounded-lg border p-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-ring ${previewLog?.id === log.id ? "border-border bg-muted/70" : "border-border bg-card hover:bg-muted/40"}`}>
+                                        <span className="relative h-full w-16 shrink-0">
+                                            <HistoryThumbnail image={log.images[0]} className="size-full" />
+                                            <span className="absolute bottom-0.5 right-0.5 whitespace-nowrap rounded border border-border bg-card px-1 text-[11px] font-medium leading-[15px] tabular-nums text-card-foreground">{t("workbench.itemCount", { count: log.imageCount })}</span>
+                                        </span>
+                                        <span className="min-w-0"><span className="line-clamp-2 block text-sm font-medium">{log.title}</span><span className="mt-1 block truncate text-xs text-muted-foreground">{log.time}</span></span>
                                     </button>
                                 ))}
-                                {!logs.length ? <div className="flex h-9 items-center px-2 text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
+                                {historyLoading ? <HistorySkeleton count={logs.length ? 1 : 3} /> : null}
+                                {!logs.length && !historyLoading && !historyFailed ? <div className="flex h-9 items-center px-2 text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
                             </div>
+                            {historyFailed ? <HistoryLoadError onRetry={retryHistory} /> : null}
                         </section>
 
                         <div className={`grid min-h-[280px] min-w-0 flex-1 gap-4 ${settingsOpen || logsOpen ? "lg:grid-cols-[280px_minmax(0,1fr)]" : "lg:grid-cols-[340px_minmax(0,1fr)]"}`}>
@@ -509,7 +609,7 @@ export default function ImagePage() {
                             <div className={`flex min-h-[280px] flex-1 flex-wrap content-start gap-2 rounded-lg border p-2 transition-colors ${isReferenceDragActive ? "border-input bg-muted/40" : "border-border bg-card"}`} onDragEnter={(event) => { event.preventDefault(); dragDepthRef.current += 1; if (event.dataTransfer.types.includes("Files")) setIsReferenceDragActive(true); }} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }} onDragLeave={(event) => { event.preventDefault(); dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (!dragDepthRef.current) setIsReferenceDragActive(false); }} onDrop={(event) => { event.preventDefault(); dragDepthRef.current = 0; setIsReferenceDragActive(false); void addReferences(event.dataTransfer.files); }}>
                                 <button type="button" onClick={() => fileInputRef.current?.click()} className="flex h-10 w-full items-center justify-center gap-2 rounded-md border border-border bg-muted/30 text-sm transition-colors hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring"><Upload className="size-4" />{t("workbench.upload")}</button>
                                 {!references.length ? <div className="flex min-h-16 w-full items-center justify-center px-2 text-center text-xs text-muted-foreground">{t("imageWorkbench.noReferences")}</div> : null}
-                                {references.map((item, index) => <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md"><Image src={previewUrlFor(item.storageKey) || item.dataUrl} preview={{ src: item.dataUrl }} alt={item.name} width={80} height={80} style={{ objectFit: "cover" }} /><span className="pointer-events-none absolute left-1 top-1 rounded border border-border bg-card/90 px-1 text-[10px] text-foreground">{imageReferenceLabel(index)}</span><ReferenceOrderButtons index={index} total={references.length} flat onMove={(offset) => setReferences((value) => moveListItem(value, index, offset))} /><button type="button" aria-label={t("imageWorkbench.removeReference")} onClick={() => setReferences((value) => value.filter((ref) => ref.id !== item.id))} className="absolute right-1 top-1 flex size-6 items-center justify-center rounded border border-border bg-card/90 text-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"><Trash2 className="size-3.5" /></button></div>)}
+                                {references.map((item, index) => <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md"><ReferencePreview image={item} /><span className="pointer-events-none absolute left-1 top-1 rounded border border-border bg-card/90 px-1 text-[10px] text-foreground">{imageReferenceLabel(index)}</span><ReferenceOrderButtons index={index} total={references.length} flat onMove={(offset) => setReferences((value) => moveListItem(value, index, offset))} /><button type="button" aria-label={t("imageWorkbench.removeReference")} onClick={() => setReferences((value) => value.filter((ref) => ref.id !== item.id))} className="absolute right-1 top-1 flex size-6 items-center justify-center rounded border border-border bg-card/90 text-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"><Trash2 className="size-3.5" /></button></div>)}
                                 {isReferenceDragActive ? <span className="w-full text-center text-xs text-muted-foreground">{t("imageWorkbench.dropReferences")}</span> : null}
                             </div>
                         </section>
@@ -523,7 +623,7 @@ export default function ImagePage() {
                                     <div className={`grid min-h-[280px] flex-1 gap-3 ${results.length > 1 && !settingsOpen && !logsOpen ? "lg:grid-cols-[minmax(0,1fr)_180px] xl:grid-cols-[minmax(0,1fr)_220px]" : ""}`}>
                                         <div className="flex h-full min-h-[280px] items-center justify-center overflow-hidden rounded-lg border border-border bg-card">
                                             {selectedResult.status === "success" && selectedResult.image ? (
-                                                <Image src={previewUrlFor(selectedResult.image.storageKey) || selectedResult.image.dataUrl} preview={{ src: selectedResult.image.dataUrl }} alt={t("imageWorkbench.resultAlt", { count: selectedResultIndex + 1 })} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+                                                selectedImageSrc ? <Image src={selectedImageSrc} preview={selectedResult.image.dataUrl ? { src: selectedResult.image.dataUrl } : false} alt={t("imageWorkbench.resultAlt", { count: selectedResultIndex + 1 })} style={{ width: "100%", height: "100%", objectFit: "contain" }} /> : <ImagePlus aria-hidden="true" className="size-8 text-muted-foreground" />
                                             ) : selectedResult.status === "failed" ? (
                                                 <div className="flex max-w-sm flex-col items-center gap-3 px-5 text-center"><span className="font-medium">{t("workbench.failed")}</span><Typography.Paragraph ellipsis={{ rows: 4 }} className="!mb-0 !text-muted-foreground">{selectedResult.error}</Typography.Paragraph><Button onClick={() => void retryResult()}>{t("workbench.retry")}</Button></div>
                                             ) : (
@@ -532,7 +632,7 @@ export default function ImagePage() {
                                         </div>
                                         {results.length > 1 ? <div className={`thin-scrollbar flex gap-2 overflow-x-auto ${settingsOpen || logsOpen ? "" : "lg:max-h-[min(40vh,480px)] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden"}`}>
                                             {results.map((result, index) => index === selectedResultIndex ? null : <button key={result.id} type="button" onClick={() => setSelectedResultIndex(index)} className={`flex h-28 w-36 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-input focus-visible:outline-2 focus-visible:outline-ring ${settingsOpen || logsOpen ? "" : "lg:h-36 lg:w-full"}`} aria-label={t("imageWorkbench.resultAlt", { count: index + 1 })}>
-                                                {result.status === "success" && result.image ? <img src={previewUrlFor(result.image.storageKey) || result.image.dataUrl} alt="" className="size-full object-cover" /> : result.status === "failed" ? <span className="px-3 text-sm text-muted-foreground">{t("workbench.failed")}</span> : <LoaderCircle className="size-5 animate-spin text-muted-foreground" />}
+                                                {result.status === "success" && result.image ? <HistoryThumbnail image={result.image} className="size-full" /> : result.status === "failed" ? <span className="px-3 text-sm text-muted-foreground">{t("workbench.failed")}</span> : <LoaderCircle className="size-5 animate-spin text-muted-foreground" />}
                                             </button>)}
                                         </div> : null}
                                     </div>
@@ -585,15 +685,18 @@ export default function ImagePage() {
                         event.target.value = "";
                     }}
                 />
-                <Drawer title={t("workbench.logs")} extra={<span className="text-sm text-muted-foreground">{logs.length}</span>} placement="right" size="min(420px, 100vw)" mask={false} open={logsOpen} onClose={() => setLogsOpen(false)} classNames={{ body: "thin-scrollbar [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
+                <Drawer title={t("workbench.logs")} extra={!historyLoading && !historyFailed ? <span className="text-sm text-muted-foreground">{logs.length}</span> : null} placement="right" size="min(420px, 100vw)" mask={false} open={logsOpen} onClose={() => setLogsOpen(false)} classNames={{ body: "thin-scrollbar [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
                     <LogPanel
                         logs={logs}
+                        historyLoading={historyLoading}
+                        historyFailed={historyFailed}
+                        onRetryHistory={retryHistory}
                         selectedLogIds={selectedLogIds}
                         activeLogId={previewLog?.id}
                         onSelectedLogIdsChange={setSelectedLogIds}
                         onCreateSession={createSession}
                         onDeleteSelected={() => setDeleteConfirmOpen(true)}
-                        onPreviewLog={(log) => void previewGenerationLog(log)}
+                        onPreviewLog={previewGenerationLog}
                     />
                 </Drawer>
                 <Drawer title={t("imageWorkbench.generationSettings")} placement="right" size="min(420px, 100vw)" mask={false} open={settingsOpen} onClose={() => setSettingsOpen(false)} classNames={{ body: "[&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
@@ -627,6 +730,9 @@ function GenerationSettings({ config, model, updateConfig, openConfigDialog, onC
 
 function LogPanel({
     logs,
+    historyLoading,
+    historyFailed,
+    onRetryHistory,
     selectedLogIds,
     activeLogId,
     onSelectedLogIdsChange,
@@ -635,6 +741,9 @@ function LogPanel({
     onPreviewLog,
 }: {
     logs: GenerationLog[];
+    historyLoading: boolean;
+    historyFailed: boolean;
+    onRetryHistory: () => void;
     selectedLogIds: string[];
     activeLogId?: string;
     onSelectedLogIdsChange: (ids: string[]) => void;
@@ -660,6 +769,7 @@ function LogPanel({
                 </Button>
             </div>
             <div className="space-y-2">
+                {historyFailed ? <HistoryLoadError onRetry={onRetryHistory} /> : null}
                 {logs.map((log) => (
                     <LogCard
                         key={log.id}
@@ -670,7 +780,8 @@ function LogPanel({
                         onClick={() => onPreviewLog(log)}
                     />
                 ))}
-                {!logs.length ? <div className="flex min-h-48 items-center justify-center rounded-lg border border-border bg-card text-center text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
+                {historyLoading ? <HistorySkeleton count={logs.length ? 1 : 2} vertical /> : null}
+                {!logs.length && !historyLoading && !historyFailed ? <div className="flex min-h-48 items-center justify-center rounded-lg border border-border bg-card text-center text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
             </div>
         </>
     );
@@ -678,8 +789,7 @@ function LogPanel({
 
 function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: GenerationLog; selected: boolean; active: boolean; onSelectedChange: (checked: boolean) => void; onClick: () => void }) {
     const { t } = useTranslation();
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
-    const thumbnails = log.images.filter((image) => image.dataUrl).slice(0, 4);
+    const thumbnails = log.images.slice(0, 4);
 
     return (
         <div className={`flex items-start gap-3 rounded-lg border border-border p-3 transition-colors ${active ? "bg-muted/60" : "bg-card hover:bg-muted/30"}`}>
@@ -689,7 +799,7 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
                 {thumbnails.length ? (
                     <span className="mt-2 flex gap-1 overflow-hidden">
                         {thumbnails.map((image) => (
-                            <img key={image.id} src={previewUrlFor(image.storageKey) || image.dataUrl} alt="" className="size-9 shrink-0 rounded-md object-cover" />
+                            <HistoryThumbnail key={image.id} image={image} className="size-9 shrink-0" />
                         ))}
                     </span>
                 ) : null}
@@ -705,10 +815,84 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
     );
 }
 
-async function readStoredLogs(preferRemote = true) {
-    if (typeof window === "undefined") return [];
-    const values = preferRemote ? await readWorkspaceLogs<GenerationLog>("image-workbench", logStore) : await readLocalLogs();
-    return (await Promise.all(values.map(normalizeLog))).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+function HistorySkeleton({ count, vertical = false }: { count: number; vertical?: boolean }) {
+    const { t } = useTranslation();
+    return (
+        <div role="status" className={vertical ? "grid gap-2" : "flex shrink-0 gap-2.5"}>
+            <span className="sr-only">{t("imageWorkbench.loadingLogs")}</span>
+            {Array.from({ length: count }, (_, index) => (
+                <div key={index} aria-hidden="true" className={`flex h-16 items-center gap-2.5 rounded-lg border border-border bg-card p-2 motion-safe:animate-pulse ${vertical ? "w-full" : "w-56"}`}>
+                    <div className="h-full w-16 shrink-0 rounded-md bg-muted" />
+                    <div className="flex min-w-0 flex-1 flex-col gap-2">
+                        <div className="h-3 w-4/5 rounded bg-muted" />
+                        <div className="h-2.5 w-3/5 rounded bg-muted/70" />
+                    </div>
+                </div>
+            ))}
+        </div>
+    );
+}
+
+function HistoryLoadError({ onRetry }: { onRetry: () => void }) {
+    const { t } = useTranslation();
+    return (
+        <div className="flex h-9 shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <span role="status">{t("imageWorkbench.loadLogsFailed")}</span>
+            <Button type="text" size="small" onClick={onRetry}>{t("common.retry")}</Button>
+        </div>
+    );
+}
+
+function HistoryThumbnail({ image, className }: { image?: GeneratedImage; className: string }) {
+    const containerRef = useRef<HTMLSpanElement>(null);
+    const storageKey = image?.storageKey;
+    const fallback = image?.dataUrl;
+    const preview = useImagePreview(storageKey);
+    const [resolved, setResolved] = useState<{ key: string; url: string }>();
+    const [failedSrc, setFailedSrc] = useState<string>();
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!storageKey || !container || preview || resolved?.key === storageKey) return;
+        const workspaceId = getActiveWorkspace()?.id;
+        let active = true;
+        const observer = new IntersectionObserver(([entry]) => {
+            if (!entry.isIntersecting) return;
+            observer.disconnect();
+            void ensureImagePreview(storageKey, { cachedOnly: true }).then(async (cached) => {
+                if (cached || !active || getActiveWorkspace()?.id !== workspaceId) return;
+                const url = await resolveImageUrl(storageKey, fallback).catch(() => fallback || "");
+                if (!active || getActiveWorkspace()?.id !== workspaceId) return;
+                setResolved({ key: storageKey, url });
+                if (url) void ensureImagePreview(storageKey);
+            });
+        });
+        observer.observe(container);
+        return () => { active = false; observer.disconnect(); };
+    }, [storageKey, fallback, preview, resolved?.key]);
+    const src = preview || (storageKey ? resolved?.key === storageKey && resolved.url : fallback);
+    return (
+        <span ref={containerRef} className={`flex items-center justify-center overflow-hidden rounded-md bg-muted ${className}`}>
+            {src && src !== failedSrc ? <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailedSrc(src)} className="size-full object-cover" /> : <ImagePlus aria-hidden="true" className="size-4 text-muted-foreground" />}
+        </span>
+    );
+}
+
+function ReferencePreview({ image }: { image: ReferenceImage }) {
+    const thumbnail = useImagePreview(image.storageKey) || image.dataUrl;
+    return thumbnail
+        ? <Image src={thumbnail} preview={image.dataUrl ? { src: image.dataUrl } : false} alt={image.name} width={80} height={80} style={{ objectFit: "cover" }} />
+        : <span className="flex size-full items-center justify-center bg-muted"><ImagePlus aria-hidden="true" className="size-4 text-muted-foreground" /></span>;
+}
+
+async function readStoredLogs(store: ReturnType<typeof localforage.createInstance>) {
+    const values = await readWorkspaceLogs<GenerationLog>("image-workbench", store, { reportError: false });
+    return values.filter((log) => !log.taskId).map(normalizeLog);
+}
+
+async function resolveHistoryImage(image: { storageKey?: string; dataUrl: string }, workspaceId?: string) {
+    const url = await resolveImageUrl(image.storageKey, image.dataUrl).catch(() => image.dataUrl);
+    if (image.storageKey && getActiveWorkspace()?.id === workspaceId) void ensureImagePreview(image.storageKey);
+    return url;
 }
 
 function imageTaskResults(task: GenerationTask): GenerationResult[] {
@@ -729,9 +913,9 @@ function imageTaskResults(task: GenerationTask): GenerationResult[] {
     return results;
 }
 
-async function imageTaskLog(task: GenerationTask): Promise<GenerationLog> {
-    const images = imageTaskResults(task).flatMap((result) => result.image ? [result.image] : []);
-    images.forEach((image) => { void ensureImagePreview(image.storageKey); });
+function imageTaskLog(task: GenerationTask): GenerationLog {
+    const taskResults = imageTaskResults(task);
+    const images = taskResults.flatMap((result) => result.image ? [result.image] : []);
     const createdAt = Date.parse(task.createdAt);
     const settings = task.settings;
     return {
@@ -743,29 +927,12 @@ async function imageTaskLog(task: GenerationTask): Promise<GenerationLog> {
         config: { model: task.model, imageModel: task.model, quality: String(settings.quality || ""), size: String(settings.size || ""), count: String(settings.count || 1) },
         references: taskReferencesToWorkbench(task.workspaceId, task.references || []).images, durationMs: 0, successCount: task.successCount, failCount: task.failCount,
         imageCount: images.length, size: String(settings.size || ""), quality: String(settings.quality || ""),
-        status: task.successCount ? "success" : "failed", images, error: task.error,
+        status: task.successCount ? "success" : "failed", images, taskResults, error: task.error,
     };
 }
 
-async function readLocalLogs() {
-    const logs: GenerationLog[] = [];
-    await logStore.iterate<GenerationLog, void>((log) => { logs.push(log); });
-    return logs;
-}
-
-async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog> {
-    const references = await Promise.all(
-        (log.references || []).map(async (item) => {
-            void ensureImagePreview(item.storageKey);
-            return { ...item, dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl) };
-        }),
-    );
-    const images = await Promise.all(
-        (log.images || []).map(async (item) => {
-            void ensureImagePreview(item.storageKey);
-            return { ...item, dataUrl: await resolveImageUrl(item.storageKey, item.dataUrl) };
-        }),
-    );
+function normalizeLog(log: Partial<GenerationLog>): GenerationLog {
+    const images = log.images || [];
     const config = normalizeLogConfig(log);
     return {
         id: log.id || nanoid(),
@@ -775,11 +942,11 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
         time: log.time || new Date().toLocaleString(i18n.resolvedLanguage, { hour12: false }),
         model: log.model || config.imageModel || "",
         config,
-        references,
+        references: log.references || [],
         durationMs: log.durationMs || 0,
-        successCount: log.successCount ?? log.imageCount ?? 0,
+        successCount: log.successCount ?? log.imageCount ?? images.length,
         failCount: log.failCount || 0,
-        imageCount: log.imageCount || log.successCount || 0,
+        imageCount: log.imageCount ?? log.successCount ?? images.length,
         size: log.size || config.size || "",
         quality: log.quality || config.quality || "",
         status: log.status || "success",
