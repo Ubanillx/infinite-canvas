@@ -5,6 +5,16 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Canvas sidebar prompt library
+
+- With no external sources configured, open the canvas sidebar’s Prompt Library and check that it shows prompts visible to the active workspace and their example thumbnails. Search the list, open a prompt to view its text and example image, and insert it as a text node with its original title.
+- In the All categories dropdown, search by tag name and select a category to show only prompts with that exact tag. Keyword search also matches tags and combines with the selected category. Returning to All categories keeps the keyword filter. Opening the dropdown loads tags from enabled external sources.
+- Compare access to private and shared prompts with the full Prompt Library page. With an external source enabled, check that expanding its group or searching shows its prompts. Reopen the sidebar after saving, editing, deleting, or importing prompts to confirm the list reflects the changes.
+- An isolated Chromium session with 50 simulated workspace prompts verified the sidebar list, the first thumbnail loading, the example image in the detail dialog, search, and text node insertion. Live workspace acceptance is pending.
+- An isolated Chromium session with similarly named simulated tags verified dropdown search, exact category selection, combined keyword filtering, returning to All categories, and clearing the keyword. A simulated external source also verified that opening the dropdown loads its tags on demand and that the tags can filter prompts.
+- At 320px and 390px, check that wrapped header actions leave the tabs clickable, dock and zoom controls remain usable, and the list can scroll to its last actionable row. Check two-line titles, the dark no-results state, and that portrait examples remain intact with the Copy button visible on short screens.
+- Isolated Chromium verified tab clicks, list clearance above the dock, and the last row at 320px and 390px in dark mode. At 1440px in light mode, it verified two-line titles and proportional detail images. The 320px check also covered the sidebar width cap, reopening the panel, scrolling portrait detail content, and reaching the Copy button.
+
 ## 画布图片生成与预览
 
 - 修复图片预览状态和图片存储键同时为空时读取 `undefined.url` 导致画布崩溃的问题，覆盖批量生成占位图片和展开的未完成候选图片。
