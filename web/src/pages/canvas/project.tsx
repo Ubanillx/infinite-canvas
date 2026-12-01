@@ -3795,7 +3795,7 @@ function InfiniteCanvasPage() {
     if (!projectLoaded) return <CanvasRefreshShell />;
 
     return (
-        <main className="flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
+        <main data-canvas-project className="flex h-full min-h-0 overflow-hidden [--canvas-dock-height:3.5rem] [--canvas-mobile-dock-bottom:5.5rem]" style={{ background: theme.canvas.background, color: theme.node.text }}>
             <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onHoverNode={setHoverPreviewNodeId} onInsertAsset={handleAssetInsert} />
             <section ref={viewportOverlayRef} className="relative min-w-0 flex-1 overflow-hidden">
                 {topBar}

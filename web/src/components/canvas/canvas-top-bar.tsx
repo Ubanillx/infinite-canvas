@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, BookOpen, Bot, Download, Home, Images, LayoutDashboard, LayoutTemplate, Menu, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Redo2, RefreshCw, Save, Scan, Trash2, Undo2, Upload } from "lucide-react";
 import { Button, Dropdown, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
@@ -73,11 +73,23 @@ export function CanvasTopBar({
     const colorTheme = useThemeStore((state) => state.theme);
     const { t } = useTranslation();
     const theme = canvasThemes[colorTheme];
+    const barRef = useRef<HTMLDivElement>(null);
     const titleRef = useRef<HTMLDivElement>(null);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
     const readOnly = getActiveWorkspace()?.role === "viewer";
     const sidePanelOpen = useCanvasSidePanelStore((state) => state.panelOpen);
     const toggleSidePanel = useCanvasSidePanelStore((state) => state.togglePanel);
+
+    useLayoutEffect(() => {
+        const bar = barRef.current;
+        const canvas = bar?.closest<HTMLElement>("[data-canvas-project]");
+        if (!bar || !canvas) return;
+        const update = () => canvas.style.setProperty("--canvas-top-bar-height", `${bar.offsetHeight}px`);
+        const observer = new ResizeObserver(update);
+        update();
+        observer.observe(bar);
+        return () => observer.disconnect();
+    }, []);
 
     useEffect(() => {
         if (!isTitleEditing) return;
@@ -90,7 +102,7 @@ export function CanvasTopBar({
 
     return (
         <>
-            <div className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex min-h-16 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 pl-1 pr-4 sm:absolute sm:z-50">
+            <div ref={barRef} className="pointer-events-none fixed inset-x-0 top-0 z-[70] flex min-h-16 flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 pl-1 pr-4 sm:absolute sm:z-50">
                 <div className="pointer-events-auto flex min-w-0 flex-[1_1_360px] items-center gap-2">
                     <Tooltip title={t("canvas.backToLibrary")}>
                         <button type="button" onClick={onProjects} aria-label={t("canvas.backToLibrary")} className="grid size-7 shrink-0 place-items-center rounded-full transition hover:bg-black/5 dark:hover:bg-white/10" style={{ color: theme.node.text }}>
