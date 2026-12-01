@@ -44,6 +44,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+      - seccomp:${APP_SECCOMP_PROFILE:-./deploy/seccomp-codex-bwrap.json}
+      - apparmor:${APP_APPARMOR_PROFILE:-}
 
   postgres:
     image: postgres:17-alpine

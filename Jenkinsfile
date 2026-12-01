@@ -65,7 +65,7 @@ pipeline {
                 sh '''#!/usr/bin/env bash
                     set -Eeuo pipefail
                     umask 077
-                    mkdir -p .ci
+                    mkdir -p .ci/deploy
                     docker image inspect --format '{{.Id}}' "$APP_IMAGE" > .ci/image-id
                     package_started=$SECONDS
                     # Hash the Docker archive while it is being written so the
@@ -76,13 +76,14 @@ pipeline {
                     cp deploy/remote-deploy.sh .ci/remote-deploy.sh
                     cp deploy/import-codex-config.sh .ci/import-codex-config.sh
                     cp deploy/cleanup-docker.sh .ci/cleanup-docker.sh
+                    cp deploy/seccomp-codex-bwrap.json .ci/deploy/seccomp-codex-bwrap.json
                     printf '%s\n' "$APP_IMAGE" > .ci/image-ref
                     printf '%s\n' "$RELEASE_SHA" > .ci/revision
                     image_sha256="$(awk '{print $1}' .ci/image.tar.sha256)"
                     [[ "$image_sha256" =~ ^[a-f0-9]{64}$ ]] || { echo 'Invalid streamed image checksum' >&2; exit 1; }
                     printf '%s  %s\n' "$image_sha256" image.tar > .ci/SHA256SUMS
-                    (cd .ci && sha256sum compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision >> SHA256SUMS)
-                    tar -C .ci -czf .ci/release.tar.gz compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision SHA256SUMS
+                    (cd .ci && sha256sum compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision deploy/seccomp-codex-bwrap.json >> SHA256SUMS)
+                    tar -C .ci -czf .ci/release.tar.gz compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision deploy/seccomp-codex-bwrap.json SHA256SUMS
                 '''
                 script { env.PACKAGE_READY = 'true' }
             }

@@ -25,6 +25,10 @@ description: 当前版本已实现但仍需人工验证的变更项
 - 核对各类生成工具的参数、`requestId` 和中文字段提示。用任务 ID 查询生成结果，误传节点 ID 时检查查询指引。核对提示词搜索详情中的关键词。
 - 在发布容器的 `/bin/bash -lc` 中核对 `python`、`python3`、Pillow 和 `canvas-image-info --help`。真实引擎和发布容器仍待验收。
 
+## Codex 容器沙箱
+
+- 待在生产主机验证 `app` 容器的 `deploy/seccomp-codex-bwrap.json` 以及启用用户命名空间限制时的 Ubuntu `infinite-canvas-app` AppArmor 配置。以 Codex `workspace-write` 执行 Shell 命令，确认可写入会话工作区，且写入工作区和其他允许路径之外的位置会被拒绝。
+
 ## 画布侧栏提示词库
 
 - 未配置外部来源时，画布左侧「提示词库」应直接显示当前工作区可见的提示词与示例缩略图。检查搜索、打开详情查看正文和示例图，以及把正文和标题作为文本节点插入画布。

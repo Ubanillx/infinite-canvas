@@ -1,5 +1,4 @@
-"""Linux deployment contracts with a fake Docker CLI; never touches a Docker socket."""
-import fcntl
+"""Sandbox configuration and Linux deployment contracts; never touches a Docker socket."""
 import hashlib
 import io
 import json
@@ -15,6 +14,7 @@ import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
+SECCOMP_PROFILE = "deploy/seccomp-codex-bwrap.json"
 SHA = "a" * 40
 RELEASE = SHA + "-7"
 IMAGE_ID = "sha256:" + "b" * 64
@@ -74,6 +74,56 @@ if [[ "$SCENARIO" == cleanup-fails ]]; then exit 31; fi
 '''
 
 
+class SandboxProfileTests(unittest.TestCase):
+    def test_seccomp_limits_the_new_unconditional_rules_to_bwrap(self):
+        profile = json.loads((REPO / SECCOMP_PROFILE).read_text(encoding="utf-8"))
+        self.assertEqual(profile["defaultAction"], "SCMP_ACT_ERRNO")
+        self.assertEqual(profile["defaultErrnoRet"], 1)
+        self.assertTrue(profile["archMap"])
+        bwrap = {"clone", "mount", "pivot_root", "setns", "umount2", "unshare"}
+        gated = {
+            "bpf", "init_module", "finit_module", "delete_module", "kexec_load", "reboot", "chroot",
+            "sethostname", "setdomainname", "open_by_handle_at", "io_uring_setup", "io_uring_enter",
+            "io_uring_register", "perf_event_open", "syslog", "quotactl", "iopl", "ioperm", "clock_settime",
+            "settimeofday", "mount_setattr", "move_mount", "open_tree", "fsopen", "fsconfig", "fsmount", "fspick",
+        }
+        rules = profile["syscalls"]
+        bwrap_rules = [rule for rule in rules if bwrap.intersection(rule["names"])]
+        self.assertEqual(len(bwrap_rules), 1)
+        self.assertEqual(set(bwrap_rules[0]["names"]), bwrap)
+        self.assertEqual(bwrap_rules[0]["action"], "SCMP_ACT_ALLOW")
+        self.assertFalse(any(bwrap_rules[0].get(key) for key in ("args", "includes", "excludes")))
+        for rule in rules:
+            if rule["action"] == "SCMP_ACT_ALLOW" and gated.intersection(rule["names"]):
+                self.assertTrue(rule.get("includes", {}).get("caps"), rule)
+        self.assertIn({"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38,
+                       "excludes": {"caps": ["CAP_SYS_ADMIN"]}}, rules)
+
+    def test_apparmor_allows_namespace_setup_and_retains_docker_denials(self):
+        path = REPO / "deploy/apparmor-infinite-canvas-app"
+        data = path.read_bytes()
+        self.assertNotIn(b"\r", data)
+        lines = {line.strip().split("#", 1)[0].rstrip() for line in data.decode("utf-8").splitlines()}
+        for rule in (
+            "abi <abi/4.0>,", "profile infinite-canvas-app flags=(attach_disconnected,mediate_deleted) {",
+            "userns,", "mount,", "umount,", "pivot_root,", "unix,", "mqueue,",
+            "deny @{PROC}/kcore rwklx,", "deny @{PROC}/sysrq-trigger rwklx,",
+            "deny /sys/firmware/** rwklx,", "deny /sys/kernel/security/** rwklx,",
+            "deny network vsock,", "deny network alg,",
+        ):
+            self.assertIn(rule, lines)
+        self.assertNotIn("deny mount,", lines)
+
+    def test_compose_applies_sandbox_profiles_only_to_app(self):
+        compose = (REPO / "docker-compose.yml").read_text(encoding="utf-8")
+        app = compose.split("\n  app:\n", 1)[1].split("\n  postgres:\n", 1)[0]
+        self.assertIn("\n    security_opt:\n      - no-new-privileges:true\n", app)
+        for option in (f"seccomp:${{APP_SECCOMP_PROFILE:-./{SECCOMP_PROFILE}}}",
+                       "apparmor:${APP_APPARMOR_PROFILE:-}"):
+            self.assertIn(f"\n      - {option}\n", app)
+            self.assertEqual(compose.count(option), 1)
+
+
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="canvas-ci-test-", dir="/opt"))
@@ -97,11 +147,12 @@ class DeploymentTests(unittest.TestCase):
         for name in ["ssh-deploy.sh", "remote-deploy.sh"]:
             shutil.copy(REPO / "deploy" / name, self.transport / "deploy" / name)
         source = self.root / "payload"
-        source.mkdir()
+        (source / "deploy").mkdir(parents=True)
         files = {"image.tar": b"image", "compose.yml": (REPO / "docker-compose.yml").read_bytes(),
                  "remote-deploy.sh": (REPO / "deploy/remote-deploy.sh").read_bytes(),
                  "import-codex-config.sh": FAKE_MAGPIE_SYNC.encode(),
                  "cleanup-docker.sh": FAKE_CLEANUP.encode(),
+                 SECCOMP_PROFILE: (REPO / SECCOMP_PROFILE).read_bytes(),
                  "image-ref": f"infinite-canvas:{RELEASE}\n".encode(),
                  "image-id": (IMAGE_ID + "\n").encode(), "revision": (SHA + "\n").encode()}
         for name, data in files.items():
@@ -112,9 +163,9 @@ class DeploymentTests(unittest.TestCase):
         incoming.mkdir(parents=True)
         (incoming / "image.tar").write_bytes(files["image.tar"])
         with tarfile.open(incoming / "release.tar.gz", "w:gz") as archive:
-            for path in source.iterdir():
-                if path.name != "image.tar":
-                    archive.add(path, arcname=path.name)
+            for name in [*files, "SHA256SUMS"]:
+                if name != "image.tar":
+                    archive.add(source / name, arcname=name)
 
     def previous(self):
         previous = self.root / "releases/previous"
@@ -138,6 +189,7 @@ class DeploymentTests(unittest.TestCase):
         result = self.run_deploy()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "current").resolve(), self.root / "releases" / RELEASE)
+        self.assertEqual((self.root / "current" / SECCOMP_PROFILE).read_bytes(), (REPO / SECCOMP_PROFILE).read_bytes())
         up = [c for c in self.calls() if "up" in c["args"] and "--wait" in c["args"]]
         self.assertEqual(up[0]["args"][-3:], ["--wait-timeout", "120", "app"])
         self.assertIn("--no-deps", up[0]["args"])
@@ -148,6 +200,7 @@ class DeploymentTests(unittest.TestCase):
 
     def test_unhealthy_update_restores_previous_and_still_fails(self):
         previous = self.previous()
+        self.assertFalse((previous / SECCOMP_PROFILE).exists())
         (previous / "runtime.env").write_text("S3_ENDPOINT=http://rustfs:9000\n")
         cache = self.root / "shared/image-transfer/image.tar"
         cache.parent.mkdir()
@@ -309,13 +362,14 @@ class DeploymentTests(unittest.TestCase):
         archive = self.root / "incoming" / RELEASE / "release.tar.gz"
         source = self.root / "payload"
         (source / "image-ref").write_text(f"infinite-canvas:{SHA}-6\n")
+        payload_files = sorted(path for path in source.rglob("*") if path.is_file())
         (source / "SHA256SUMS").write_text("".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
-            for path in source.iterdir() if path.name != "SHA256SUMS"))
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(source).as_posix()}\n"
+            for path in payload_files if path.name != "SHA256SUMS"))
         with tarfile.open(archive, "w:gz") as output:
-            for path in source.iterdir():
+            for path in payload_files:
                 if path.name != "image.tar":
-                    output.add(path, arcname=path.name)
+                    output.add(path, arcname=path.relative_to(source).as_posix())
         result = self.run_deploy()
         self.assertEqual(result.returncode, 2)
         self.assertIn("Release image mismatch", result.stderr)
@@ -363,18 +417,23 @@ class DeploymentTests(unittest.TestCase):
         shutil.copy(REPO / "deploy/remote-deploy.sh", self.root / "deploy/remote-deploy.sh")
         shutil.copy(REPO / "deploy/import-codex-config.sh", self.root / "deploy/import-codex-config.sh")
         shutil.copy(REPO / "deploy/cleanup-docker.sh", self.root / "deploy/cleanup-docker.sh")
+        shutil.copy(REPO / SECCOMP_PROFILE, self.root / SECCOMP_PROFILE)
         package = (REPO / "Jenkinsfile").read_text().split("stage('Package release')", 1)[1].split("sh '''", 1)[1].split("'''", 1)[0]
         result = subprocess.run(["bash", "-c", package], cwd=self.root, env=dict(self.env, APP_IMAGE=f"infinite-canvas:{RELEASE}", RELEASE_SHA=SHA), text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         directory = self.root / ".ci"
         self.assertEqual((directory / "image.tar").read_bytes(), b"fake-infra-images\n")
         with tarfile.open(directory / "release.tar.gz") as archive:
-            self.assertEqual(set(archive.getnames()), {"compose.yml", "remote-deploy.sh", "import-codex-config.sh", "cleanup-docker.sh", "image-ref", "image-id", "revision", "SHA256SUMS"})
-        self.assertIn("  image.tar\n", (directory / "SHA256SUMS").read_text())
+            self.assertEqual(set(archive.getnames()), {"compose.yml", "remote-deploy.sh", "import-codex-config.sh", "cleanup-docker.sh", "image-ref", "image-id", "revision", SECCOMP_PROFILE, "SHA256SUMS"})
+        checksums = (directory / "SHA256SUMS").read_text()
+        self.assertIn("  image.tar\n", checksums)
+        self.assertIn(f"  {SECCOMP_PROFILE}\n", checksums)
         checked = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=directory, capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_concurrent_deploy_rejected(self):
+        import fcntl
+
         with (self.root / ".deploy.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             result = self.run_deploy()

@@ -25,6 +25,10 @@ description: Implemented changes that still need manual verification
 - Check that generation tools advertise settings for their own modality, retain `requestId`, and explain which fields need correction. Look up a canvas generation by task ID and verify the recovery hint when passing a node ID. Verify the keyword shown in prompt search details.
 - In the release container, check `python`, `python3`, and `canvas-image-info --help` in `/bin/bash -lc` and confirm Pillow imports. Real-engine and release-container acceptance is pending.
 
+## Codex container sandbox
+
+- Verify Codex `workspace-write` on the production host with the `app` container’s `deploy/seccomp-codex-bwrap.json` and, where restricted user namespaces require it, Ubuntu’s `infinite-canvas-app` AppArmor profile. Check that a shell command can write in its session workspace and that a write to a path outside the workspace and other permitted roots is denied.
+
 ## Canvas sidebar prompt library
 
 - With no external sources configured, open the canvas sidebar’s Prompt Library and check that it shows prompts visible to the active workspace and their example thumbnails. Search the list, open a prompt to view its text and example image, and insert it as a text node with its original title.

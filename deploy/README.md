@@ -191,6 +191,18 @@ sudo install -m 600 -o canvas-deploy -g canvas-deploy deploy/production.env.exam
 
 首次部署遇到同名但不受 current 管理的已有容器会拒绝接管，防止误覆盖旧部署。Compose 项目名、数据卷身份和部署目录应长期稳定。
 
+### Codex 容器沙箱
+
+`app` 以 `node`（UID 1000）运行，并保留 `no-new-privileges:true`。随发布包校验和分发的 `deploy/seccomp-codex-bwrap.json` 基于 Docker 默认策略，仅放行 Codex `workspace-write` 沙箱使用的 `bwrap` 命名空间和挂载系统调用，内核仍检查命名空间内的权限。`APP_SECCOMP_PROFILE` 可覆盖默认文件路径。
+
+Ubuntu 24.04+/26.04 主机启用 `kernel.apparmor_restrict_unprivileged_userns = 1` 时，`docker-default` 的挂载限制和 Ubuntu 的用户命名空间限制仍会阻止 `bwrap`。管理员在包含 `deploy/apparmor-infinite-canvas-app` 的检出目录中执行以下命令一次。
+
+```bash
+sudo install -m 644 deploy/apparmor-infinite-canvas-app /etc/apparmor.d/infinite-canvas-app && sudo apparmor_parser -r /etc/apparmor.d/infinite-canvas-app
+```
+
+随后在 `/opt/infinite-canvas/shared/production.env` 中设置 `APP_APPARMOR_PROFILE=infinite-canvas-app`。保持主机的 `kernel.apparmor_restrict_unprivileged_userns` 设置，发布脚本只使用已加载的配置。未设置变量时使用 Docker 在该主机上的默认 AppArmor 行为。
+
 ### Keycloak 统一登录
 
 应用通过 OpenID Connect 授权码流程和 PKCE 接入 Keycloak，不代理或保存 Keycloak 密码。在 `shared/production.env` 中配置 `KEYCLOAK_URL`、`KEYCLOAK_REALM`、`KEYCLOAK_CLIENT_ID`；机密客户端再配置 `KEYCLOAK_CLIENT_SECRET`。`KEYCLOAK_URL` 必须是浏览器可访问的 Keycloak 外部地址，不能填容器内部地址；应用容器同时需要能访问该地址完成发现和令牌交换。三项必填配置齐全后，未登录页面会显示「使用 Keycloak 登录」，并默认关闭本地注册和登录，避免绕过统一认证；已有本地会话也会失效。需要保留管理员应急入口时显式设置 `KEYCLOAK_ALLOW_LOCAL_LOGIN=true`。

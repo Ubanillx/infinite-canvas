@@ -29,7 +29,7 @@ mkdir -p "$root/releases"
 mkdir "$destination"
 # Extract only the fixed, non-secret deployment payload, never arbitrary paths.
 tar -xzf "$incoming/release.tar.gz" -C "$destination" --no-same-owner --no-same-permissions \
-    compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision SHA256SUMS
+    compose.yml remote-deploy.sh import-codex-config.sh cleanup-docker.sh image-ref image-id revision deploy/seccomp-codex-bwrap.json SHA256SUMS
 [[ -f "$incoming/image.tar" && ! -L "$incoming/image.tar" ]] || { echo 'Missing regular image.tar transfer' >&2; exit 1; }
 mv "$incoming/image.tar" "$destination/image.tar"
 chmod 600 "$destination/image.tar"
