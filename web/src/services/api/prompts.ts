@@ -126,8 +126,16 @@ async function getSourcePrompts(source: PromptSource): Promise<Prompt[]> {
     return (await readSourceCache(source.id))?.items || [];
 }
 
+export async function fetchWorkspacePrompts(): Promise<Prompt[]> {
+    const items = await listWorkspacePrompts();
+    return items.map((item) => ({
+        ...item, sourceId: `workspace:${item.workspaceId}`, category: "",
+        referenceImageUrls: item.coverUrl ? [item.coverUrl] : [], preview: "", githubUrl: "", author: item.workspaceName,
+    }));
+}
+
 async function getAllPrompts(): Promise<Prompt[]> {
-    const [workspaceItems, settled] = await Promise.all([listWorkspacePrompts(), Promise.all(
+    const [workspaceItems, settled] = await Promise.all([fetchWorkspacePrompts(), Promise.all(
         enabledSources().map(async (source) => {
             try {
                 return await getSourcePrompts(source);
@@ -136,13 +144,7 @@ async function getAllPrompts(): Promise<Prompt[]> {
             }
         }),
     )]);
-    return [
-        ...workspaceItems.map((item): Prompt => ({
-            ...item, sourceId: `workspace:${item.workspaceId}`, category: "",
-            coverUrl: item.coverUrl, referenceImageUrls: item.coverUrl ? [item.coverUrl] : [], preview: "", githubUrl: "", author: item.workspaceName,
-        })),
-        ...settled.flat(),
-    ];
+    return [...workspaceItems, ...settled.flat()];
 }
 
 export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROMPTS_OPTION, page = 1, pageSize = 20 }: { keyword?: string; tag?: string[]; category?: string; page?: number; pageSize?: number } = {}) {
@@ -156,7 +158,7 @@ export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROM
 
     return {
         items: filtered.slice((normalizedPage - 1) * normalizedPageSize, normalizedPage * normalizedPageSize),
-        tags: collectTags(withoutTagFilter),
+        tags: collectPromptTags(withoutTagFilter),
         categories,
         total: filtered.length,
     };
@@ -212,7 +214,7 @@ function summarizeRefresh(results: PromptSourceRefreshResult[]): PromptSourceRef
     };
 }
 
-function filterPrompts(items: Prompt[], options: { keyword: string; category: string; tags: string[] }) {
+export function filterPrompts(items: Prompt[], options: { keyword: string; category: string; tags: string[] }) {
     return items.filter((item) => {
         if (isActiveOption(options.category) && item.category !== options.category) return false;
         if (options.tags.length && !options.tags.some((tag) => item.tags.includes(tag))) return false;
@@ -221,7 +223,7 @@ function filterPrompts(items: Prompt[], options: { keyword: string; category: st
     });
 }
 
-function collectTags(items: Prompt[]) {
+export function collectPromptTags(items: Prompt[]) {
     return Array.from(new Set(items.flatMap((item) => item.tags).filter(Boolean)));
 }
 

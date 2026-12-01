@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { App, Image, Input, Popconfirm, Select, Spin, Tag } from "antd";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, Music2, Plus, Rows3, Search, Settings2, Square, Trash2, Type, Video } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
@@ -10,8 +10,9 @@ import { exportCanvasNodes } from "@/lib/canvas/canvas-export";
 import { createFrameTask } from "@/lib/canvas/frame-task";
 import { getNodeDefinition, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { cn } from "@/lib/utils";
+import { getActiveWorkspace } from "@/lib/workspace";
 import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dialog";
-import { fetchSourcePrompts, type Prompt } from "@/services/api/prompts";
+import { ALL_PROMPTS_OPTION, collectPromptTags, fetchSourcePrompts, fetchWorkspacePrompts, filterPrompts, type Prompt } from "@/services/api/prompts";
 import { uploadMediaFile } from "@/services/file-storage";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { useImagePreview } from "@/hooks/use-image-preview";
@@ -70,7 +71,7 @@ export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, selectedNo
         event.preventDefault();
         resizeCleanupRef.current?.();
         const startX = event.clientX;
-        const startWidth = width;
+        const startWidth = event.currentTarget.parentElement?.getBoundingClientRect().width ?? width;
         let nextWidth = startWidth;
         const widthTask = createFrameTask(setWidth);
         const onMove = (moveEvent: PointerEvent) => {
@@ -103,14 +104,14 @@ export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, selectedNo
 
     return (
         <motion.div
-            className="relative z-[60] flex h-full shrink-0 will-change-[opacity]"
+            className="relative z-[60] flex h-full max-w-[calc(100vw-2.5rem+1px)] shrink-0 will-change-[opacity]"
             initial={{ width: 0, opacity: 0 }}
             animate={{ width: panelOpen ? width + 1 : 0, opacity: panelOpen ? 1 : 0 }}
             transition={{ duration: resizing ? 0 : PANEL_MOTION_SECONDS, ease: PANEL_EASE }}
             style={{ overflow: "clip", pointerEvents: panelClosing ? "none" : undefined }}
         >
             <motion.aside
-                className="relative flex h-full shrink-0 flex-col overflow-hidden border-r pt-24 sm:pt-0"
+                className="relative flex h-full max-w-[calc(100vw-2.5rem)] shrink-0 flex-col overflow-hidden border-r pt-[var(--canvas-top-bar-height,6rem)] max-md:pb-[calc(var(--canvas-mobile-dock-bottom)+var(--canvas-dock-height)+0.5rem)] sm:pt-0"
                 initial={{ x: -48 }}
                 animate={{ x: panelClosing ? -28 : 0 }}
                 transition={{ duration: resizing ? 0 : PANEL_MOTION_SECONDS, ease: PANEL_EASE }}
@@ -624,8 +625,27 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { o
     const sources = usePromptSourceStore((state) => state.sources);
     const enabledSources = useMemo(() => sources.filter((source) => source.enabled), [sources]);
     const [keyword, setKeyword] = useState("");
+    const [tag, setTag] = useState("");
+    const [tagPickerOpen, setTagPickerOpen] = useState(false);
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+    const [workspaceOpen, setWorkspaceOpen] = useState(true);
     const [detail, setDetail] = useState<Prompt | null>(null);
+    const workspaceId = getActiveWorkspace()?.id;
+    const search = keyword.trim().toLowerCase();
+    const [workspaceQuery, ...sourceQueries] = useQueries({
+        queries: [
+            { queryKey: ["prompts", workspaceId, "canvas-side-panel"], queryFn: fetchWorkspacePrompts, enabled: Boolean(workspaceId) },
+            ...enabledSources.map((source) => ({
+                queryKey: ["side-panel-prompts", source.id],
+                queryFn: () => fetchSourcePrompts(source.id),
+                enabled: Boolean(expanded[source.id] || search || tag || tagPickerOpen),
+                staleTime: 1000 * 60 * 60,
+            })),
+        ],
+    });
+    const showWorkspacePrompts = Boolean(workspaceId) && (!workspaceQuery.isSuccess || Boolean(workspaceQuery.data?.length));
+    const showGroups = showWorkspacePrompts || enabledSources.length > 0;
+    const tags = collectPromptTags([...(workspaceQuery.data || []), ...sourceQueries.flatMap((query) => query.data || [])]);
 
     const copyPrompt = async (prompt: string) => {
         try {
@@ -638,17 +658,42 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { o
 
     return (
         <div className="flex h-full flex-col">
-            {enabledSources.length ? <div className="px-3 pb-3 pt-3">
+            {showGroups ? <div className="flex shrink-0 flex-col gap-2 px-3 pb-3 pt-3">
                 <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchPrompts")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+                {tags.length || enabledSources.length || tag ? (
+                    <Select<string>
+                        aria-label={t("prompts.category")}
+                        value={tag}
+                        onChange={setTag}
+                        onOpenChange={setTagPickerOpen}
+                        showSearch={{ optionFilterProp: "label" }}
+                        loading={tagPickerOpen && sourceQueries.some((query) => query.isLoading)}
+                        options={[{ value: "", label: t("canvas.sidePanel.allPromptCategories") }, ...tags.map((name) => ({ value: name, label: name }))]}
+                    />
+                ) : null}
             </div> : null}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {enabledSources.length ? <div className="space-y-1">
-                    {enabledSources.map((source) => (
+                {showGroups ? <div className="space-y-1">
+                    {showWorkspacePrompts ? (
+                        <PromptSourceGroup
+                            sourceName={t("canvas.sidePanel.workspacePrompts")}
+                            query={workspaceQuery}
+                            keyword={search}
+                            tag={tag}
+                            open={workspaceOpen}
+                            theme={theme}
+                            onToggle={() => setWorkspaceOpen((open) => !open)}
+                            onInsert={onInsert}
+                            onView={setDetail}
+                        />
+                    ) : null}
+                    {enabledSources.map((source, index) => (
                         <PromptSourceGroup
                             key={source.id}
-                            sourceId={source.id}
                             sourceName={source.name}
-                            keyword={keyword}
+                            query={sourceQueries[index]}
+                            keyword={search}
+                            tag={tag}
                             open={!!expanded[source.id]}
                             theme={theme}
                             onToggle={() => setExpanded((prev) => ({ ...prev, [source.id]: !prev[source.id] }))}
@@ -667,18 +712,20 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { o
 });
 
 function PromptSourceGroup({
-    sourceId,
     sourceName,
+    query,
     keyword,
+    tag,
     open,
     theme,
     onToggle,
     onInsert,
     onView,
 }: {
-    sourceId: string;
     sourceName: string;
+    query: UseQueryResult<Prompt[]>;
     keyword: string;
+    tag: string;
     open: boolean;
     theme: CanvasTheme;
     onToggle: () => void;
@@ -686,22 +733,19 @@ function PromptSourceGroup({
     onView: (prompt: Prompt) => void;
 }) {
     const { t } = useTranslation();
-    // Cache a source after its first expansion to avoid repeated requests; search results also need the data for counts.
-    const showResults = open || !!keyword.trim();
-    const query = useQuery({ queryKey: ["side-panel-prompts", sourceId], queryFn: () => fetchSourcePrompts(sourceId), enabled: showResults, staleTime: 1000 * 60 * 60 });
+    const filtering = Boolean(keyword || tag);
+    const showResults = open || filtering;
 
     const filtered = useMemo(() => {
         const items = query.data || [];
-        const q = keyword.trim().toLowerCase();
-        if (!q) return items;
-        return items.filter((item) => [item.title, item.prompt, ...item.tags].join(" ").toLowerCase().includes(q));
-    }, [query.data, keyword]);
+        return keyword || tag ? filterPrompts(items, { keyword, category: ALL_PROMPTS_OPTION, tags: tag ? [tag] : [] }) : items;
+    }, [query.data, keyword, tag]);
 
     const insertPrompt = (item: Prompt) => onInsert({ kind: "text", content: item.prompt, title: item.title });
 
     return (
         <div>
-            <button type="button" onClick={onToggle} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10">
+            <button type="button" onClick={onToggle} aria-expanded={showResults} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10">
                 <ChevronRight className={cn("size-3.5 transition-transform", showResults && "rotate-90")} />
                 <BookOpen className="size-3.5" />
                 <span className="min-w-0 flex-1 truncate">{sourceName}</span>
@@ -718,13 +762,13 @@ function PromptSourceGroup({
                             {t("canvas.sidePanel.loadFailedRetry")}
                         </button>
                     ) : filtered.length ? (
-                        <div className="space-y-1.5">
+                        <div className="space-y-0.5">
                             {filtered.map((item) => (
-                                <PromptRow key={item.id} item={item} theme={theme} onInsert={() => insertPrompt(item)} onView={() => onView(item)} />
+                                <PromptRow key={`${item.sourceId}:${item.id}`} item={item} theme={theme} onInsert={() => insertPrompt(item)} onView={() => onView(item)} />
                             ))}
                         </div>
                     ) : (
-                        <div className="py-4 text-center text-xs opacity-40">{keyword.trim() ? t("canvas.sidePanel.noMatchingPrompts") : t("canvas.sidePanel.sourceEmpty")}</div>
+                        <div className="py-4 text-center text-xs" style={{ color: theme.node.muted }}>{filtering ? t("canvas.sidePanel.noMatchingPrompts") : t("canvas.sidePanel.sourceEmpty")}</div>
                     )}
                 </div>
             ) : null}
@@ -735,26 +779,26 @@ function PromptSourceGroup({
 function PromptRow({ item, theme, onInsert, onView }: { item: Prompt; theme: CanvasTheme; onInsert: () => void; onView: () => void }) {
     const { t } = useTranslation();
     return (
-        <div className="group relative flex items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-black/5 dark:hover:bg-white/5">
+        <div className="group relative flex items-center gap-2 rounded-lg px-2 py-1 transition hover:bg-black/5 dark:hover:bg-white/5">
             {item.coverUrl ? (
-                <img src={item.coverUrl} alt="" className="size-10 shrink-0 rounded-md object-cover" loading="lazy" />
+                <img src={item.coverUrl} alt="" className="size-9 shrink-0 rounded-md object-cover" loading="lazy" />
             ) : (
-                <span className="grid size-10 shrink-0 place-items-center rounded-md">
+                <span className="grid size-9 shrink-0 place-items-center rounded-md">
                     <FileText className="size-4 opacity-50" />
                 </span>
             )}
             <button type="button" onClick={onView} className="min-w-0 flex-1 text-left">
-                <div className="truncate text-sm font-medium leading-snug">{item.title}</div>
-                <div className="mt-0.5 truncate text-xs leading-snug opacity-50">{item.prompt}</div>
+                <div className="line-clamp-2 break-words text-sm font-medium leading-snug">{item.title}</div>
+                <div className="mt-0.5 truncate text-xs leading-snug" style={{ color: theme.node.muted }}>{item.prompt}</div>
             </button>
             <div className="flex shrink-0 flex-col items-center gap-0.5">
-                <button type="button" onClick={onView} className="grid size-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={t("canvas.sidePanel.viewDetails")} title={t("canvas.sidePanel.viewDetails")}>
+                <button type="button" onClick={onView} className="grid h-7 w-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={t("canvas.sidePanel.viewDetails")} title={t("canvas.sidePanel.viewDetails")}>
                     <Eye className="size-4" />
                 </button>
                 <button
                     type="button"
                     onClick={onInsert}
-                    className="grid size-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
+                    className="grid h-7 w-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
                     style={{ color: theme.toolbar.activeText }}
                     aria-label={t("canvas.sidePanel.inserted")}
                     title={t("canvas.sidePanel.inserted")}

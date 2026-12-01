@@ -549,7 +549,7 @@ export default {
         sidePanel: {
             canvas: "画布", assets: "素材", prompts: "提示词库", resize: "调整左侧面板宽度", elements: "画布节点", select: "选择", searchNodes: "搜索节点", filterNodes: "筛选节点类型", focusNode: "定位到节点", preview: "放大预览", viewList: "切换为列表", viewGrid: "切换为缩略图", noNodes: "画布暂无节点", emptyNodeHint: "通过底部工具栏添加节点", noMatchingNodes: "无匹配节点", clearFilters: "清除筛选", clearAll: "取消全选", selected: "已选 {{count}}", exporting: "正在导出所选节点…", exportName: "画布节点-{{count}}个", exported: "已导出 {{count}} 个节点", exportFailed: "导出失败，请重试",
             addingAssets: "正在添加素材…", addedAssets: "已添加 {{count}} 个素材", mediaOnly: "仅支持图片或视频文件", addFailed: "添加失败，请重试", searchAssets: "搜索素材", add: "添加", noAssets: "暂无素材", noMatchingAssets: "无匹配素材", inserted: "插入画布", removeAssetTitle: "移除该素材？", remove: "移除", removeAsset: "移除素材", assetRemoved: "素材已移除",
-            searchPrompts: "搜索提示词", noPrompts: "暂无提示词", promptCopied: "已复制提示词", copyFailed: "复制失败", loadFailedRetry: "加载失败，点击重试", noMatchingPrompts: "无匹配提示词", sourceEmpty: "该来源暂无提示词", viewDetails: "查看详情",
+            searchPrompts: "搜索提示词或分类", allPromptCategories: "全部分类", workspacePrompts: "工作区提示词", noPrompts: "暂无提示词", promptCopied: "已复制提示词", copyFailed: "复制失败", loadFailedRetry: "加载失败，点击重试", noMatchingPrompts: "无匹配提示词", sourceEmpty: "该来源暂无提示词", viewDetails: "查看详情",
             filter: { image: "图片", video: "视频", text: "文本", audio: "音频", config: "配置", group: "分组" },
         },
         assetPicker: { title: "选择素材", insert: "插入", search: "搜索素材", empty: "暂无素材" },
