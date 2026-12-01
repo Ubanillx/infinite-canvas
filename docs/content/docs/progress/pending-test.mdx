@@ -5,6 +5,11 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## 画布图片生成与预览
+
+- 修复图片预览状态和图片存储键同时为空时读取 `undefined.url` 导致画布崩溃的问题，覆盖批量生成占位图片和展开的未完成候选图片。
+- 定向单测 14 项通过，独立 QA 的桌面和移动端浏览器回归各 1 项通过，覆盖生成中的图片组展开、部分结果保存、重新打开与刷新恢复、失败候选展开和主图解码，服务端日志无可疑错误。测试使用隔离数据库、对象存储和模拟生成结果，实际画布仍待用户验收。
+
 ## Language model protocols, model statistics and director tools
 
 - In Configuration → Providers, select OpenAI Responses, Chat Completions, or Anthropic Messages for a text channel. Set the maximum output tokens for Anthropic. Conversation Creation and the canvas channel assistant receive creation suggestions from the language model and submit generation only after confirmation. Durable text nodes also support both new protocols.
