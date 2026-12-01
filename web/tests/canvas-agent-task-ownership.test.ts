@@ -44,3 +44,13 @@ test("MCP batch placement resolves new-node collisions but leaves manual moves i
     expect(intersects(second, moved)).toBe(false);
     expect(intersects(first, second)).toBe(false);
 });
+
+test("canvas retains explicit IDs of imported text and image nodes for later edits", () => {
+    const next = applyCanvasAgentOps(snapshot, [
+        { type: "add_node", id: "text-artifact", nodeType: "text", metadata: { content: "Artifact" } },
+        { type: "add_node", id: "image-artifact", nodeType: "image", metadata: { storageKey: "image:artifact" } },
+    ]);
+    expect(next.nodes.slice(1).map(({ id }) => id)).toEqual(["text-artifact", "image-artifact"]);
+    const edited = applyCanvasAgentOps(next, [{ type: "update_node", id: "text-artifact", patch: { title: "Edited artifact" } }]);
+    expect(edited.nodes.find((node) => node.id === "text-artifact")?.title).toBe("Edited artifact");
+});

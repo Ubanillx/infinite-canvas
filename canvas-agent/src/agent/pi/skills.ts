@@ -117,6 +117,7 @@ export function skillsPromptBlock(skills: Array<Skill & { enabled: boolean }>) {
 
 /** 供模型按需加载 SKILL.md 的工具；pi 引擎没有内置 read 工具，因此单独提供。 */
 export function createReadSkillTool(skills: Array<Skill & { enabled: boolean }>): AgentTool {
+    const enabled = skills.filter((item) => item.enabled);
     return {
         name: "read_skill",
         label: "加载 Skill",
@@ -124,8 +125,11 @@ export function createReadSkillTool(skills: Array<Skill & { enabled: boolean }>)
         parameters: Type.Object({ name: Type.String({ description: "Skill 名称，取自系统提示词中的可用 Skill 列表" }) }),
         execute: async (_toolCallId, params) => {
             const name = String((params as { name?: unknown }).name || "");
-            const skill = skills.find((item) => item.name === name && item.enabled);
-            if (!skill) return { content: [{ type: "text" as const, text: `找不到可用 Skill：${name}` }], details: { name }, isError: true };
+            const skill = enabled.find((item) => item.name === name);
+            if (!skill) {
+                const hint = enabled.length ? `当前已启用的 Skill：${enabled.map((item) => item.name).join("、")}` : "当前工作区没有已启用的 Skill，不要猜测 Skill 名称";
+                return { content: [{ type: "text" as const, text: `找不到可用 Skill：${name}。${hint}` }], details: { name }, isError: true };
+            }
             try {
                 const raw = await fs.readFile(skill.filePath, "utf8");
                 return { content: [{ type: "text" as const, text: stripFrontmatter(raw).trim() }], details: { name, path: skill.filePath } };

@@ -99,6 +99,73 @@ test("导演台工具仅派发到当前画布中的导演台节点", async (t) =
     assert.deepEqual(await pending, { objects: [] });
 });
 
+test("无画布编辑器的连接可执行平台工具，并为画布工具提供导航指引", async (t) => {
+    const session = new CanvasSession();
+    await assert.rejects(session.callTool("canvas_get_state", {}), /当前没有已连接的网页标签页.*助手已连接/);
+    const page = connect(session, "library");
+    t.after(() => page.close());
+    const connectionId = String(field(page.event("hello"), "connectionId"));
+    session.updateState({ hasCanvas: false }, "library", connectionId, 1);
+    assert.equal(session.health().hasCanvas, false);
+    assert.equal(session.isClientReady("library", connectionId), true);
+    const instruction = /当前没有已连接画布.*canvas_list_projects.*site_navigate.*\/canvas\/:id/;
+    await assert.rejects(session.callTool("canvas_get_state", {}), instruction);
+    await assert.rejects(session.callTool("canvas_apply_ops", { ops: [] }), instruction);
+    await assert.rejects(session.callTool("canvas_import_artifact", { path: "/artifacts/notes.md" }), instruction);
+    assert.equal(page.events("tool_call").length, 0);
+
+    const context = session.callTool("platform_get_context", {});
+    const call = page.event("tool_call");
+    assert.equal(field(call, "name"), "platform_get_context");
+    session.resolveResult("library", { requestId: String(field(call, "requestId")), connectionId, result: { workspace: { id: "workspace" } } });
+    assert.deepEqual(await context, { workspace: { id: "workspace" } });
+    session.updateState({ ...snapshot("opened"), hasCanvas: true }, "library", connectionId, 2);
+    assert.equal(session.health().hasCanvas, true);
+});
+
+test("画布写操作在派发前拒绝缺失节点、已删除节点和无效生成引用", async (t) => {
+    const session = new CanvasSession();
+    const page = connect(session, "tab");
+    t.after(() => page.close());
+    session.updateState({ ...snapshot("canvas"), nodes: [testNode("text-existing")] }, "tab");
+    await assert.rejects(session.callTool("canvas_update_node", { id: "missing" }), /画布中找不到节点：missing.*canvas_get_state/);
+    await assert.rejects(session.callTool("canvas_connect_nodes", { connections: [{ fromNodeId: "a", toNodeId: "b" }] }), /连线失败.*a, b.*canvas_get_state/);
+    await assert.rejects(session.callTool("canvas_delete_nodes", { ids: ["text-existing", "ghost"] }), /删除失败.*ghost.*canvas_get_state/);
+    await assert.rejects(session.callTool("canvas_run_generation", { nodeId: "missing" }), /触发生成失败.*missing.*canvas_get_state/);
+    await assert.rejects(session.callTool("canvas_generate_image", { prompt: "a chair", referenceNodeIds: ["made-up"] }), /连线失败.*made-up/);
+    for (const op of [{ id: "text-existing" }, { nodeType: "text" }]) {
+        await assert.rejects(session.callTool("canvas_apply_ops", { ops: [{ type: "delete_node", ...op }, { type: "run_generation", nodeId: "text-existing" }] }), /触发生成失败.*text-existing/);
+    }
+    assert.equal(page.events("tool_call").length, 0);
+});
+
+test("画布写入返回压缩快照和派发摘要，并立刻支持引用新增节点", async (t) => {
+    const session = new CanvasSession();
+    const page = connect(session, "tab");
+    t.after(() => page.close());
+    const before = { ...snapshot("canvas"), nodes: [testNode("text-exists")] };
+    session.updateState(before, "tab");
+    const pending = session.callTool("canvas_apply_ops", { ops: [
+        { type: "add_node", id: "text-new", nodeType: "text" },
+        { type: "update_node", id: "text-new", metadata: { content: "source" } },
+        { type: "connect_nodes", fromNodeId: "text-exists", toNodeId: "text-new" },
+        { type: "run_generation", nodeId: "text-new", mode: "text", requestId: "generation-1" },
+    ] });
+    const first = page.event("tool_call");
+    assert.equal(field(first, "name"), "canvas_apply_ops");
+    const after = { ...before, nodes: [...before.nodes, testNode("text-new", "a".repeat(500))] };
+    session.resolveResult("tab", { requestId: String(field(first, "requestId")), connectionId: String(field(first, "connectionId")), result: after });
+    assert.deepEqual(await pending, { ...after, nodes: [before.nodes[0], testNode("text-new", `${"a".repeat(120)}...`)], createdNodeIds: ["text-new"], dispatchedGenerations: [{ nodeId: "text-new", mode: "text", requestId: "generation-1" }] });
+
+    const next = session.callTool("canvas_update_node", { id: "text-new", patch: { title: "Edited" } });
+    const second = page.events("tool_call").at(-1);
+    assert.notEqual(field(second, "requestId"), field(first, "requestId"));
+    session.updateState({ hasCanvas: false }, "tab");
+    session.resolveResult("tab", { requestId: String(field(second, "requestId")), connectionId: String(field(second, "connectionId")), result: after });
+    assert.deepEqual(field(await next, "createdNodeIds"), []);
+    assert.equal(session.health().hasCanvas, false);
+});
+
 test("管理工具必须显式指定目标工作区，且注册清单没有重复或缺失 schema", async () => {
     assert.equal(new Set(toolNames).size, toolNames.length);
     for (const name of toolNames) {
@@ -220,6 +287,7 @@ test("当前 turn 的图片附件可在发起标签页画布创建图片节点",
     const session = new CanvasSession();
     const first = connect(session, "first");
     t.after(() => first.close());
+    session.updateState(snapshot("canvas"), "first");
     const dataUrl = "data:image/png;base64,aW1hZ2U=";
     session.setTurnAttachments("first", [{ id: "attachment-1", name: "商品.png", type: "image/png", size: 5, width: 1200, height: 600, dataUrl }]);
     session.bindClient("first");
@@ -243,7 +311,17 @@ test("当前 turn 的图片附件可在发起标签页画布创建图片节点",
     assert.equal(created.nodes[0].id, nodes[0].id);
     assert.equal(created.nodes[0].attachmentId, "attachment-1");
     session.clearTurnAttachments("first");
-    assert.throws(() => session.getTurnAttachment("first", "attachment-1"), /找不到/);
+    assert.throws(() => session.getTurnAttachment("first", "attachment-1"), {
+        message: "找不到本轮图片附件：attachment-1。图片附件 ID 仅在上传当轮有效；如图片已在画布上，请调用 canvas_get_state 使用现有节点 ID。",
+    });
+});
+
+test("画布图片引用直接复用节点，不能作为新上传的附件读取", () => {
+    const session = new CanvasSession();
+    session.setTurnAttachments("first", [{ id: "canvas:image-1", dataUrl: "data:image/png;base64,aW1hZ2U=" }]);
+    assert.throws(() => session.getTurnAttachment("first", "canvas:image-1"), {
+        message: "该图片已是画布现有节点（nodeId=image-1），请直接复用该 nodeId，无需调用 canvas_create_attachment_nodes",
+    });
 });
 
 test("图片附件只允许发起 turn 的标签页读取和落入画布", async (t) => {
@@ -256,6 +334,7 @@ test("图片附件只允许发起 turn 的标签页读取和落入画布", async
     });
     session.setTurnAttachments("first", [{ id: "attachment-1", name: "商品.png", type: "image/png", dataUrl: "data:image/png;base64,aW1hZ2U=" }]);
     session.bindClient("second");
+    session.updateState(snapshot("canvas"), "second");
 
     await assert.rejects(session.callTool("canvas_create_attachment_nodes", { attachmentIds: ["attachment-1"] }), /发起标签页/);
     assert.throws(() => session.getTurnAttachment("second", "attachment-1"), /发起标签页/);
@@ -270,6 +349,7 @@ test("产物导入只接受工作区内的文本文件并交给当前画布", as
     const session = new CanvasSession("", "codex", workspace);
     const first = connect(session, "first");
     t.after(() => first.close());
+    session.updateState(snapshot("canvas"), "first");
     session.markConversationRunning("");
     session.setCodexState({ busy: true, threadId: "thread-1", turnId: "turn-1" });
 
@@ -283,10 +363,35 @@ test("产物导入只接受工作区内的文本文件并交给当前画布", as
     assert.equal(files[0].name, "summary.md");
     assert.equal(field(files[0], "path"), undefined);
 
-    session.resolveResult("first", { requestId: String(field(call, "requestId")), connectionId: String(field(call, "connectionId")), result: { ok: true } });
-    const imported = (await result) as { files: Array<{ fileId: string; kind: string }> };
-    assert.equal(imported.files[0].kind, "text");
-    assert.ok(imported.files[0].fileId);
+    session.resolveResult("first", { requestId: String(field(call, "requestId")), connectionId: String(field(call, "connectionId")), result: { ...snapshot("canvas"), nodes: [testNode("text-unrelated"), testNode("text-imported")], createdNodeIds: ["text-imported"] } });
+    const fileId = String(files[0].fileId);
+    assert.deepEqual(await result, {
+        files: [{ fileId, name: "summary.md", kind: "text", nodeId: "text-imported" }],
+        nodes: [{ id: "text-imported", fileId, name: "summary.md", kind: "text" }],
+    });
+});
+
+test("产物导入使用当前会话线程，并可从旧版网页快照恢复新增节点 ID", async (t) => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "canvas-session-artifact-"));
+    t.after(() => fs.rm(workspace, { recursive: true, force: true }));
+    const source = path.join(workspace, "photo.png");
+    await fs.writeFile(source, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const session = new CanvasSession("active-thread", "codex", workspace);
+    const page = connect(session, "tab");
+    t.after(() => page.close());
+    const before = { ...snapshot("canvas"), nodes: [testNode("text-existing")] };
+    session.updateState(before, "tab");
+
+    const pending = session.callTool("canvas_import_artifact", { path: source });
+    const call = await waitForEvent(page, "tool_call");
+    const [{ fileId }] = (field(call, "input") as { files: Array<{ fileId: string }> }).files;
+    const { file } = await fileCenterFor(workspace).read(fileId);
+    assert.equal(file.threadId, "active-thread");
+    session.resolveResult("tab", { requestId: String(field(call, "requestId")), connectionId: String(field(call, "connectionId")), result: { ...before, nodes: [...before.nodes, { ...testNode("image-imported"), type: "image" }] } });
+    assert.deepEqual(await pending, {
+        files: [{ fileId, name: "photo.png", kind: "image", nodeId: "image-imported" }],
+        nodes: [{ id: "image-imported", fileId, name: "photo.png", kind: "image" }],
+    });
 });
 
 test("产物导入回执未知时保留可能已经被画布引用的文件", async (t) => {
@@ -297,6 +402,7 @@ test("产物导入回执未知时保留可能已经被画布引用的文件", as
     const session = new CanvasSession("", "codex", workspace);
     const page = connect(session, "first");
     t.after(() => page.close());
+    session.updateState(snapshot("canvas"), "first");
     const importing = session.callTool("canvas_import_artifact", { path: source });
     const call = await waitForEvent(page, "tool_call");
     const requestId = String(field(call, "requestId"));
@@ -316,9 +422,10 @@ test("产物导入拒绝工作区外文件与无工作区的会话", async (t) =
     const session = new CanvasSession("", "codex", workspace);
     const first = connect(session, "first");
     t.after(() => first.close());
+    session.updateState(snapshot("canvas"), "first");
 
     await assert.rejects(session.callTool("canvas_import_artifact", { path: outside }), /当前工作区内/);
-    await assert.rejects(new CanvasSession().callTool("canvas_import_artifact", { path: outside }), /没有已连接画布/);
+    await assert.rejects(new CanvasSession().callTool("canvas_import_artifact", { path: outside }), /没有已连接的网页标签页/);
     assert.equal(first.event("tool_call"), undefined);
 });
 
@@ -332,6 +439,7 @@ test("tool result is accepted only from the request client", async (t) => {
     });
     session.activateClient("first");
 
+    session.updateState(snapshot("canvas"), "first");
     const result = session.callTool("canvas_create_text_node", { text: "first only" });
     const call = first.event("tool_call");
     const requestId = String(field(call, "requestId"));
@@ -399,6 +507,7 @@ test("closing the active client falls back to the most recently focused client",
 test("closing a client preserves its uncertain tool request for a late original receipt", async () => {
     const session = new CanvasSession();
     const first = connect(session, "first");
+    session.updateState(snapshot("canvas"), "first");
     const result = session.callTool("canvas_create_text_node", { text: "pending" });
     const call = first.event("tool_call");
     const requestId = String(field(call, "requestId"));
@@ -484,6 +593,7 @@ test("unknown browser outcome never repeats the operation and can be reconciled 
     const connection = connect(session, "first");
     t.after(() => connection.close());
     const connectionId = String(field(connection.event("hello"), "connectionId"));
+    session.updateState(snapshot("canvas"), "first");
     const pending = session.callTool("canvas_create_text_node", { text: "only once" });
     const requestId = String(field(connection.event("tool_call"), "requestId"));
     assert.equal(session.resolveResult("first", { requestId, connectionId, outcome: "unknown" }), true);
@@ -501,6 +611,7 @@ test("the existing tool wait expires as unknown and still accepts a late origina
     const session = new CanvasSession();
     const client = connect(session, "first");
     t.after(() => client.close());
+    session.updateState(snapshot("canvas"), "first");
     const pending = session.callTool("canvas_create_text_node", { text: "once" });
     const outcome = pending.catch((error: unknown) => error);
     const call = client.event("tool_call");
@@ -520,6 +631,7 @@ test("a reconnect advertises an unknown request so a saved browser receipt can a
     const session = new CanvasSession();
     const first = connect(session, "first");
     t.after(() => first.close());
+    session.updateState(snapshot("canvas"), "first");
     const pending = session.callTool("canvas_create_text_node", { text: "once" });
     const call = first.event("tool_call");
     const requestId = String(field(call, "requestId"));
@@ -538,6 +650,7 @@ test("an interrupted SSE write keeps an unknown outcome available for the origin
     const session = new CanvasSession();
     const page = connect(session, "first");
     t.after(() => page.close());
+    session.updateState(snapshot("canvas"), "first");
     const write = page.write.bind(page);
     t.mock.method(page, "write", (chunk: string) => {
         write(chunk);
@@ -557,6 +670,7 @@ test("switching conversations preserves settled receipts and uncertain outcomes"
     const session = new CanvasSession("thread-a");
     const page = connect(session, "first");
     t.after(() => page.close());
+    session.updateState(snapshot("canvas"), "first");
     const done = session.callTool("canvas_create_text_node", { text: "settled" });
     const doneCall = page.events("tool_call").at(-1)!;
     const doneId = String(field(doneCall, "requestId"));
@@ -937,6 +1051,10 @@ function connect(session: CanvasSession, clientId: string, activeThreadId = "") 
 /** 创建最小画布快照。 */
 function snapshot(projectId: string) {
     return { projectId, title: projectId, nodes: [], connections: [], selectedNodeIds: [], viewport: { x: 0, y: 0, k: 1 } };
+}
+
+function testNode(id: string, content = "") {
+    return { id, type: "text" as const, title: id, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { content } };
 }
 
 /** 安全读取测试对象字段。 */

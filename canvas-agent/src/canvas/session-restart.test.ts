@@ -155,6 +155,7 @@ test("an actual Agent process exit recovers an in-flight request without redispa
 function connect(session: CanvasSession, clientId: string) {
     const response = new FakeSseResponse();
     session.openEvents(new URL(`http://127.0.0.1/events?clientId=${clientId}`), response as unknown as ServerResponse);
+    session.updateState({ hasCanvas: true, projectId: "canvas", nodes: [] }, clientId);
     return response;
 }
 

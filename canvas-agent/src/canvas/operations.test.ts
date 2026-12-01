@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import { buildCanvasToolRequest } from "./operations.js";
 import { toolInputSchemas } from "./schemas.js";
+import { parseToolInput } from "./tools.js";
 
 function opsOf(name: Parameters<typeof buildCanvasToolRequest>[0], input: Record<string, unknown>) {
     const request = buildCanvasToolRequest(name, input, null);
@@ -47,4 +48,49 @@ test("generation flow still creates a prompt node for prose prompts", () => {
     assert.equal(ops.filter((op) => op.type === "add_node" && op.nodeType === "text").length, 1);
     const config = ops.find((op) => op.type === "add_node" && op.nodeType === "config");
     assert.match(String(config?.metadata?.prompt), /@\[node:text-/);
+});
+
+test("generation schemas expose only their modality options and accept request IDs and autoRun", () => {
+    const options = { model: "test", count: 1, size: "16:9", quality: "high", background: "transparent", seconds: 6, vquality: "720", resolution: "1080", generateAudio: false, watermark: true, videoMode: "reference", audioVoice: "voice", audioFormat: "mp3", audioSpeed: 1.25, audioInstructions: "calm" };
+    const common = { prompt: "test", requestId: "original-request", autoRun: true };
+    const fields = {
+        canvas_generate_text: ["model", "count"],
+        canvas_generate_image: ["model", "size", "quality", "background", "count"],
+        canvas_generate_video: ["model", "size", "seconds", "vquality", "resolution", "generateAudio", "watermark", "videoMode"],
+        canvas_generate_audio: ["model", "audioVoice", "audioFormat", "audioSpeed", "audioInstructions"],
+    } as const;
+    for (const name of Object.keys(fields) as Array<keyof typeof fields>) {
+        const parsed = parseToolInput(name, { ...options, ...common });
+        assert.deepEqual(parsed, { ...common, ...Object.fromEntries(fields[name].map((field) => [field, options[field]])) });
+        assert.equal(opsOf(name, { ...parsed, autoRun: false }).find((op) => op.type === "run_generation")?.requestId, common.requestId);
+    }
+    for (const name of ["canvas_create_config_node", "canvas_create_generation_flow"] as const) {
+        const parsed = parseToolInput(name, { ...options, ...common, mode: "video" });
+        assert.deepEqual(parsed, { ...options, ...common, mode: "video" });
+        assert.equal(opsOf(name, parsed).find((op) => op.type === "run_generation")?.requestId, common.requestId);
+        assert.ok(!opsOf(name, { ...parsed, autoRun: false }).some((op) => op.type === "run_generation"));
+    }
+    assert.equal(opsOf("canvas_create_image_prompt_flow", parseToolInput("canvas_create_image_prompt_flow", common)).find((op) => op.type === "run_generation")?.requestId, common.requestId);
+    for (const seconds of [6, "6"]) assert.ok(toolInputSchemas.workbench_video_generate.safeParse({ prompt: "test", workspaceId: "workspace", seconds }).success);
+});
+
+test("video and audio settings are strings in canvas metadata and explicit vquality takes priority", () => {
+    const metadata = (name: Parameters<typeof buildCanvasToolRequest>[0], input: Record<string, unknown>) => opsOf(name, { prompt: "test", ...input }).find((op) => op.nodeType === "config")?.metadata;
+    const videoSettings = ({ seconds, vquality, generateAudio, watermark }: Record<string, unknown>) => ({ seconds, vquality, generateAudio, watermark });
+    const expected = { seconds: "6", vquality: "1080", generateAudio: "false", watermark: "true" };
+    assert.deepEqual(videoSettings(metadata("canvas_generate_video", { seconds: 6, resolution: "1080", generateAudio: false, watermark: true })), expected);
+    assert.deepEqual(videoSettings(metadata("canvas_generate_video", { seconds: "6", vquality: "1080", generateAudio: "false", watermark: "true" })), expected);
+    assert.equal(metadata("canvas_generate_video", { resolution: "1080", vquality: "720" }).vquality, "720");
+    assert.equal(metadata("canvas_generate_audio", { audioSpeed: 1.25 }).audioSpeed, "1.25");
+});
+
+test("tool input errors explain parameter paths, types, choices and identifier hints", () => {
+    assert.throws(() => parseToolInput("workbench_video_generate", { seconds: false, mode: "unknown" }), /工具 workbench_video_generate 参数错误：.*workspaceId.*platform_get_context.*workspace.id.*seconds 应为 string 或 number.*mode 可选值为 frames、reference/);
+    assert.throws(() => parseToolInput("canvas_get_tool_result", {}), /requestId.*请提供唯一 requestId，重试或核对时复用同一 ID/);
+    assert.throws(() => parseToolInput("canvas_apply_ops", { ops: [{ type: "connect_nodes", fromNodeId: 10 }] }), /ops.0.fromNodeId 应为 string.*ops.0.toNodeId 为必填项/);
+    for (const name of ["workbench_image_generate", "workbench_video_generate"] as const) {
+        const input = { workspaceId: "workspace", prompt: "test" };
+        assert.throws(() => parseToolInput(name, input), /requestId 为必填项.*复用同一 ID/);
+        assert.deepEqual(parseToolInput(name, { ...input, run: false }), { ...input, run: false });
+    }
 });

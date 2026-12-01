@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/office/bin/python3
 """Inspect original image bytes without rewriting the file."""
 import argparse
 import json

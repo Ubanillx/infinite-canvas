@@ -9,7 +9,23 @@ import test from "node:test";
 import express from "express";
 
 import { CanvasSession } from "../canvas/session.js";
-import { registerCanvasConnectionRoutes, runtimeWorkspaceId, setCors } from "./http.js";
+import { registerCanvasConnectionRoutes, runtimeWorkspaceId, setCors, withAttachmentContext } from "./http.js";
+
+test("turn context separates canvas image references from uploads and retains their input positions", () => {
+    const [prompt, canvasRefs, uploads] = withAttachmentContext("处理图片", [
+        { id: "upload-1", name: "上传.png" },
+        { id: "canvas:node-2", name: "画布.png" },
+    ]).split("\n\n");
+    assert.equal(prompt, "处理图片");
+    assert.match(canvasRefs, /第 2 张：nodeId=node-2/);
+    assert.match(canvasRefs, /禁止为这些图片调用 canvas_create_attachment_nodes/);
+    assert.doesNotMatch(canvasRefs, /attachmentId=/);
+    assert.match(uploads, /第 1 张：attachmentId=upload-1/);
+    assert.match(uploads, /附件 ID 仅在上传当轮有效/);
+    assert.match(uploads, /先调用 canvas_create_attachment_nodes/);
+    assert.doesNotMatch(uploads, /node-2|canvas:/);
+    assert.equal(withAttachmentContext("纯文本", []), "纯文本");
+});
 
 test("requests without a workspace ID use site even after a workspace request", () => {
     const workspaceId = "11111111-1111-4111-8111-111111111111";
@@ -106,6 +122,7 @@ test("HTTP does not acknowledge an uncommitted tool result and restores the comm
     page.end = () => page.emit("close");
     session.openEvents(new URL("http://localhost/events?clientId=tab"), page as unknown as ServerResponse);
     t.after(() => page.end());
+    session.updateState({ hasCanvas: true, projectId: "canvas", nodes: [] }, "tab");
     const pending = session.callTool("canvas_create_text_node", { text: "once" });
     let fulfilled = false;
     void pending.then(() => { fulfilled = true; });

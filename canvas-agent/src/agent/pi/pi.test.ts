@@ -12,7 +12,7 @@ import { Compile } from "typebox/compile";
 
 import { toolDescriptions, toolInputSchemas, toolNames } from "../../canvas/schemas.js";
 import { createReadSkillTool, loadPiSkills, piSkillSummaries, resolveExplicitSkill, setPiSkillEnabled, skillsFingerprint, skillsPromptBlock } from "./skills.js";
-import { piToolSchema } from "./tools.js";
+import { buildPiTools, piToolSchema } from "./tools.js";
 import { PiThreadStore, readPiThread, settledTurnIds, threadMessages } from "./store.js";
 import { piModelOptions, readPiChannels, resolvePiModel, type PiChannel } from "./model.js";
 import { compactPiThread, generatePiSkillDraft, interruptPiTurn, releasePiRuntime, runPiTurn } from "./engine.js";
@@ -43,6 +43,12 @@ test("转换后的 schema 保留原有必填约束", () => {
     assert.equal(Compile(piToolSchema("canvas_apply_ops")).Check({}), false);
     assert.equal(Compile(piToolSchema("canvas_move_nodes")).Check({ items: [] }), false);
     assert.equal(Compile(piToolSchema("canvas_get_state")).Check({}), true);
+});
+
+test("Pi registers the shared inventory without the two local-file tools", () => {
+    const tools = buildPiTools(new CanvasSession());
+    assert.deepEqual(tools.map(({ name }) => name), toolNames.filter((name) => name !== "canvas_export_image" && name !== "canvas_import_artifact"));
+    assert.doesNotMatch(tools.find(({ name }) => name === "canvas_generate_image")!.description, /canvas_export_image/);
 });
 
 test("piToolSchema 对 z.record 字段仍能转换", () => {
@@ -531,12 +537,17 @@ test("read_skill 返回正文并拒绝未启用或不存在", async () => {
     const tool = createReadSkillTool(skills);
     const disabled = await tool.execute("t1", { name: "alpha-skill" });
     assert.equal(disabled.isError, true);
+    assert.match(String(disabled.content[0].text), /当前已启用的 Skill：beta-skill$/);
     const missing = await tool.execute("t2", { name: "nope" });
     assert.equal(missing.isError, true);
+    assert.match(String(missing.content[0].text), /当前已启用的 Skill：beta-skill$/);
     const ok = await tool.execute("t3", { name: "beta-skill" });
     assert.equal(ok.isError, undefined);
     assert.ok(String(ok.content[0].text).includes("body of beta-skill"));
     assert.ok(!String(ok.content[0].text).includes("description:"), "应去掉 frontmatter");
+    const empty = await createReadSkillTool(skills.map((skill) => ({ ...skill, enabled: false }))).execute("t4", { name: "nope" });
+    assert.equal(empty.isError, true);
+    assert.match(String(empty.content[0].text), /当前工作区没有已启用的 Skill，不要猜测 Skill 名称/);
 });
 
 test("显式选择 Skill 需要名称和路径同时匹配", async () => {

@@ -60,6 +60,8 @@ export const toolNames = [
     "canvas_run_generation",
 ] as const;
 export type ToolName = (typeof toolNames)[number];
+export const piUnsupportedToolNames = new Set<ToolName>(["canvas_export_image", "canvas_import_artifact"]);
+export const piToolNames = toolNames.filter((name) => !piUnsupportedToolNames.has(name));
 
 export const canvasOpSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("add_node"), nodeType: nodeTypeSchema.optional(), id: z.string().optional(), title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), position: positionSchema.optional(), metadata: recordSchema.optional() }).passthrough(),
@@ -71,6 +73,7 @@ export const canvasOpSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("select_nodes"), ids: z.array(z.string()) }).passthrough(),
     z.object({ type: z.literal("run_generation"), nodeId: z.string(), mode: generationModeSchema.optional(), prompt: z.string().optional(), requestId: z.string().min(1).optional() }).passthrough(),
 ]);
+export type CanvasOp = z.infer<typeof canvasOpSchema>;
 
 const textNodeSchema = z.object({
     text: z.string(),
@@ -81,29 +84,46 @@ const textNodeSchema = z.object({
     height: z.number().optional(),
 });
 
-const generationOptionsSchema = z.object({
+const textGenerationOptionsSchema = z.object({
     model: z.string().optional(),
+    count: z.number().optional(),
+});
+
+const imageGenerationOptionsSchema = textGenerationOptionsSchema.extend({
     size: z.string().optional(),
     quality: z.string().optional(),
     background: z.enum(["transparent", "opaque"]).optional(),
-    count: z.number().optional(),
-    seconds: z.string().optional(),
+});
+
+const generationSecondsSchema = z.union([z.string(), z.number()]).optional();
+const videoGenerationOptionsSchema = z.object({
+    model: z.string().optional(),
+    size: z.string().optional(),
+    seconds: generationSecondsSchema,
     vquality: z.string().optional(),
-    generateAudio: z.string().optional(),
-    watermark: z.string().optional(),
+    resolution: z.string().optional(),
+    generateAudio: z.union([z.string(), z.boolean()]).optional(),
+    watermark: z.union([z.string(), z.boolean()]).optional(),
     videoMode: z.string().optional(),
+});
+
+const audioGenerationOptionsSchema = z.object({
+    model: z.string().optional(),
     audioVoice: z.string().optional(),
     audioFormat: z.string().optional(),
-    audioSpeed: z.string().optional(),
+    audioSpeed: z.union([z.string(), z.number()]).optional(),
     audioInstructions: z.string().optional(),
 });
 
+const generationOptionsSchema = imageGenerationOptionsSchema.merge(videoGenerationOptionsSchema).merge(audioGenerationOptionsSchema);
 const generationFlowSchema = z.object({
     prompt: z.string(),
     title: z.string().optional(),
     x: z.number().optional(),
     y: z.number().optional(),
     referenceNodeIds: z.array(z.string()).optional(),
+    requestId: z.string().min(1).optional(),
+    autoRun: z.boolean().optional(),
 });
 
 const artifactInputSchema = z.object({ path: z.string(), mode: z.enum(["auto", "image", "text"]).optional(), title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), gap: z.number().optional(), direction: z.enum(["row", "column"]).optional() });
@@ -133,13 +153,13 @@ export const toolInputSchemas = {
     canvas_export_image: z.object({ nodeId: z.string().min(1), imageId: z.string().min(1).optional() }),
     canvas_create_text_node: z.object({ text: z.string().optional(), x: z.number().optional(), y: z.number().optional(), title: z.string().optional(), width: z.number().optional(), height: z.number().optional() }),
     canvas_create_text_nodes: z.object({ items: z.array(textNodeSchema).min(1), x: z.number().optional(), y: z.number().optional(), gap: z.number().optional(), direction: z.enum(["row", "column"]).optional() }),
-    canvas_create_config_node: z.object({ prompt: z.string().optional(), mode: generationModeSchema.optional(), title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), autoRun: z.boolean().optional() }).merge(generationOptionsSchema),
-    canvas_create_image_prompt_flow: z.object({ prompt: z.string(), x: z.number().optional(), y: z.number().optional(), autoRun: z.boolean().optional() }).merge(generationOptionsSchema),
-    canvas_create_generation_flow: generationFlowSchema.extend({ mode: generationModeSchema.optional(), autoRun: z.boolean().optional() }).merge(generationOptionsSchema),
-    canvas_generate_text: generationFlowSchema.merge(generationOptionsSchema),
-    canvas_generate_image: generationFlowSchema.merge(generationOptionsSchema),
-    canvas_generate_video: generationFlowSchema.merge(generationOptionsSchema),
-    canvas_generate_audio: generationFlowSchema.merge(generationOptionsSchema),
+    canvas_create_config_node: z.object({ prompt: z.string().optional(), mode: generationModeSchema.optional(), title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), autoRun: z.boolean().optional(), requestId: z.string().min(1).optional() }).merge(generationOptionsSchema),
+    canvas_create_image_prompt_flow: generationFlowSchema.pick({ prompt: true, x: true, y: true, autoRun: true, requestId: true }).merge(imageGenerationOptionsSchema),
+    canvas_create_generation_flow: generationFlowSchema.extend({ mode: generationModeSchema.optional() }).merge(generationOptionsSchema),
+    canvas_generate_text: generationFlowSchema.merge(textGenerationOptionsSchema),
+    canvas_generate_image: generationFlowSchema.merge(imageGenerationOptionsSchema),
+    canvas_generate_video: generationFlowSchema.merge(videoGenerationOptionsSchema),
+    canvas_generate_audio: generationFlowSchema.merge(audioGenerationOptionsSchema),
     canvas_update_node: z.object({ id: z.string(), patch: recordSchema.optional(), metadata: recordSchema.optional() }),
     canvas_update_node_text: z.object({ id: z.string(), text: z.string(), title: z.string().optional() }),
     canvas_move_nodes: z.object({ items: z.array(z.object({ id: z.string(), x: z.number().optional(), y: z.number().optional(), dx: z.number().optional(), dy: z.number().optional() })).min(1) }),
@@ -153,7 +173,7 @@ export const toolInputSchemas = {
     workbench_image_get_config: z.object({}).passthrough(),
     workbench_image_generate: workspaceTarget.extend({ requestId: z.string().min(1).optional(), prompt: z.string(), model: z.string().optional(), quality: z.string().optional(), size: z.string().optional(), count: z.number().optional(), run: z.boolean().optional(), references: generationReferences }),
     workbench_video_get_config: z.object({}).passthrough(),
-    workbench_video_generate: workspaceTarget.extend({ requestId: z.string().min(1).optional(), prompt: z.string(), model: z.string().optional(), size: z.string().optional(), seconds: z.string().optional(), resolution: z.string().optional(), generateAudio: z.boolean().optional(), watermark: z.boolean().optional(), mode: z.enum(["frames", "reference"]).optional(), run: z.boolean().optional(), references: generationReferences }),
+    workbench_video_generate: workspaceTarget.extend({ requestId: z.string().min(1).optional(), prompt: z.string(), model: z.string().optional(), size: z.string().optional(), seconds: generationSecondsSchema, resolution: z.string().optional(), generateAudio: z.boolean().optional(), watermark: z.boolean().optional(), mode: z.enum(["frames", "reference"]).optional(), run: z.boolean().optional(), references: generationReferences }),
     prompts_search: z.object({ keyword: z.string().optional(), category: z.string().optional(), tags: z.array(z.string()).optional(), page: z.number().optional(), pageSize: z.number().optional() }),
     prompts_list: workspaceTarget.extend({ keyword: z.string().optional(), tags: z.array(z.string()).optional(), page: z.number().int().positive().optional(), pageSize: z.number().int().positive().optional() }),
     prompts_get: workspaceTarget.extend({ id: z.string().min(1) }),
@@ -203,7 +223,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_apply_ops: "批量操作当前网页画布。ops 支持 add_node、update_node、delete_node、delete_connections、connect_nodes、set_viewport、select_nodes、run_generation。",
     canvas_create_node: "创建任意类型节点：text、image、config、video、audio。适合创建占位图、媒体占位、配置节点或自定义 metadata 节点。",
     canvas_create_attachment_nodes: "把当前对话中用户上传的图片附件创建成真实画布图片节点。attachmentIds 使用本轮附件清单中的 ID；返回的节点 ID 可传给 canvas_create_generation_flow.referenceNodeIds 作为生成参考图。",
-    canvas_import_artifact: "把你在工作区里生成的文件导入画布。path 必须是当前工作区内的绝对路径；图片会创建图片节点，markdown、txt、csv、json 等文本类文件会创建文本节点，其他类型会被拒绝。返回画布节点 ID，可继续传给 canvas_create_generation_flow.referenceNodeIds。",
+    canvas_import_artifact: "把当前工作区内的图片或文本类文件（Markdown、txt、csv、json 等）导入画布，path 使用绝对路径。PDF 或 Office 文档请先转为 PNG 图片或提取文本再导入。返回的节点 ID 可用于 canvas_create_generation_flow.referenceNodeIds。",
     canvas_export_image: "把当前画布图片的原始字节复制到当前会话工作区，返回 file.path、type、size，可直接用 shell/Pillow 检查透明通道、裁切或处理。nodeId 必须来自当前画布；多图节点可用 imageId 选择，省略时导出主图。本工具不修改画布、原图或聊天记录，不需要你获取登录 Cookie、猜测媒体接口或下载前端代码。",
     canvas_create_text_node: "在当前画布创建单个文本节点。",
     canvas_create_text_nodes: "批量创建文本节点，适合生成标题、段落、脚本、说明等内容块。",
@@ -252,6 +272,6 @@ export const toolDescriptions: Record<ToolName, string> = {
     media_get: "通过已认证网页读取当前工作区storageKey的媒体类型和实际字节数，只返回稳定存储引用，不返回Cookie、Token或浏览器blob URL。",
     media_import: "把完整base64 dataUrl上传为当前工作区独立媒体，kind为image/video/audio/file。返回status:stored和storageKey表示媒体已存储，尚不表示素材/画布/模板业务记录已提交；可把引用用于模板图片输入。",
     generation_list_results: "查询当前工作区持久化画布/工作台任务和原有生图/视频历史摘要。source筛选image/video/text/audio，origin筛选canvas/workbench，projectId/nodeId/requestId定位画布绑定；可按keyword和分页过滤。durableTask=true包含运行和待核对状态；generation_get_result按任务ID读取稳定媒体或文本候选，节点删除后仍可读取原任务。",
-    generation_get_result: "按workspaceId、source和任务/历史id读取生成结果；持久任务按ID直接读取，含部分已归档结果。媒体outputs返回稳定storageKey，文本textOutputs返回内容与状态；running/needs_attention是片段，succeeded才完成。不返回凭据或临时URL。available表示存在持久化引用，媒体实际可读性用media_get核实；图片可将storageKey传assets_create保存为素材。",
+    generation_get_result: "按 workspaceId、source 和生成任务或历史记录的 id 读取结果。手头只有画布节点 ID 时，先用 generation_list_results 的 nodeId 或 generation_get_status 的 nodeIds 查找任务 ID。媒体 outputs 返回稳定 storageKey，文本 textOutputs 返回内容与状态。running/needs_attention 可能含部分已归档结果，succeeded 表示完成。用 media_get 核实媒体可读性，可将图片 storageKey 传给 assets_create 保存为素材。",
     generation_resume_task: "按workspaceId/taskId恢复原任务的状态查询或媒体归档，不重新发起生成。poll_error/poll_exhausted/archive_failed需有原上游ID或原始结果；configuration_changed仅允许恢复未提交任务或原查询/归档；submission_uncertain拒绝，须先核对供应商。",
 };

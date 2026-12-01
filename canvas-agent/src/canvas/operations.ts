@@ -31,7 +31,7 @@ export function buildCanvasToolRequest(name: ToolName, input: Record<string, unk
         const configId = `config-${crypto.randomUUID()}`;
         const mode = generationMode(input.mode);
         const prompt = String(input.prompt || "");
-        return applyOps([configNodeOp(configId, input, x, y), ...(input.autoRun ? [runGenerationOp(configId, mode, prompt)] : [])]);
+        return applyOps([configNodeOp(configId, input, x, y), ...(input.autoRun ? [runGenerationOp(configId, mode, prompt, input.requestId)] : [])]);
     }
     if (name === "canvas_create_generation_flow") return applyOps(generationFlowOps(input, state));
     if (name === "canvas_generate_text" || name === "canvas_generate_image" || name === "canvas_generate_video" || name === "canvas_generate_audio") {
@@ -108,14 +108,14 @@ function configNodeOp(id: string, input: Record<string, unknown>, x: number, y: 
             quality: input.quality,
             background: input.background,
             count: input.count,
-            seconds: input.seconds,
-            vquality: input.vquality,
-            generateAudio: input.generateAudio,
-            watermark: input.watermark,
+            seconds: input.seconds === undefined ? undefined : String(input.seconds),
+            vquality: input.vquality ?? input.resolution,
+            generateAudio: input.generateAudio === undefined ? undefined : String(input.generateAudio),
+            watermark: input.watermark === undefined ? undefined : String(input.watermark),
             videoMode: input.videoMode,
             audioVoice: input.audioVoice,
             audioFormat: input.audioFormat,
-            audioSpeed: input.audioSpeed,
+            audioSpeed: input.audioSpeed === undefined ? undefined : String(input.audioSpeed),
             audioInstructions: input.audioInstructions,
         }),
     };
@@ -142,13 +142,13 @@ function generationFlowOps(input: Record<string, unknown>, state: CanvasSnapshot
         ...(reuseReferences ? [] : [{ type: "connect_nodes", fromNodeId: textId, toNodeId: configId }]),
         ...referenceNodeIds.map((fromNodeId) => ({ type: "connect_nodes", fromNodeId, toNodeId: configId })),
         { type: "select_nodes", ids: [configId] },
-        ...(input.autoRun ? [runGenerationOp(configId, mode, tokens.join("\n"))] : []),
+        ...(input.autoRun ? [runGenerationOp(configId, mode, tokens.join("\n"), input.requestId)] : []),
     ];
 }
 
 /** 创建触发节点生成的画布操作。 */
-function runGenerationOp(nodeId: string, mode: "text" | "image" | "video" | "audio", prompt?: string, requestId?: string) {
-    return { type: "run_generation", nodeId, mode, prompt, ...(requestId ? { requestId } : {}) };
+function runGenerationOp(nodeId: string, mode: "text" | "image" | "video" | "audio", prompt?: string, requestId?: unknown) {
+    return { type: "run_generation", nodeId, mode, prompt, ...(typeof requestId === "string" && requestId.trim() ? { requestId } : {}) };
 }
 
 /** 将未知生成模式归一为画布支持的模式。 */

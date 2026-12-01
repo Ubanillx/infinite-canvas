@@ -138,7 +138,7 @@ export class FileCenter {
         const name = safeFileName(path.basename(resolved));
         const type = mimeOf(name);
         const kind = artifactKind(type, name);
-        if (!kind) throw new FileCenterError("只支持导入图片或文本类文件", 400);
+        if (!kind) throw new FileCenterError(`只支持导入图片或文本类文件（不支持 ${path.extname(name) || "该类型"}；若为 PDF 或 Office 文档，请先转为 PNG 图片或提取文本后再导入）`, 400);
         if (mode !== "auto" && mode !== kind) throw new FileCenterError(`该文件不是${mode === "image" ? "图片" : "文本"}类文件`, 400);
         const fileId = crypto.randomUUID();
         const directory = path.join(this.root, fileId);

@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import { toolNames } from "../canvas/schemas.js";
+import { SHARED_AGENT_PROMPT } from "../config.js";
 import { createMcpServer } from "./mcp.js";
 
 test("MCP 真实列出管理工具、校验目标，并返回结构化提交结果与错误", async (t) => {
@@ -33,8 +34,14 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     await client.connect(clientTransport);
     t.after(async () => { await client.close(); await server.close(); });
 
+    assert.equal(client.getInstructions(), SHARED_AGENT_PROMPT);
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((item) => item.name).sort(), [...toolNames].sort());
+    assert.match(tools.find((item) => item.name === "canvas_import_artifact")!.description!, /PDF 或 Office.*PNG.*文本/);
+    assert.match(tools.find((item) => item.name === "generation_get_result")!.description!, /生成任务或历史记录的 id.*generation_list_results.*nodeId.*generation_get_status.*nodeIds/);
+    const imageProperties = tools.find((item) => item.name === "canvas_generate_image")!.inputSchema.properties!;
+    assert.ok("requestId" in imageProperties && "autoRun" in imageProperties && "background" in imageProperties);
+    assert.ok(!("audioFormat" in imageProperties) && !("generateAudio" in imageProperties));
     assert.equal(tools.find((item) => item.name === "prompts_get")?.annotations?.readOnlyHint, true);
     assert.equal(tools.find((item) => item.name === "canvas_director_scene")?.annotations?.readOnlyHint, true);
     assert.equal(tools.find((item) => item.name === "canvas_director_orbit")?.annotations?.readOnlyHint, false);
@@ -47,6 +54,7 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
 
     const invalid = await client.callTool({ name: "canvas_create_project", arguments: { title: "Missing target" } });
     assert.equal(invalid.isError, true);
+    assert.match(JSON.stringify(invalid.content), /工具 canvas_create_project 参数错误：workspaceId.*platform_get_context.*workspace.id/);
     assert.equal(received.length, 0);
     const invalidOrbit = await client.callTool({ name: "canvas_director_orbit", arguments: { nodeId: "desk", targetObjectId: "target", distance: -1, height: 1, count: 4, apply: true } });
     assert.equal(invalidOrbit.isError, true);
@@ -65,8 +73,11 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     const filled = await client.callTool({ name: "templates_instantiate", arguments: { workspaceId: "workspace-a", templateId: "template", inputs: { "image-node": imageInput } } });
     assert.notEqual(filled.isError, true);
     assert.deepEqual(received[2].body, { name: "templates_instantiate", input: { workspaceId: "workspace-a", templateId: "template", inputs: { "image-node": imageInput } } });
-    const missingRequest = await client.callTool({ name: "workbench_image_generate", arguments: { prompt: "A test", run: true } });
+    const missingRequest = await client.callTool({ name: "workbench_image_generate", arguments: { workspaceId: "workspace-a", prompt: "A test", run: true } });
     assert.equal(missingRequest.isError, true);
+    assert.match(JSON.stringify(missingRequest.content), /工具 workbench_image_generate 参数错误：requestId.*复用同一 ID/);
+    const missingReceiptId = await client.callTool({ name: "canvas_get_tool_result", arguments: {} });
+    assert.match(JSON.stringify(missingReceiptId.content), /工具 canvas_get_tool_result 参数错误：requestId.*请提供唯一 requestId/);
     const conflict = await client.callTool({ name: "prompts_delete", arguments: { workspaceId: "workspace-a", id: "prompt" } });
     assert.equal(conflict.isError, true);
     assert.match(JSON.stringify(conflict.content), /提示词版本冲突/);

@@ -12,6 +12,19 @@ description: Implemented changes that still need manual verification
 - Simulate a history failure and verify that the inline retry preserves visible records and prompt text. Quickly switch between records and verify that a late image stays with its original record.
 - Isolated Chromium with mock responses covered slow history and media, non-overlapping polls, navigation away and back, stale responses, inline retry, the static skeleton and count badge at 390px in dark mode, the history drawer, and downloading an original from a legacy record. Live workspace acceptance is pending.
 
+## AI Assistant engine instructions and image references
+
+- Send a turn from a canvas and from the library in both Pi and Codex. Check that the assistant uses the active workspace, route and selection, reads live canvas state before editing, and issues only read calls when the workspace role is viewer. Repeat with a queued turn after changing the selection.
+- In one turn, reference an existing image with `@` and upload a new image. Check that the existing node is reused and that only the uploaded image can be added as a new node. Using an expired attachment ID should explain how to find the existing node.
+- Check that Pi directs local file and pixel-inspection requests to Codex. In a new and resumed Codex thread, verify that platform actions use MCP and that eligible attachment or original-image processing uses the session workspace. Live engine acceptance is pending.
+
+## AI Assistant tool calls and Office runtime
+
+- From the library, call a platform tool and then try editing a canvas. Check that the edit suggests how to open the target canvas. On an open canvas, test an invalid node or reference ID and check the returned node IDs and dispatch summary after a valid edit.
+- Check Pi’s tool list and the enabled Skill names returned for an unknown Skill. In Codex, import a PNG or text file and use the returned node ID in a later edit. Importing a PDF or Office document should suggest conversion to PNG or text.
+- Check that generation tools advertise settings for their own modality, retain `requestId`, and explain which fields need correction. Look up a canvas generation by task ID and verify the recovery hint when passing a node ID. Verify the keyword shown in prompt search details.
+- In the release container, check `python`, `python3`, and `canvas-image-info --help` in `/bin/bash -lc` and confirm Pillow imports. Real-engine and release-container acceptance is pending.
+
 ## Canvas sidebar prompt library
 
 - With no external sources configured, open the canvas sidebar’s Prompt Library and check that it shows prompts visible to the active workspace and their example thumbnails. Search the list, open a prompt to view its text and example image, and insert it as a text node with its original title.

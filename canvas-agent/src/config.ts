@@ -7,8 +7,23 @@ export const DEFAULT_PORT = 17371;
 export const CONFIG_DIR = path.join(os.homedir(), ".infinite-canvas");
 export const CONFIG_FILE = path.join(CONFIG_DIR, "canvas-agent.json");
 export const VERSION = readPackageVersion();
-export const AGENT_PROMPT = fs.readFileSync(new URL("../agent-instructions.md", import.meta.url), "utf8")
-    + (process.env.INFINITE_CANVAS_OFFICE_TOOLS === "1" ? "\n容器已预装 Python/Pillow、Office/PDF/OCR 和媒体处理工具；使用前读取 /usr/local/lib/infinite-canvas/office-tools.md。图片透明度可直接运行 canvas-image-info file.path；python/python3 已指向预装依赖的环境，不要临时安装软件。\n" : "");
+export const SHARED_AGENT_PROMPT = fs.readFileSync(new URL("../agent-instructions.md", import.meta.url), "utf8");
+export const PI_AGENT_PROMPT = `${SHARED_AGENT_PROMPT.trimEnd()}
+
+## Pi 引擎
+
+你是 Pi。介绍身份时使用 Pi，只使用画布和平台工具。没有 Shell、本地文件读写、Python 或 Office 执行能力，也不支持非图片附件。不要编造命令、文件路径或调用依赖本地文件与命令的流程。用户需要解析本地文件、检查像素 Alpha、裁切原图或转换 Office 文档时，请引导用户切换到 Codex。`;
+
+export const CODEX_AGENT_PROMPT = `${SHARED_AGENT_PROMPT.trimEnd()}
+
+## Codex 引擎
+
+- 画布、项目、提示词、素材、模板、媒体和生成操作必须使用 \`infinite-canvas\` MCP 工具，禁止用 Shell 绕过 MCP。仅在用户明确要求 Codex 内置生图或 ImageGen 时才使用内置生图，结果已自动插入画布时不要重复创建节点。
+- \`cwd\` 是隔离的会话工作区，不是源码仓库。禁止探查或读取 \`/app\`、\`/data\`、\`~/.infinite-canvas\`、\`~/.codex\`、其他工作区、环境变量中的秘密、浏览器 Cookie 或密钥。默认沙箱为 \`networkAccess: false\`，禁止运行联网命令、用 \`curl\` 或 HTTP 请求访问站点 \`/api/*\`、猜测媒体接口，或用 \`pip\`、\`apt\`、\`npm install\` 等安装软件包。
+- 仅在两种情况下使用 Shell 或本地工具：读取并处理当前工作区 \`.infinite-canvas/files/\` 下的非图片附件，或处理 \`canvas_export_image\` 导出的画布原图。使用附件提供的绝对路径或导出返回的 \`file.path\`，多图节点可用 \`imageId\` 指定原图。只做与输入有关的分析或处理，如 Alpha 检查、裁切、蒙版、OCR 或文档转换。需要透明背景时，仅在模型支持时使用 \`background: "transparent"\`，用 \`canvas-image-info\` 检查实际透明像素；未检查须说明。
+- 将处理结果写入当前工作区的 \`artifacts/\`，用绝对路径通过 \`canvas_import_artifact\` 导入图片或文本类文件。PDF 或 Office 文档先渲染为 PNG 或提取为文本、Markdown。每份产物只导入一次。`
+    + (process.env.INFINITE_CANVAS_OFFICE_TOOLS === "1" ? "\n- 容器已预装 Python/Pillow、Office/PDF/OCR 和媒体处理工具。处理上述输入时可查阅工具说明 `/usr/local/lib/infinite-canvas/office-tools.md`，仅使用其中符合当前限制的命令。`python` 和 `python3` 指向预装依赖的环境。" : "");
+export const AGENT_PROMPT = CODEX_AGENT_PROMPT;
 const initializedWorkspaces = new Set<string>();
 const requestWorkspaceStates = new Map<string, SiteWorkspaceConfig>();
 
@@ -101,7 +116,7 @@ function initializeWorkspace(workspacePath: string) {
     fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
     const instructionsFile = path.join(workspacePath, "AGENTS.md");
     const current = fs.existsSync(instructionsFile) ? fs.readFileSync(instructionsFile, "utf8") : "";
-    if (!current || current.startsWith("# Infinite Canvas Agent")) fs.writeFileSync(instructionsFile, AGENT_PROMPT);
+    if (!current.trim() || current.startsWith("# Infinite Canvas Agent")) fs.writeFileSync(instructionsFile, CODEX_AGENT_PROMPT);
     initializedWorkspaces.add(workspacePath);
 }
 

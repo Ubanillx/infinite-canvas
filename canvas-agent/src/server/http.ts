@@ -954,17 +954,25 @@ function validToken(req: Request, url: URL, token: string) {
     return url.searchParams.get("token") === token || header === token || (Array.isArray(header) && header.includes(token));
 }
 
-/** 向 Agent 提示词追加本轮图片附件与工作区文件清单。 */
-function withAttachmentContext(prompt: string, attachments: Array<{ id: string; name: string }>, files: Array<{ fileId: string; name: string; type: string; size: number; path: string }> = []) {
-    if (!attachments.length && !files.length) return prompt;
+/** 向 Agent 提示词追加本轮画布引用、图片附件与工作区文件清单。 */
+export function withAttachmentContext(prompt: string, attachments: Array<{ id: string; name: string }>, files: Array<{ fileId: string; name: string; type: string; size: number; path: string }> = []) {
     const sections = [prompt];
-    if (attachments.length) {
-        const list = attachments.map((item, index) => `${index + 1}. attachmentId=${item.id}, name=${JSON.stringify(item.name)}`).join("\n");
-        sections.push(`本轮可用图片附件（顺序与图片输入一致）：\n${list}\n需要把附件放入画布或作为生成参考图时，先调用 canvas_create_attachment_nodes，再使用返回的画布节点 ID 创建生成流程。`);
+    const canvasRefs: string[] = [];
+    const uploads: string[] = [];
+    attachments.forEach((item, index) => {
+        const name = JSON.stringify(item.name);
+        if (item.id.startsWith("canvas:")) canvasRefs.push(`第 ${index + 1} 张：nodeId=${item.id.slice(7)}, name=${name}`);
+        else uploads.push(`第 ${index + 1} 张：attachmentId=${item.id}, name=${name}`);
+    });
+    if (canvasRefs.length) {
+        sections.push(`本轮引用的画布图片（已是现有节点）：\n${canvasRefs.join("\n")}\n直接复用上述 nodeId，禁止为这些图片调用 canvas_create_attachment_nodes。`);
+    }
+    if (uploads.length) {
+        sections.push(`本轮新上传的图片附件：\n${uploads.join("\n")}\n附件 ID 仅在上传当轮有效。需要把这些图片放入画布或作为生成参考时，先调用 canvas_create_attachment_nodes，再使用返回的节点 ID。`);
     }
     if (files.length) {
         const list = files.map((item, index) => `${index + 1}. fileId=${item.fileId}, name=${JSON.stringify(item.name)}, type=${item.type}, size=${formatFileSize(item.size)}\n   path=${item.path}`).join("\n");
-        sections.push(`本轮文件附件（已保存在当前工作区，可直接用读取工具或 shell 打开上面的绝对路径）：\n${list}\n需要把结果交回画布时调用 canvas_import_artifact，path 使用工作区内的绝对路径；不要凭文件名猜测内容。`);
+        sections.push(`本轮文件附件（已保存在当前工作区，可使用下列绝对路径读取）：\n${list}\n需要把结果交回画布时，将产物写入 artifacts/，再用绝对路径调用 canvas_import_artifact。不要凭文件名猜测内容。`);
     }
     return sections.join("\n\n");
 }

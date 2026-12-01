@@ -17,6 +17,7 @@ class Response extends EventEmitter {
 const response = new Response();
 session.openEvents(new URL("http://127.0.0.1/events?clientId=tab"), response as unknown as ServerResponse);
 if (process.env.RECEIPT_TEST_PHASE === "dispatch") {
+    session.updateState({ hasCanvas: true, projectId: "canvas", nodes: [] }, "tab");
     void session.callTool("canvas_create_text_node", { text: "only once" });
     const call = response.events("tool_call")[0];
     process.stdout.write(`RECEIPT:${JSON.stringify({ requestId: call.requestId, connectionId: call.connectionId })}\n`);

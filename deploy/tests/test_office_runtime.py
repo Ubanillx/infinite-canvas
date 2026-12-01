@@ -33,6 +33,14 @@ class OfficeRuntimeTests(unittest.TestCase):
         self.assertIn("Noto", fonts)
         self.assertIn("chi_sim", subprocess.check_output(["tesseract", "--list-langs"], text=True))
 
+    def test_login_shell_uses_office_python(self):
+        result = subprocess.run(
+            ["/bin/bash", "-lc", 'command -v python && command -v python3 && python -c "import PIL" && canvas-image-info --help'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[:2], ["/opt/office/bin/python", "/opt/office/bin/python3"])
+
     def test_real_alpha_and_palette_transparency_without_modifying_originals(self):
         Image.new("RGBA", (2, 2), (255, 255, 255, 255)).save(self.root / "opaque.png")
         transparent = Image.new("RGBA", (2, 2), (0, 0, 0, 0))

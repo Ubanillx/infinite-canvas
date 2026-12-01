@@ -67,11 +67,14 @@ export async function runGenerationResultTool(name: ResultToolName, input: Recor
         catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
         if (task && task.kind !== source) throw new Error("生成任务与结果来源不符");
         if (task) return { workspaceId, result: taskResult(task, true), persistedHistoryOnly: false };
-        if (source === "text" || source === "audio") throw new Error("当前工作区生成结果不存在");
-        const values = await readAgentGenerationLogs(workspaceId, source);
-        const found = values.find((item) => record(item).id === input.id);
-        if (!found) throw new Error("当前工作区生成结果不存在");
-        return { workspaceId, result: result(found, source, true), persistedHistoryOnly: true };
+        if (source === "image" || source === "video") {
+            const values = await readAgentGenerationLogs(workspaceId, source);
+            const found = values.find((item) => record(item).id === input.id);
+            if (found) return { workspaceId, result: result(found, source, true), persistedHistoryOnly: true };
+        }
+        throw new Error(/^(?:config|image|text|video|audio)-/.test(input.id)
+            ? "当前工作区生成结果不存在（传入的 id 像是画布节点 ID，请先调用 generation_list_results 的 nodeId 或 generation_get_status 的 nodeIds 查询真实任务 ID）"
+            : "当前工作区生成结果不存在");
     }
     const origin = input.origin === "canvas" || input.origin === "workbench" ? input.origin : "all";
     const filter = { source: origin, projectId: string(input.projectId), nodeId: string(input.nodeId), requestId: string(input.requestId) } as const;

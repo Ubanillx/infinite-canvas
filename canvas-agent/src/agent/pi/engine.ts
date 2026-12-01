@@ -6,7 +6,7 @@ import { generateSummaryWithUsage } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import type { CanvasSession } from "../../canvas/session.js";
-import { AGENT_PROMPT } from "../../config.js";
+import { PI_AGENT_PROMPT } from "../../config.js";
 import { canvasPrivateValues, parseSkillDraft, skillDraftPrompt, SKILL_DRAFT_OUTPUT_SCHEMA, type SkillDraftSource } from "../../skills/draft.js";
 import { logger } from "../../utils/logger.js";
 import { errorMessage } from "../../utils/value.js";
@@ -15,9 +15,6 @@ import { readPiChannels, resolvePiModel, streamFor } from "./model.js";
 import { createReadSkillTool, loadPiSkills, resolveExplicitSkill, skillsFingerprint, skillsPromptBlock, type PiSkillSummary } from "./skills.js";
 import { PiThreadStore, type PiDisplayMessage, type PiStoredTurn } from "./store.js";
 import { buildPiTools } from "./tools.js";
-
-// Pi shares Canvas tools with Codex, but it must identify the engine the user selected.
-const PI_AGENT_PROMPT = `你是 Pi，引擎名称是 Pi。回答“你是谁”时请明确说明自己是 Pi，不要自称 Codex。\n\n${AGENT_PROMPT}`;
 
 export type PiRunOptions = {
     threadId?: string;

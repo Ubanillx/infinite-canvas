@@ -69,7 +69,9 @@ RUN --mount=type=cache,id=infinite-canvas-pip,target=/root/.cache/pip \
     && /opt/office/bin/python -m pip install -r /usr/local/lib/infinite-canvas/office-requirements.txt
 COPY deploy/image-info.py /usr/local/bin/canvas-image-info
 COPY deploy/office-tools.md /usr/local/lib/infinite-canvas/office-tools.md
-RUN chmod 755 /usr/local/bin/canvas-image-info
+RUN chmod 755 /usr/local/bin/canvas-image-info \
+    && printf '%s\n' 'export PATH="/opt/office/bin:/app/canvas-agent/node_modules/.bin:$PATH"' > /etc/profile.d/infinite-canvas-office.sh \
+    && chmod 644 /etc/profile.d/infinite-canvas-office.sh
 ENV PATH="/opt/office/bin:${PATH}" INFINITE_CANVAS_OFFICE_TOOLS=1
 
 FROM office-tools AS runtime

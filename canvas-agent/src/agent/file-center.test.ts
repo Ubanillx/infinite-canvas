@@ -106,6 +106,11 @@ test("产物只允许工作区内的图片与文本文件", async (t) => {
     const binary = path.join(workspace, "archive.zip");
     await fs.writeFile(binary, Buffer.from([0x50, 0x4b, 0x03, 0x04]));
     await assert.rejects(() => center.registerArtifact(binary, "thread-1"), /只支持导入图片或文本类文件/);
+    for (const name of ["report.pdf", "report.docx"]) {
+        const document = path.join(workspace, name);
+        await fs.writeFile(document, "test placeholder");
+        await assert.rejects(() => center.registerArtifact(document, "thread-1"), (error: Error) => error.message.includes(path.extname(name)) && /PDF 或 Office 文档.*PNG.*提取文本/.test(error.message));
+    }
 
     const outside = path.join(os.tmpdir(), `outside-${Date.now()}.md`);
     await fs.writeFile(outside, "x");

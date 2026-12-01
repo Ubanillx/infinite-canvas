@@ -71,6 +71,13 @@ test("wrong workspace and unreadable server history fail without fabricated resu
     await expect(runGenerationResultTool("generation_list_results", { workspaceId: workspace.id })).rejects.toThrow("forbidden");
 });
 
+test("unmatched canvas node IDs explain how to look up a generation task ID", async () => {
+    for (const [source, id] of [["image", "config-1"], ["text", "text-1"], ["video", "video-1"], ["audio", "audio-1"]]) {
+        await expect(runGenerationResultTool("generation_get_result", { workspaceId: workspace.id, source, id })).rejects.toThrow(/当前工作区生成结果不存在.*画布节点 ID.*generation_list_results.*nodeId.*generation_get_status.*nodeIds/);
+    }
+    expect(await runGenerationResultTool("generation_get_result", { workspaceId: workspace.id, source: "image", id: "image-log" })).toMatchObject({ result: { id: "image-log" } });
+});
+
 test("canvas results use persisted target filters and retain stable references after node removal", async () => {
     globalThis.fetch = async (url) => {
         const query = new URL(String(url), "http://test").searchParams;

@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
 import type { CanvasSession } from "../../canvas/session.js";
-import { toolDescriptions, toolInputSchemas, toolNames } from "../../canvas/schemas.js";
+import { piToolNames, toolDescriptions, toolInputSchemas, type ToolName } from "../../canvas/schemas.js";
 import { logger } from "../../utils/logger.js";
 import { errorMessage } from "../../utils/value.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -10,7 +10,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 const schemaCache = new Map<string, Record<string, unknown>>();
 
 /** 把画布工具的 zod 入参转成 pi 需要的纯 JSON Schema。 */
-export function piToolSchema(name: (typeof toolNames)[number]) {
+export function piToolSchema(name: ToolName) {
     const cached = schemaCache.get(name);
     if (cached) return cached;
     const json = zodToJsonSchema(toolInputSchemas[name], { target: "jsonSchema7", $refStrategy: "none" }) as Record<string, unknown>;
@@ -20,14 +20,16 @@ export function piToolSchema(name: (typeof toolNames)[number]) {
 }
 
 /**
- * 把现有 34 个画布工具平移到 pi：同一份 zod 入参、同一份描述，
+ * 注册 Pi 可用的画布工具，
  * execute 直接复用 CanvasSession.callTool，因此浏览器侧确认、超时和多标签页归属全部继承。
  */
 export function buildPiTools(session: CanvasSession): AgentTool[] {
-    return toolNames.map((name) => ({
+    return piToolNames.map((name) => ({
         name,
         label: toolLabel(name),
-        description: toolDescriptions[name],
+        description: name === "canvas_generate_image"
+            ? "创建图片生成流程并立即触发生成。支持 background=transparent（需模型支持）。需要检查实际透明像素时请用户切换到 Codex。"
+            : toolDescriptions[name],
         parameters: Type.Unsafe(piToolSchema(name)),
         execute: async (_toolCallId, params) => {
             logger.debug("Pi tool called", { name });
@@ -44,6 +46,6 @@ export function buildPiTools(session: CanvasSession): AgentTool[] {
 }
 
 /** 取工具描述首句作为面板展示用的短标签。 */
-function toolLabel(name: (typeof toolNames)[number]) {
+function toolLabel(name: ToolName) {
     return toolDescriptions[name].split(/[。.]/)[0].slice(0, 40) || name;
 }

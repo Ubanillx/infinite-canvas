@@ -1,9 +1,12 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import path from "node:path";
+import { zodToJsonSchema } from "zod-to-json-schema";
 
 import { toolDescriptions, toolInputSchemas, toolNames, type ToolName } from "../canvas/schemas.js";
-import { AGENT_PROMPT, loadConfig, type CanvasAgentConfig, VERSION } from "../config.js";
+import { isToolName, parseToolInput } from "../canvas/tools.js";
+import { SHARED_AGENT_PROMPT, loadConfig, type CanvasAgentConfig, VERSION } from "../config.js";
 
 type CanvasAgentToolResponse = { ok?: boolean; result?: unknown; error?: string };
 
@@ -15,19 +18,25 @@ export async function startMcpServer() {
 
 /** 注册同一份工具契约，传输连接由启动入口提供。 */
 export function createMcpServer(config: CanvasAgentConfig) {
-    const server = new McpServer({ name: "canvas-agent", version: VERSION }, { instructions: AGENT_PROMPT });
-    toolNames.forEach((name) => registerCanvasTool(server, config, name));
+    const server = new Server({ name: "canvas-agent", version: VERSION }, { instructions: SHARED_AGENT_PROMPT, capabilities: { tools: { listChanged: true } } });
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: toolNames.map(canvasToolDefinition) }));
+    // Validate here so MCP clients receive the same field-level guidance as Pi and HTTP clients.
+    server.setRequestHandler(CallToolRequestSchema, async ({ params: { name, arguments: input } }) => {
+        try {
+            if (!isToolName(name)) throw new Error(`未知工具：${name}`);
+            const result = await postCanvasAgentTool(config, name, parseToolInput(name, input));
+            return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }], ...(result && typeof result === "object" && !Array.isArray(result) ? { structuredContent: result as Record<string, unknown> } : {}) };
+        } catch (error) {
+            return { isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] };
+        }
+    });
     return server;
 }
 
-/** 向 MCP Server 注册单个 Canvas Agent 工具。 */
-function registerCanvasTool(server: McpServer, config: CanvasAgentConfig, name: ToolName) {
-    const schema = toolInputSchemas[name];
+function canvasToolDefinition(name: ToolName): Tool {
+    const inputSchema = zodToJsonSchema(toolInputSchemas[name], { strictUnions: true }) as Tool["inputSchema"];
     const readOnlyHint = /^(platform_get_context|canvas_(list_projects|get_project|list_folders|get_state|get_selection|export_snapshot|director_scene)|prompts_(search|list|get)|assets_(list|get)|templates_(list|get|export)|media_get|generation_(get_status|list_results|get_result)|workbench_(image|video)_get_config)$/.test(name);
-    server.registerTool(name, { description: toolDescriptions[name], inputSchema: schema.shape, annotations: { readOnlyHint, ...(name.includes("delete") ? { destructiveHint: true } : {}) } }, async (input: unknown) => {
-        const result = await postCanvasAgentTool(config, name, schema.parse(input));
-        return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }], ...(result && typeof result === "object" && !Array.isArray(result) ? { structuredContent: result as Record<string, unknown> } : {}) };
-    });
+    return { name, description: toolDescriptions[name], inputSchema, annotations: { readOnlyHint, ...(name.includes("delete") ? { destructiveHint: true } : {}) }, execution: { taskSupport: "forbidden" } };
 }
 
 /** 将 MCP 工具调用转发到本地 Canvas Agent HTTP 服务。 */

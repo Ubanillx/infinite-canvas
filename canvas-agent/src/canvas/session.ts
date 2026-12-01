@@ -5,7 +5,7 @@ import { fileCenterFor } from "../agent/file-center.js";
 import type { AgentAttachment } from "../agent/types.js";
 import { logger } from "../utils/logger.js";
 import { buildCanvasToolRequest, fitAttachmentNodeSize } from "./operations.js";
-import { siteToolNames, type ToolName } from "./schemas.js";
+import { siteToolNames, type CanvasOp, type ToolName } from "./schemas.js";
 import { ToolReceiptStore } from "./tool-receipts.js";
 import { compactCanvasState, compactNode, isToolName, nextCanvasX, parseToolInput } from "./tools.js";
 import type { CanvasSnapshot } from "./types.js";
@@ -34,6 +34,10 @@ type McpInventoryItem = { name: string; authStatus?: string };
 export const AGENT_PROTOCOL_VERSION = 11;
 
 const SITE_TOOLS = new Set<ToolName>(siteToolNames);
+
+function isOpenCanvasState(state: CanvasSnapshot | null): state is CanvasSnapshot {
+    return Boolean(state && state.hasCanvas !== false);
+}
 
 /** 管理网页画布连接、状态、附件和工具请求。 */
 export class CanvasSession {
@@ -71,7 +75,8 @@ export class CanvasSession {
 
     /** 获取当前目标网页的画布状态。 */
     private get canvasState() {
-        return this.clients.has(this.targetClientId) ? this.canvasStates.get(this.targetClientId) || null : null;
+        const raw = this.canvasStateForClient(this.targetClientId);
+        return isOpenCanvasState(raw) ? raw : null;
     }
 
     /** 获取当前 turn 绑定或最近激活的网页客户端。 */
@@ -406,8 +411,9 @@ export class CanvasSession {
 
     /** 获取属于指定网页 turn 的图片附件。 */
     getTurnAttachment(clientId: string, attachmentId: string) {
+        if (attachmentId.startsWith("canvas:")) throw new Error(`该图片已是画布现有节点（nodeId=${attachmentId.slice(7)}），请直接复用该 nodeId，无需调用 canvas_create_attachment_nodes`);
         const attachment = this.turnAttachments.get(attachmentId);
-        if (!attachment) throw new Error(`找不到本轮图片附件：${attachmentId}`);
+        if (!attachment) throw new Error(`找不到本轮图片附件：${attachmentId}。图片附件 ID 仅在上传当轮有效；如图片已在画布上，请调用 canvas_get_state 使用现有节点 ID。`);
         if (attachment.clientId !== clientId) throw new Error("图片附件不属于当前 turn 的发起标签页");
         return attachment;
     }
@@ -523,24 +529,32 @@ export class CanvasSession {
             if (!this.clients.size) throw new Error("当前没有已连接网页");
             return await this.requestCanvasTool(name, input);
         }
-        const readTool = ["canvas_get_state", "canvas_get_selection", "canvas_export_snapshot"].includes(name);
-        if (readTool && (!this.clients.size || !this.canvasState)) throw new Error("当前没有已连接画布");
-        if (name === "canvas_get_state" || name === "canvas_export_snapshot") return compactCanvasState(this.canvasState);
+        if (!this.clients.size) throw new Error(`当前没有已连接的网页标签页，无法执行 ${name}。请确认浏览器已打开 Infinite Canvas 且助手已连接。`);
+        const state = this.canvasState;
+        if (!state) throw new Error(`当前没有已连接画布（当前网页未打开画布编辑器），无法执行 ${name}。请先用 canvas_list_projects 查找目标画布，再调用 site_navigate 打开 /canvas/:id。`);
+        if (name === "canvas_get_state" || name === "canvas_export_snapshot") return compactCanvasState(state);
         if (name === "canvas_get_selection") {
-            const ids = new Set(this.canvasState?.selectedNodeIds || []);
-            return { nodes: (this.canvasState?.nodes || []).filter((node) => ids.has(node.id)).map(compactNode) };
+            const ids = new Set(state.selectedNodeIds || []);
+            return { nodes: (state.nodes || []).filter((node) => ids.has(node.id)).map(compactNode) };
         }
         if (name === "canvas_director_scene" || name === "canvas_director_orbit") {
             const nodeId = String(input.nodeId);
-            if (!this.clients.size || !this.canvasState?.nodes?.some((node) => node.id === nodeId && node.type === "director-desk:studio")) throw new Error("当前画布中没有此导演台节点");
+            if (!state.nodes?.some((node) => node.id === nodeId && node.type === "director-desk:studio")) throw new Error("当前画布中没有此导演台节点");
             return await this.requestCanvasTool(name, input);
         }
         if (name === "canvas_create_attachment_nodes") return await this.createAttachmentNodes(input as { attachmentIds: string[]; x?: number; y?: number; gap?: number; direction?: "row" | "column" });
         if (name === "canvas_import_artifact") return await this.importArtifact(input as { path: string; mode?: "auto" | "image" | "text"; title?: string; x?: number; y?: number; gap?: number; direction?: "row" | "column" });
         if (name === "canvas_export_image") return await this.exportImage(input as { nodeId: string; imageId?: string });
-        if (!this.clients.size) throw new Error("当前没有已连接画布");
-        const request = buildCanvasToolRequest(name, input, this.canvasState);
-        return await this.requestCanvasTool(request.name, request.input);
+        const request = buildCanvasToolRequest(name, input, state);
+        const ops = request.input.ops as CanvasOp[];
+        const beforeIds = new Set((state.nodes || []).map((node) => node.id));
+        validateCanvasOpNodes(ops, state);
+        const result = await this.requestCanvasTool(request.name, request.input);
+        if (!hasSnapshotNodes(result)) return result;
+        const dispatchedGenerations = ops.flatMap((op) => op.type === "run_generation"
+            ? [{ nodeId: op.nodeId, mode: op.mode, ...(op.requestId ? { requestId: op.requestId } : {}) }]
+            : []);
+        return { ...compactCanvasState(result), createdNodeIds: newCanvasNodeIds(result, beforeIds), ...(dispatchedGenerations.length ? { dispatchedGenerations } : {}) };
     }
 
     /** 将当前 turn 的附件转换为画布图片节点。 */
@@ -592,16 +606,24 @@ export class CanvasSession {
         const clientId = this.targetClientId;
         if (!this.clients.has(clientId)) throw new Error("当前没有已连接画布");
         if (!this.workspacePath) throw new Error("当前 Agent 没有工作区，无法导入产物");
-        const file = await fileCenterFor(this.workspacePath).registerArtifact(input.path, this.codexState.threadId, input.mode || "auto");
+        const state = this.canvasState;
+        const file = await fileCenterFor(this.workspacePath).registerArtifact(input.path, this.codexState.threadId || this.conversationState.threadId, input.mode || "auto");
         const files = [{ fileId: file.fileId, name: file.name, title: input.title || file.name, kind: file.kind, size: file.size, type: file.type, ...(input.x === undefined ? {} : { x: input.x }), ...(input.y === undefined ? {} : { y: input.y }), ...(input.gap === undefined ? {} : { gap: input.gap }), ...(input.direction ? { direction: input.direction } : {}) }];
+        let result: unknown;
         try {
-            await this.requestCanvasTool("canvas_import_artifact", { files });
+            result = await this.requestCanvasTool("canvas_import_artifact", { files });
         } catch (error) {
             // 用户拒绝或网页失败时不留无引用的副本。
             if (!(error instanceof CanvasToolOutcomeUnknownError)) await fileCenterFor(this.workspacePath).removeFile(file.fileId).catch(() => undefined);
             throw error;
         }
-        return { files: files.map(({ fileId, name, kind }) => ({ fileId, name, kind })) };
+        const reportedIds = recordValue(result).createdNodeIds;
+        const createdNodeIds = Array.isArray(reportedIds) ? reportedIds.map((id) => typeof id === "string" ? id : undefined)
+            : hasSnapshotNodes(result) ? newCanvasNodeIds(result, new Set((state?.nodes || []).map((node) => node.id))) : [];
+        return {
+            files: files.map(({ fileId, name, kind }, i) => ({ fileId, name, kind, ...(createdNodeIds[i] ? { nodeId: createdNodeIds[i] } : {}) })),
+            nodes: files.flatMap(({ fileId, name, kind }, i) => createdNodeIds[i] ? [{ id: createdNodeIds[i], fileId, name, kind }] : []),
+        };
     }
 
     /** 向目标网页发送工具请求并等待调用结果。 */
@@ -610,6 +632,7 @@ export class CanvasSession {
         const clientId = this.targetClientId;
         const client = this.clients.get(clientId);
         if (!client) throw new Error("当前没有已连接画布");
+        const state = this.canvasState;
         const connectionId = this.connectionIds.get(clientId)!;
         this.toolReceipts.set({ clientId, connectionId, requestId, name, status: "pending" });
         logger.debug("Canvas tool request sent", { requestId, name, input, clientId });
@@ -620,7 +643,14 @@ export class CanvasSession {
                 logger.warn("Canvas tool request timed out", { requestId, name, clientId });
                 reject(new CanvasToolOutcomeUnknownError(requestId));
             }, 30000);
-            this.pending.set(requestId, { clientId, connectionId, name, resolve: (value) => (clearTimeout(timer), resolve(value)), reject: (error) => (clearTimeout(timer), reject(error)) });
+            this.pending.set(requestId, { clientId, connectionId, name, resolve: (value) => {
+                clearTimeout(timer);
+                // The next tool may arrive before React publishes the updated snapshot.
+                if ((name === "canvas_apply_ops" || name === "canvas_create_attachment_nodes" || name === "canvas_import_artifact") && state?.projectId && this.canvasStates.get(clientId) === state && hasSnapshotNodes(value) && value.projectId === state.projectId) {
+                    this.canvasStates.set(clientId, { ...state, ...value, clientId });
+                }
+                resolve(value);
+            }, reject: (error) => (clearTimeout(timer), reject(error)) });
             try {
                 sendEvent(client, "tool_call", { requestId, connectionId, name, input, ...(this.codexState.busy && this.codexState.turnId ? { threadId: this.codexState.threadId, turnId: this.codexState.turnId } : {}) });
             } catch (error) {
@@ -632,6 +662,44 @@ export class CanvasSession {
                 reject(new CanvasToolOutcomeUnknownError(requestId));
             }
         });
+    }
+}
+
+function hasSnapshotNodes(value: unknown): value is CanvasSnapshot & { nodes: NonNullable<CanvasSnapshot["nodes"]> } {
+    return Array.isArray(recordValue(value).nodes);
+}
+
+function newCanvasNodeIds(snapshot: CanvasSnapshot & { nodes: NonNullable<CanvasSnapshot["nodes"]> }, beforeIds: Set<string>) {
+    return snapshot.nodes.map(({ id }) => id).filter((id) => !beforeIds.has(id));
+}
+
+/** Validate references in operation order before the browser applies any changes. */
+function validateCanvasOpNodes(ops: CanvasOp[], state: CanvasSnapshot) {
+    const knownNodes = new Map<string, unknown>((state.nodes || []).map(({ id, type }) => [id, type]));
+    const hint = "请先调用 canvas_get_state 核对节点 ID。";
+    for (const op of ops) {
+        if (op.type === "add_node" && op.id) knownNodes.set(op.id, op.nodeType || "text");
+        if (op.type === "update_node") {
+            if (!knownNodes.has(op.id)) throw new Error(`画布中找不到节点：${op.id}。请先调用 canvas_get_state 获取真实节点 ID。`);
+            const id = typeof op.patch?.id === "string" ? op.patch.id : op.id;
+            const type = op.patch?.type ?? knownNodes.get(op.id);
+            knownNodes.delete(op.id);
+            knownNodes.set(id, type);
+        }
+        if (op.type === "connect_nodes") {
+            const missing = [...new Set([op.fromNodeId, op.toNodeId])].filter((id) => !knownNodes.has(id));
+            if (missing.length) throw new Error(`连线失败，画布中找不到节点：${missing.join(", ")}。${hint}`);
+        }
+        if (op.type === "delete_node") {
+            const ids = op.ids || (op.id ? [op.id] : []);
+            const missing = ids.filter((id) => !knownNodes.has(id));
+            if (missing.length) throw new Error(`删除失败，画布中找不到节点：${missing.join(", ")}。${hint}`);
+            ids.forEach((id) => knownNodes.delete(id));
+            if (!op.ids && !op.id && op.nodeType) for (const [id, type] of knownNodes) {
+                if (type === op.nodeType) knownNodes.delete(id);
+            }
+        }
+        if (op.type === "run_generation" && !knownNodes.has(op.nodeId)) throw new Error(`触发生成失败，画布中找不到节点：${op.nodeId}。${hint}`);
     }
 }
 

@@ -10,6 +10,7 @@ import i18n from "@/i18n";
 import { readAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { buildAgentGenerationPreferences, formatAgentGenerationPreferences } from "@/lib/agent/agent-generation-preferences";
+import { formatAgentPageContext } from "@/lib/agent/agent-page-context";
 import { agentToolReceipts, AgentToolOutcomeUnknownError, type AgentToolResult, type AgentToolReceiptScope } from "@/lib/agent/agent-tool-receipts";
 import { upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
@@ -908,11 +909,17 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
             const modelName = models.find((item) => item.model === model)?.displayName || model || rt("defaultModel");
             const effortName = reasoningEffort ? i18n.t(`agent.composer.effort.${reasoningEffort}`) : rt("defaultEffort");
             addEventLog(rt("sendTask"), `${modelName} · ${effortName}${messageSkill ? ` · Skill ${messageSkill.name}` : ""}${files.length ? ` · ${rt("attachmentCount", { count: files.length })}` : ""}${canvasReferences.length ? ` · ${rt("canvasReferenceCount", { count: canvasReferences.length })}` : ""} · ${compactText(userText) || rt(canvasReferences.length ? "canvasReferencesOnly" : "attachmentsOnly")}`);
+            const pageContext = formatAgentPageContext({
+                engine,
+                workspace: getActiveWorkspace(),
+                pathname: window.location.pathname,
+                canvas: useAgentStore.getState().canvasContext?.snapshot ?? null,
+            });
             const accepted = await fetchAgentJson<AgentTurnResponse>(endpoint, token, `/agent/${engine}/turn`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({
-                    prompt: requestPrompt,
+                    prompt: requestPrompt + pageContext,
                     messageText: userText,
                     messageId,
                     clientId: clientIdRef.current,
@@ -1290,7 +1297,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
                         if (payload.connectionId !== agentConnectionId(endpoint, scope.clientId)) throw new Error(rt("openCanvasFirst"));
                         const context = canvasTarget();
                         mayHaveChanged = true;
-                        result = context.applyOps(ops, turnScope);
+                        const applied = context.applyOps(ops, turnScope);
+                        result = payload.name === "canvas_import_artifact"
+                            ? { ...applied, createdNodeIds: ops.flatMap((op) => op.type === "add_node" && op.id ? [op.id] : []) }
+                            : applied;
                     } else if (payload.name === "canvas_export_image") {
                         const context = canvasTarget();
                         result = await exportCanvasImage(endpoint, token, context.snapshot, input as { nodeId: string; imageId?: string; threadId: string });
@@ -2087,10 +2097,10 @@ async function attachmentNodeOps(endpoint: string, token: string, clientId: stri
 }
 
 /** 把模型产物读取为图片或文本节点，保持顺序与位置。 */
-async function artifactNodeOps(endpoint: string, token: string, value: unknown): Promise<CanvasAgentOp[]> {
+async function artifactNodeOps(endpoint: string, token: string, value: unknown) {
     const files = Array.isArray(value) ? value : [];
     if (!files.length) throw new Error(rt("noArtifactFiles"));
-    const ops: CanvasAgentOp[] = [];
+    const ops: Array<Extract<CanvasAgentOp, { type: "add_node" }> & { id: string }> = [];
     let offset = 0;
     for (const entry of files) {
         const item = entry as { fileId?: unknown; name?: unknown; title?: unknown; kind?: unknown; x?: unknown; y?: unknown; gap?: unknown; direction?: unknown };
@@ -2104,15 +2114,16 @@ async function artifactNodeOps(endpoint: string, token: string, value: unknown):
         const gap = Number(item.gap ?? 40);
         const column = item.direction === "column";
         const title = String(item.title || item.name || rt("artifactFile"));
+        const id = `${item.kind === "text" ? "text" : "image"}-${createId()}`;
         if (item.kind === "text") {
             const content = await blob.text();
-            ops.push({ type: "add_node", nodeType: "text", title, position: { x: column ? x : x + offset, y: column ? y + offset : y }, width: 340, height: 240, metadata: { content, status: "success", fontSize: 14 } });
+            ops.push({ type: "add_node", id, nodeType: "text", title, position: { x: column ? x : x + offset, y: column ? y + offset : y }, width: 340, height: 240, metadata: { content, status: "success", fontSize: 14 } });
             offset += (column ? 240 : 340) + gap;
             continue;
         }
         const image = await uploadImage(blob);
         const size = fitNodeSize(image.width, image.height);
-        ops.push({ type: "add_node", nodeType: "image", title, position: { x: column ? x : x + offset, y: column ? y + offset : y }, width: size.width, height: size.height, metadata: imageMetadata(image) });
+        ops.push({ type: "add_node", id, nodeType: "image", title, position: { x: column ? x : x + offset, y: column ? y + offset : y }, width: size.width, height: size.height, metadata: imageMetadata(image) });
         offset += (column ? size.height : size.width) + gap;
     }
     return ops;

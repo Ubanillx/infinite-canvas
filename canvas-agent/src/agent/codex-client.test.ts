@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CodexAppClient, codexRuntimeConfig } from "./codex-client.js";
+import { CODEX_AGENT_PROMPT } from "../config.js";
 import { assertDraftHasNoSensitiveValues, canvasSkillSource } from "../skills/draft.js";
 
 type TestClient = {
@@ -323,6 +324,25 @@ test("skills/changed 作为站点级事件单独广播", () => {
     const client = Reflect.construct(CodexAppClient, [child, (type: string, payload: unknown) => events.push({ type, payload }), emptyEventHistory]) as CodexAppClient;
     (client as unknown as TestClient).handleNotification("skills/changed", {});
     assert.deepEqual(events, [{ type: "skills_changed", payload: {} }]);
+});
+
+test("Codex threads receive developer instructions on start and resume", async () => {
+    const requests: Array<{ id: number; method: string; params: { developerInstructions?: string } }> = [];
+    const child = { stdin: { write: (line: string) => (requests.push(JSON.parse(line)), true) } };
+    const client = Reflect.construct(CodexAppClient, [child, () => undefined, emptyEventHistory]) as CodexAppClient;
+    const handler = client as unknown as TestClient;
+
+    const starting = client.startThread("D:\\site");
+    handler.handle({ id: requests[0].id, result: { thread: { id: "thread-1" } } });
+    await starting;
+    const resuming = client.resumeThread("thread-1", "D:\\site");
+    handler.handle({ id: requests[1].id, result: { thread: { id: "thread-1" } } });
+    await resuming;
+
+    assert.deepEqual(requests.map(({ method, params }) => [method, params.developerInstructions]), [
+        ["thread/start", CODEX_AGENT_PROMPT],
+        ["thread/resume", CODEX_AGENT_PROMPT],
+    ]);
 });
 
 test("MCP 启动状态区分空对话预热与正常 turn 运行", async () => {
