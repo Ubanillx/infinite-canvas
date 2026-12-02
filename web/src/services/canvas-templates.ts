@@ -56,10 +56,10 @@ export async function copyCanvasTemplateContent(source: CanvasTemplateContent, w
     const results = await Promise.allSettled(content.nodes.map(async (node) => {
         const metadata = node.metadata;
         if (!metadata) return;
-        const mediaNode = node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio;
+        const mediaNode = node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio || node.type === CanvasNodeType.Material;
         const pluginImage = node.type.includes(":") && metadata.content?.startsWith("data:image/");
         if ((mediaNode || metadata.storageKey || pluginImage) && (metadata.storageKey || metadata.content)) {
-            metadata.storageKey = await copy(metadata.storageKey, metadata.content || "", mediaNode ? node.type : undefined);
+            metadata.storageKey = await copy(metadata.storageKey, metadata.content || "", node.type === CanvasNodeType.Material ? "image" : mediaNode ? node.type : undefined);
             metadata.content = metadata.storageKey;
             metadata.status = "success";
         } else if (node.type === CanvasNodeType.Text && metadata.content && contentMediaKeyPattern.test(metadata.content)) {

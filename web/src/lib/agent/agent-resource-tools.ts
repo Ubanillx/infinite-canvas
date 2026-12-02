@@ -1,8 +1,9 @@
 import { uploadImage } from "@/services/image-storage";
 import { readAgentMedia } from "@/services/api/agent-media";
-import { waitForWorkspaceDataSave } from "@/services/workspace-data";
 import { flushCanvasSave, useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
-import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { assetKinds, useAssetStore, type Asset, type AssetDraft, type AssetMutationResult, type ImageAsset } from "@/stores/use-asset-store";
+import { assetSearchText } from "@/lib/assets/asset-helpers";
+import { mergeAgentMaterial, normalizeAgentPalette, readAgentMaterial, readAgentMaterialPatch } from "@/lib/agent/agent-cmf-data";
 import { assertAgentWorkspace, requireAgentWorkspace } from "@/lib/agent/agent-tool-context";
 import { workspaceStorageKey } from "@/lib/workspace";
 
@@ -99,7 +100,12 @@ function projectSummary(item: ReturnType<typeof project>) {
 }
 
 function assetSummary(item: Asset) {
-    return { id: item.id, kind: item.kind, title: item.title, tags: item.tags, source: item.source, note: item.note, createdAt: item.createdAt, updatedAt: item.updatedAt, coverUrl: item.coverUrl || undefined, content: item.kind === "text" ? item.data.content : undefined };
+    return {
+        id: item.id, kind: item.kind, title: item.title, tags: item.tags, source: item.source, note: item.note, createdAt: item.createdAt, updatedAt: item.updatedAt, coverUrl: item.coverUrl || undefined,
+        content: item.kind === "text" ? item.data.content : undefined,
+        ...(item.kind === "palette" ? { palette: { swatchCount: item.data.swatches.length, note: item.data.note, swatches: item.data.swatches } } : {}),
+        ...(item.kind === "material" ? { material: { ...item.data.material, storageKey: item.data.storageKey } } : {}),
+    };
 }
 
 function descendantIds(folders: CanvasFolder[], id: string) {
@@ -117,19 +123,32 @@ async function committedCanvas(workspaceId: string, id?: string, extra: Record<s
     return { status: "committed" as const, ...receipt, id, ...extra };
 }
 
-async function committedAssets(workspaceId: string, id?: string, extra: Record<string, unknown> = {}) {
-    const receipt = await waitForWorkspaceDataSave("assets", workspaceId);
-    return { status: "committed" as const, ...receipt, id, ...extra };
+function committedAssets(result: AssetMutationResult, id?: string, extra: Record<string, unknown> = {}) {
+    if (!result.ok) throw new Error(result.message || (result.reason === "readonly" ? "当前工作区为只读，不能修改数据" : result.reason === "conflict" ? "素材发生保存冲突，请重新读取后操作" : "素材未保存，请重新读取后操作"));
+    if (!result.commit) throw new Error("未收到素材保存回执");
+    return { status: "committed" as const, ...result.commit, id: id ?? result.ids?.[0], ...extra };
 }
 
-async function importAssetImage(input: Input, workspaceId: string) {
-    if (input.storageKey === undefined) return uploadImage(required(input, "imageUrl"));
-    if (input.imageUrl !== undefined) throw new Error("imageUrl 和 storageKey 只能提供一个");
-    const key = required(input, "storageKey");
-    if (!/^image:[A-Za-z0-9_-]+$/.test(key)) throw new Error("请提供当前工作区的图片 storageKey");
-    const blob = await readAgentMedia(workspaceId, key);
+async function importAssetImage(input: Input, workspaceId: string): Promise<ImageAsset["data"]> {
+    let source: string | Blob;
+    if (input.storageKey !== undefined) {
+        if (input.imageUrl !== undefined) throw new Error("imageUrl 和 storageKey 只能提供一个");
+        const key = required(input, "storageKey");
+        if (!/^image:[A-Za-z0-9_-]+$/.test(key)) throw new Error("请提供当前工作区的图片 storageKey");
+        source = await readAgentMedia(workspaceId, key);
+        requireAgentWorkspace(input, true);
+    } else source = required(input, "imageUrl");
+    const { url, storageKey, width, height, bytes, mimeType } = await uploadImage(source, { workspaceId });
     assertAgentWorkspace(workspaceId);
-    return uploadImage(blob);
+    return { dataUrl: url, storageKey, width, height, bytes, mimeType };
+}
+
+function validateAssetFields(kind: Asset["kind"], input: Input) {
+    if ((input.content !== undefined && kind !== "text")
+        || ((input.imageUrl !== undefined || input.storageKey !== undefined) && kind !== "image" && kind !== "material")
+        || (input.palette !== undefined && kind !== "palette")
+        || (input.material !== undefined && kind !== "material")
+        || (kind === "video" && Object.keys(input).some((key) => !["workspaceId", "assetId", "title", "tags", "source", "note"].includes(key)))) throw new Error("素材类型与内容不匹配");
 }
 
 export async function runResourceTool(name: ResourceToolName, input: Input): Promise<unknown> {
@@ -217,9 +236,9 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
         }
         case "assets_list": {
             const kind = optionalText(input, "kind") || "all";
-            if (!["all", "text", "image", "video"].includes(kind)) throw new Error("素材类型无效");
+            if (kind !== "all" && !assetKinds.some((value) => value === kind)) throw new Error("素材类型无效");
             const keyword = optionalText(input, "keyword")?.toLowerCase() || "";
-            const matches = assets().assets.filter((item) => (kind === "all" || item.kind === kind) && (!keyword || [item.title, item.note, item.source, ...item.tags].filter(Boolean).join(" ").toLowerCase().includes(keyword)));
+            const matches = assets().assets.filter((item) => (kind === "all" || item.kind === kind) && (!keyword || assetSearchText(item).includes(keyword)));
             const { page: current, pageSize, start } = page(input, matches.length);
             return { workspaceId, total: matches.length, page: current, pageSize, items: matches.slice(start, start + pageSize).map(assetSummary) };
         }
@@ -227,52 +246,58 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
         case "assets_create": {
             assets();
             const kind = required(input, "kind");
+            if (kind !== "text" && kind !== "image" && kind !== "palette" && kind !== "material") throw new Error("新增素材仅支持文本、图片、配色卡和材质");
+            validateAssetFields(kind, input);
             const title = required(input, "title");
             const base = { title, tags: tags(input) || [], source: optionalText(input, "source") || "Agent", note: optionalText(input, "note"), metadata: { source: "agent" } };
-            let id: string;
+            let draft: AssetDraft;
             if (kind === "text") {
-                id = assets().addAsset({ ...base, kind, coverUrl: "", data: { content: required(input, "content") } });
-            } else if (kind === "image") {
+                draft = { ...base, kind, coverUrl: "", data: { content: required(input, "content") } };
+            } else if (kind === "palette") {
+                draft = { ...base, kind, coverUrl: "", data: normalizeAgentPalette(input.palette) };
+            } else if (kind === "material") {
+                const material = mergeAgentMaterial(readAgentMaterial(input.material));
                 const image = await importAssetImage(input, workspaceId);
-                assertAgentWorkspace(workspaceId);
-                id = assets().addAsset({ ...base, kind, coverUrl: image.url, data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
-            } else throw new Error("新增素材仅支持文本和图片");
-            return committedAssets(workspaceId, id);
+                draft = { ...base, kind, coverUrl: image.dataUrl, data: { ...image, material } };
+            } else {
+                const data = await importAssetImage(input, workspaceId);
+                draft = { ...base, kind, coverUrl: data.dataUrl, data };
+            }
+            return committedAssets(await assets().addAssetsAndSave([draft]));
         }
         case "assets_update": {
             const id = required(input, "assetId");
             const current = asset(id);
-            const originalUpdatedAt = current.updatedAt;
-            if (current.kind === "video") throw new Error("视频素材不能编辑");
+            validateAssetFields(current.kind, input);
             const title = optionalText(input, "title");
             const nextTags = tags(input);
             const source = optionalText(input, "source");
             const note = optionalText(input, "note");
             const content = optionalText(input, "content");
-            const imageUrl = optionalText(input, "imageUrl");
-            const storageKey = optionalText(input, "storageKey");
-            if (title === undefined && nextTags === undefined && source === undefined && note === undefined && content === undefined && imageUrl === undefined && storageKey === undefined) throw new Error("请提供素材修改内容");
+            const replaceImage = input.imageUrl !== undefined || input.storageKey !== undefined;
+            const palette = input.palette === undefined ? undefined : normalizeAgentPalette(input.palette);
+            const material = input.material === undefined ? undefined : readAgentMaterialPatch(input.material);
             if (title !== undefined && !title) throw new Error("请提供 title");
-            if (content !== undefined && current.kind !== "text" || (imageUrl !== undefined || storageKey !== undefined) && current.kind !== "image") throw new Error("素材类型与内容不匹配");
             if (content !== undefined && !content) throw new Error("请提供 content");
             const patch: Partial<Asset> = { ...(title !== undefined ? { title } : {}), ...(nextTags !== undefined ? { tags: nextTags } : {}), ...(source !== undefined ? { source } : {}), ...(note !== undefined ? { note } : {}) };
             if (content !== undefined) patch.data = { content };
-            if (imageUrl !== undefined || storageKey !== undefined) {
-                const image = await importAssetImage(input, workspaceId);
-                assertAgentWorkspace(workspaceId);
-                const latest = assets().assets.find((item) => item.id === id);
-                if (!latest || latest !== current || latest.updatedAt !== originalUpdatedAt) throw new Error("素材已被修改或删除，请重新读取后操作");
-                patch.coverUrl = image.url;
-                patch.data = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
-            }
-            assets().updateAsset(id, patch);
-            return committedAssets(workspaceId, id);
+            if (palette) patch.data = palette;
+            if (!Object.keys(patch).length && !replaceImage && (!material || !Object.keys(material).length)) throw new Error("请提供素材修改内容");
+            const image = replaceImage ? await importAssetImage(input, workspaceId) : undefined;
+            if (image && assets().assets.find((item) => item.id === id) !== current) throw new Error("素材已被修改或删除，请重新读取后操作");
+            const result = await assets().updateAssetAndSave(id, (latest) => {
+                if (latest.kind !== current.kind || (image && latest !== current)) throw new Error("素材已被修改或删除，请重新读取后操作");
+                if (latest.kind === "material" && (image || material)) {
+                    return { ...patch, ...(image ? { coverUrl: image.dataUrl } : {}), data: { ...latest.data, ...image, material: mergeAgentMaterial(material || {}, latest.data.material) } };
+                }
+                return image ? { ...patch, coverUrl: image.dataUrl, data: image } : patch;
+            });
+            return committedAssets(result, id);
         }
         case "assets_delete": {
             const id = required(input, "assetId");
             asset(id);
-            assets().removeAsset(id);
-            return committedAssets(workspaceId, id, { deletedAssetIds: [id] });
+            return committedAssets(await assets().removeAssetAndSave(id), id, { deletedAssetIds: [id] });
         }
     }
 }

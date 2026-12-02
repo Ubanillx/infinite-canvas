@@ -4,9 +4,12 @@ import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
-import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
-import { getGenerationResourceNodes, getGroupResourceNodes } from "@/lib/canvas/canvas-resource-references";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type PaletteSwatch } from "@/types/canvas";
+import { getGenerationResourceNodes, getGroupResourceNodes, resolveEffectiveMaterialTint } from "@/lib/canvas/canvas-resource-references";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
+import { renderPaletteReferenceImage, tintMaterialImage } from "@/lib/color/swatch-render";
+import { mediaCacheKey } from "@/services/workspace-media";
 
 export type NodeGenerationContext = {
     prompt: string;
@@ -17,6 +20,8 @@ export type NodeGenerationContext = {
     imageCount: number;
     videoCount: number;
     audioCount: number;
+    materialTints?: Map<string, string>;
+    paletteImageIds?: Set<string>;
 };
 
 type NodeGenerationResourceInput = {
@@ -27,6 +32,9 @@ type NodeGenerationResourceInput = {
     image?: ReferenceImage;
     video?: ReferenceVideo;
     audio?: ReferenceAudio;
+    companionText?: (label: string) => string;
+    materialTintHex?: string;
+    swatches?: PaletteSwatch[];
 };
 
 type NodeGenerationGroupInput = {
@@ -38,23 +46,30 @@ type NodeGenerationGroupInput = {
 
 export type NodeGenerationInput = NodeGenerationResourceInput | NodeGenerationGroupInput;
 
-export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string): NodeGenerationContext {
+export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, imageLabelOffset = 0): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
     if (sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
         return buildComposerGenerationContext(inputs, prompt);
     }
 
-    const resourceInputs = flattenGenerationInputs(inputs);
+    return buildDirectGenerationContext(flattenGenerationInputs(inputs), prompt, imageLabelOffset);
+}
+
+function buildDirectGenerationContext(resourceInputs: NodeGenerationResourceInput[], prompt: string, imageLabelOffset = 0): NodeGenerationContext {
     let textIndex = 0;
     const upstreamText = resourceInputs.flatMap((input) => (input.text ? [textBlock(generationLabel("text", textIndex++), input.text)] : [])).join("\n\n");
     const referenceImages = resourceInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
+    const companionTextBlocks = resourceInputs.filter((input) => input.image).flatMap((input, index) =>
+        input.companionText ? [input.companionText(generationLabel("image", index + imageLabelOffset))] : []);
     const referenceVideos = resourceInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = resourceInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
 
     return {
-        prompt: upstreamText ? `${prompt}\n\n${upstreamText}` : prompt,
+        prompt: [prompt, upstreamText, ...companionTextBlocks].filter(Boolean).join("\n\n"),
         referenceImages,
+        materialTints: collectMaterialTints(resourceInputs),
+        paletteImageIds: collectPaletteImages(resourceInputs),
         referenceVideos,
         referenceAudios,
         textCount: resourceInputs.filter((input) => input.type === "text").length,
@@ -70,13 +85,11 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
     const labelByNodeId = new Map<string, string>();
     const textBlocks: string[] = [];
     const counts = { image: 0, video: 0, audio: 0, text: 0 };
-    let hasToken = false;
     let lastIndex = 0;
     let nextPrompt = "";
 
     for (const match of prompt.matchAll(/@\[node:([^\]]+)\]/g)) {
         if (match.index === undefined) continue;
-        hasToken = true;
         nextPrompt += prompt.slice(lastIndex, match.index);
         const input = inputByNodeId.get(match[1]);
         if (input) {
@@ -86,7 +99,10 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
                     label = generationLabel(resource.type, counts[resource.type]++);
                     labelByNodeId.set(resource.nodeId, label);
                     if (resource.type === "text") textBlocks.push(textBlock(label, resource.text || ""));
-                    else selectedInputs.push(resource);
+                    else {
+                        selectedInputs.push(resource);
+                        if (resource.companionText) textBlocks.push(resource.companionText(label));
+                    }
                 }
                 return resource.type === "text" ? `【${label}】` : label;
             });
@@ -95,28 +111,19 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
         lastIndex = match.index + match[0].length;
     }
 
+    // A plain prompt still uses connected CMF cards. Explicit mentions select and order resources.
+    if (!lastIndex) return buildDirectGenerationContext(flattenGenerationInputs(inputs).filter((input) => input.companionText), prompt);
     nextPrompt += prompt.slice(lastIndex);
     if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
     const referenceImages = selectedInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = selectedInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = selectedInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
 
-    if (!hasToken) {
-        return {
-            prompt,
-            referenceImages: [],
-            referenceVideos: [],
-            referenceAudios: [],
-            textCount: 0,
-            imageCount: 0,
-            videoCount: 0,
-            audioCount: 0,
-        };
-    }
-
     return {
         prompt: nextPrompt,
         referenceImages,
+        materialTints: collectMaterialTints(selectedInputs),
+        paletteImageIds: collectPaletteImages(selectedInputs),
         referenceVideos,
         referenceAudios,
         textCount: counts.text,
@@ -126,13 +133,24 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
     };
 }
 
-export function buildNodeGenerationInputs(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]): NodeGenerationInput[] {
+function collectMaterialTints(inputs: NodeGenerationResourceInput[]) {
+    const tints = inputs.flatMap((input) => input.materialTintHex ? [[input.nodeId, input.materialTintHex] as const] : []);
+    return tints.length ? new Map(tints) : undefined;
+}
+
+function collectPaletteImages(inputs: NodeGenerationResourceInput[]) {
+    const ids = inputs.flatMap((input) => input.swatches ? [input.nodeId] : []);
+    return ids.length ? new Set(ids) : undefined;
+}
+
+export function buildNodeGenerationInputs(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], previewOnly = false): NodeGenerationInput[] {
+    const read = (node: CanvasNodeData) => readNodeGenerationResource(node, nodes, connections, previewOnly);
     return getGenerationResourceNodes(nodeId, nodes, connections).flatMap((node): NodeGenerationInput[] => {
         if (node.type === CanvasNodeType.Group) {
-            const children = getGroupResourceNodes(node.id, nodes).flatMap(readNodeGenerationResource);
+            const children = getGroupResourceNodes(node.id, nodes).flatMap(read);
             return children.length ? [{ nodeId: node.id, type: "group", title: node.title, children }] : [];
         }
-        return readNodeGenerationResource(node);
+        return read(node);
     });
 }
 
@@ -141,7 +159,26 @@ function flattenGenerationInputs(inputs: NodeGenerationInput[]) {
     return [...new Map(resources.map((input) => [input.nodeId, input])).values()];
 }
 
-function readNodeGenerationResource(node: CanvasNodeData): NodeGenerationResourceInput[] {
+function readNodeGenerationResource(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[], previewOnly: boolean): NodeGenerationResourceInput[] {
+    const base = { nodeId: node.id, title: node.title };
+    const palette = node.type === CanvasNodeType.Palette ? node.metadata?.palette : undefined;
+    if (palette?.swatches.length) return [{ ...base, type: "image", swatches: palette.swatches,
+        image: { id: node.id, name: `${node.title || node.id}.png`, type: "image/png", dataUrl: previewOnly ? "" : renderPaletteReferenceImage(palette.swatches), storageKey: undefined },
+        companionText: (label) => formatPalettePromptBlock(label, node.title, palette),
+    }];
+    const metadata = node.metadata;
+    if (node.type === CanvasNodeType.Material && metadata?.material) {
+        const material = metadata.material;
+        const tint = resolveEffectiveMaterialTint(node, nodes, connections);
+        if (!metadata.content && !metadata.storageKey) {
+            const text = formatMaterialPromptBlock("", node.title, material, tint);
+            return [{ ...base, type: "text", text, companionText: () => text }];
+        }
+        return [{ ...base, type: "image", materialTintHex: tint?.hex,
+            image: { id: node.id, name: `${node.title || node.id}.png`, type: metadata.mimeType || "image/png", dataUrl: metadata.content || "", storageKey: metadata.storageKey },
+            companionText: (label) => formatMaterialPromptBlock(label, node.title, material, tint),
+        }];
+    }
     const image = readReferenceImage(node);
     if (image) return [{ nodeId: node.id, type: "image", title: node.title, image }];
     const video = readReferenceVideo(node);
@@ -172,7 +209,14 @@ export function buildNodeResponseMessages(context: NodeGenerationContext): AiTex
 
 export async function hydrateNodeGenerationContext(context: NodeGenerationContext) {
     const { imageToDataUrl } = await import("@/services/image-storage");
-    return { ...context, referenceImages: await Promise.all(context.referenceImages.map(async (image) => ({ ...image, dataUrl: await imageToDataUrl(image) }))) };
+    const { materialTints, paletteImageIds: _paletteImageIds, ...result } = context;
+    return { ...result, referenceImages: await Promise.all(context.referenceImages.map(async (image) => {
+        const tint = materialTints?.get(image.id);
+        const cacheKey = image.storageKey ? mediaCacheKey(image.storageKey) : undefined;
+        const dataUrl = await imageToDataUrl(tint && image.storageKey ? { storageKey: image.storageKey } : image);
+        if (!tint) return { ...image, dataUrl };
+        return { ...image, type: "image/png", dataUrl: await tintMaterialImage(dataUrl, tint, cacheKey), storageKey: undefined, url: undefined };
+    })) };
 }
 
 function readNodeTextInput(node: CanvasNodeData) {

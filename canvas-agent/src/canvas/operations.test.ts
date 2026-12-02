@@ -10,6 +10,50 @@ function opsOf(name: Parameters<typeof buildCanvasToolRequest>[0], input: Record
     return (request.input as { ops: Array<Record<string, any>> }).ops;
 }
 
+test("CMF tools create normalized nodes, including texture references and material defaults", () => {
+    const palette = opsOf("canvas_create_palette_node", parseToolInput("canvas_create_palette_node", {
+        title: "Dining", x: 10, y: 20, width: 300, swatches: [{ name: "  Oak  ", hex: "aBc" }, { id: "second", name: "Sage", hex: "#A2A890", ratio: 2 }], note: "Daylight",
+    }))[0];
+    assert.equal(palette.nodeType, "palette");
+    assert.deepEqual(palette.position, { x: 10, y: 20 });
+    assert.equal(palette.width, 300);
+    assert.equal(palette.metadata.status, "success");
+    assert.deepEqual(palette.metadata.palette, { swatches: [
+        { id: palette.metadata.palette.swatches[0].id, name: "Oak", hex: "#AABBCC", ratio: 1 }, { id: "second", name: "Sage", hex: "#A2A890", ratio: 2 },
+    ], note: "Daylight" });
+    assert.match(palette.metadata.palette.swatches[0].id, /^[\da-f-]{36}$/);
+
+    const material = opsOf("canvas_create_material_node", parseToolInput("canvas_create_material_node", { category: "fabric", storageKey: "image:texture", tintColor: { hex: "#fe0" }, dyeable: false }))[0];
+    assert.equal(material.nodeType, "material");
+    assert.deepEqual(material.metadata, { storageKey: "image:texture", content: "image:texture", status: "success", material: { category: "fabric", finish: "matte", scale: "medium", dyeable: false, followUpstreamPalette: true, tintColor: { hex: "#FFEE00" } } });
+    assert.equal(opsOf("canvas_create_material_node", { category: "stone", tintColor: null })[0].metadata.status, "idle");
+    assert.equal(opsOf("canvas_create_material_node", { category: "wood", imageUrl: "https://example.com/wood.png" })[0].metadata.content, "https://example.com/wood.png");
+    const generation = opsOf("canvas_generate_image", { prompt: "Chair", referenceNodeIds: ["palette-id", "material-id"] });
+    const config = generation.find((op) => op.nodeType === "config");
+    assert.deepEqual(generation.filter((op) => op.type === "connect_nodes").slice(-2).map(({ fromNodeId, toNodeId }) => [fromNodeId, toNodeId]), [["palette-id", config?.id], ["material-id", config?.id]]);
+    assert.match(config?.metadata.composerContent, /@\[node:palette-id\]\n@\[node:material-id\]/);
+});
+
+test("CMF schemas validate swatches, tint colors, and material enums", () => {
+    const target = { workspaceId: "workspace" };
+    const swatch = { name: "Oak", hex: "#abc" };
+    for (const nodeType of ["palette", "material"]) {
+        assert.ok(toolInputSchemas.canvas_create_node.safeParse({ nodeType }).success);
+        assert.ok(toolInputSchemas.canvas_apply_ops.safeParse({ ops: [{ type: "add_node", nodeType }] }).success);
+        assert.ok(toolInputSchemas.assets_list.safeParse({ ...target, kind: nodeType }).success);
+    }
+    for (const swatches of [[], [{ ...swatch, name: "   " }], [{ ...swatch, hex: "bad color" }], [{ ...swatch, ratio: 0 }]]) {
+        assert.ok(!toolInputSchemas.canvas_create_palette_node.safeParse({ swatches }).success);
+        assert.ok(!toolInputSchemas.assets_create.safeParse({ ...target, title: "Test", kind: "palette", palette: { swatches } }).success);
+    }
+    const update = { ...target, assetId: "sample" };
+    assert.ok(toolInputSchemas.assets_update.safeParse({ ...update, material: { tintColor: null, finish: "brushed" } }).success);
+    assert.ok(!toolInputSchemas.assets_update.safeParse({ ...update, title: "Edited", data: { url: "blob:replacement" } }).success);
+    assert.ok(!toolInputSchemas.assets_update.safeParse({ ...update, material: { category: "plastic" } }).success);
+    assert.ok(!toolInputSchemas.canvas_create_material_node.safeParse({ category: "wood", tintColor: { hex: "#abcd" } }).success);
+    assert.ok(!toolInputSchemas.color_books_query.safeParse({ matchHex: "#abcd", limit: 51 }).success);
+});
+
 test("canvas generation forwards the original request ID for receipt reconciliation", () => {
     assert.deepEqual(opsOf("canvas_run_generation", { nodeId: "canvas-node", mode: "image", prompt: "one attempt", requestId: "original-request" }), [
         { type: "run_generation", nodeId: "canvas-node", mode: "image", prompt: "one attempt", requestId: "original-request" },

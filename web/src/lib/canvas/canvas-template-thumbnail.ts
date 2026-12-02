@@ -61,7 +61,19 @@ export async function createCanvasTemplateThumbnail(content: CanvasTemplateConte
             ctx.fillStyle = theme.node.text;
             ctx.font = `600 14px ${fontFamily}`;
             ctx.fillText(node.title || node.type, x + 12, y + 24, Math.max(1, node.width - 24));
-            if (node.metadata?.storageKey?.startsWith("image:")) {
+            if (node.type === CanvasNodeType.Palette && node.metadata?.palette?.swatches.length) {
+                const swatches = node.metadata.palette.swatches;
+                const total = swatches.reduce((sum, swatch) => sum + (swatch.ratio > 0 ? swatch.ratio : 1), 0) || 1;
+                let offset = x + 12;
+                const stripWidth = Math.max(1, node.width - 24);
+                const stripHeight = Math.max(24, node.height - 48);
+                for (const swatch of swatches) {
+                    const width = (stripWidth * (swatch.ratio > 0 ? swatch.ratio : 1)) / total;
+                    ctx.fillStyle = swatch.hex;
+                    ctx.fillRect(offset, y + 36, width, stripHeight);
+                    offset += width;
+                }
+            } else if (node.metadata?.storageKey?.startsWith("image:")) {
                 const blob = await loadMediaBlob(node.metadata.storageKey);
                 if (!blob) throw new Error(i18n.t("canvas.templates.mediaMissing"));
                 const image = await createImageBitmap(blob).catch(() => { throw new Error(i18n.t("canvas.templates.mediaInvalid")); });

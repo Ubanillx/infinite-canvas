@@ -63,7 +63,7 @@ export function templateSelection(source: CanvasTemplateContent, selection: stri
     const selected = new Set(ids);
     const mediaOwners = new Map<string, string>();
     source.nodes.forEach((node) => {
-        if (node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) return;
+        if (node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio && node.type !== CanvasNodeType.Material) return;
         for (const value of [node.metadata?.storageKey, node.metadata?.content, ...(node.metadata?.images || []).flatMap((image) => [image.storageKey, image.content])]) if (value) mediaOwners.set(value, node.id);
     });
     const referenceEdges = source.nodes.flatMap((node) => (node.metadata?.references || []).flatMap((reference) => {

@@ -3,11 +3,25 @@ import { z } from "zod";
 const recordSchema = z.record(z.unknown());
 const positionSchema = z.object({ x: z.number(), y: z.number() });
 const viewportSchema = z.object({ x: z.number(), y: z.number(), k: z.number() });
-const nodeTypeSchema = z.enum(["image", "text", "config", "video", "audio"]);
+const nodeTypeSchema = z.enum(["image", "text", "config", "video", "audio", "palette", "material"]);
 const generationModeSchema = z.enum(["text", "image", "video", "audio"]);
 const workspaceTarget = z.object({ workspaceId: z.string().min(1) });
 const promptFields = z.object({ title: z.string().trim().min(1), prompt: z.string().trim().min(1), description: z.string().optional(), tags: z.array(z.string()).optional(), shared: z.boolean().optional(), coverDataUrl: z.string().nullable().optional() });
-const assetFields = z.object({ title: z.string().trim().min(1), content: z.string().optional(), imageUrl: z.string().optional(), storageKey: z.string().min(1).optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional() });
+const hexSchema = z.string().regex(/^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+const materialTintSchema = z.object({ hex: hexSchema, code: z.string().optional(), book: z.string().optional(), name: z.string().optional(), nameZh: z.string().optional() });
+export const paletteSwatchSchema = materialTintSchema.extend({ id: z.string().optional(), name: z.string().trim().min(1), ratio: z.number().finite().positive().default(1), role: z.string().optional() });
+const paletteDataSchema = z.object({ swatches: z.array(paletteSwatchSchema).min(1), note: z.string().optional() });
+const materialDataSchema = z.object({
+    category: z.enum(["fabric", "leather", "wood", "stone", "metal"]),
+    finish: z.enum(["matte", "soft", "satin", "brushed", "glossy"]).optional(),
+    scale: z.enum(["fine", "medium", "coarse"]).optional(),
+    dyeable: z.boolean().optional(), followUpstreamPalette: z.boolean().optional(),
+    code: z.string().optional(), promptHint: z.string().optional(), tintColor: materialTintSchema.nullable().optional(),
+});
+const nodePlacementSchema = z.object({ title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional() });
+const imageSourceSchema = z.object({ imageUrl: z.string().optional(), storageKey: z.string().min(1).optional() });
+const assetFields = imageSourceSchema.extend({ title: z.string().trim().min(1), content: z.string().optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional(), palette: paletteDataSchema.optional() });
+const assetCreateSchema = workspaceTarget.merge(assetFields).extend({ kind: z.enum(["text", "image", "palette", "material"]), material: materialDataSchema.optional() });
 const templateSourceFields = z.object({ selectionNodeIds: z.array(z.string().min(1)).min(1).optional(), includeDependencies: z.boolean().optional(), inputSlots: z.record(z.object({ name: z.string().trim().min(1), description: z.string(), required: z.boolean() }).nullable()).optional() });
 const templateUseFields = z.object({ keepExamples: z.boolean().optional(), inputs: z.record(z.union([z.string(), z.object({ storageKey: z.string().min(1), naturalWidth: z.number().positive(), naturalHeight: z.number().positive(), bytes: z.number().positive(), mimeType: z.string().min(1) })])).optional(), replacements: z.record(z.string().min(1)).optional() });
 const generationReferences = z.array(z.object({ kind: z.enum(["image", "video", "audio"]), storageKey: z.string().min(1), name: z.string().optional(), mimeType: z.string().optional(), width: z.number().nonnegative().optional(), height: z.number().nonnegative().optional(), durationMs: z.number().nonnegative().optional() })).optional();
@@ -19,6 +33,7 @@ export const siteToolNames = [
     "canvas_list_folders", "canvas_create_folder", "canvas_update_folder", "canvas_delete_folder",
     "generation_get_status", "workbench_image_get_config", "workbench_image_generate", "workbench_video_get_config", "workbench_video_generate",
     "prompts_search", "prompts_list", "prompts_get", "prompts_create", "prompts_update", "prompts_delete",
+    "color_books_query",
     "assets_list", "assets_add", "assets_get", "assets_create", "assets_update", "assets_delete",
     "templates_list", "templates_get", "templates_create", "templates_update", "templates_delete", "templates_instantiate", "templates_insert", "templates_export", "templates_import",
     "media_get", "media_import",
@@ -43,6 +58,8 @@ export const toolNames = [
     "canvas_create_text_node",
     "canvas_create_text_nodes",
     "canvas_create_config_node",
+    "canvas_create_palette_node",
+    "canvas_create_material_node",
     "canvas_create_image_prompt_flow",
     "canvas_create_generation_flow",
     "canvas_generate_text",
@@ -147,13 +164,15 @@ export const toolInputSchemas = {
     canvas_director_scene: z.object({ nodeId: z.string().min(1) }),
     canvas_director_orbit: z.object({ nodeId: z.string().min(1), targetObjectId: z.string().min(1), distance: z.number().finite().positive(), height: z.number().finite(), count: z.number().int().positive(), apply: z.boolean().optional() }),
     canvas_apply_ops: z.object({ ops: z.array(canvasOpSchema) }),
-    canvas_create_node: z.object({ nodeType: nodeTypeSchema, title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), metadata: recordSchema.optional() }),
+    canvas_create_node: nodePlacementSchema.extend({ nodeType: nodeTypeSchema, metadata: recordSchema.optional() }),
     canvas_create_attachment_nodes: z.object({ attachmentIds: z.array(z.string()).min(1), x: z.number().optional(), y: z.number().optional(), gap: z.number().optional(), direction: z.enum(["row", "column"]).optional() }),
     canvas_import_artifact: artifactInputSchema,
     canvas_export_image: z.object({ nodeId: z.string().min(1), imageId: z.string().min(1).optional() }),
     canvas_create_text_node: z.object({ text: z.string().optional(), x: z.number().optional(), y: z.number().optional(), title: z.string().optional(), width: z.number().optional(), height: z.number().optional() }),
     canvas_create_text_nodes: z.object({ items: z.array(textNodeSchema).min(1), x: z.number().optional(), y: z.number().optional(), gap: z.number().optional(), direction: z.enum(["row", "column"]).optional() }),
     canvas_create_config_node: z.object({ prompt: z.string().optional(), mode: generationModeSchema.optional(), title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), autoRun: z.boolean().optional(), requestId: z.string().min(1).optional() }).merge(generationOptionsSchema),
+    canvas_create_palette_node: nodePlacementSchema.merge(paletteDataSchema),
+    canvas_create_material_node: nodePlacementSchema.merge(imageSourceSchema).merge(materialDataSchema),
     canvas_create_image_prompt_flow: generationFlowSchema.pick({ prompt: true, x: true, y: true, autoRun: true, requestId: true }).merge(imageGenerationOptionsSchema),
     canvas_create_generation_flow: generationFlowSchema.extend({ mode: generationModeSchema.optional() }).merge(generationOptionsSchema),
     canvas_generate_text: generationFlowSchema.merge(textGenerationOptionsSchema),
@@ -180,11 +199,12 @@ export const toolInputSchemas = {
     prompts_create: workspaceTarget.merge(promptFields),
     prompts_update: workspaceTarget.extend({ id: z.string().min(1) }).merge(promptFields.partial()),
     prompts_delete: workspaceTarget.extend({ id: z.string().min(1) }),
-    assets_list: workspaceTarget.extend({ kind: z.enum(["all", "text", "image", "video"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
-    assets_add: workspaceTarget.merge(assetFields).extend({ kind: z.enum(["text", "image"]) }),
+    color_books_query: z.object({ bookId: z.string().min(1).optional(), keyword: z.string().optional(), family: z.string().optional(), matchHex: hexSchema.optional(), limit: z.number().int().min(1).max(50).optional() }),
+    assets_list: workspaceTarget.extend({ kind: z.enum(["all", "text", "image", "video", "palette", "material"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
+    assets_add: assetCreateSchema,
     assets_get: workspaceTarget.extend({ assetId: z.string().min(1) }),
-    assets_create: workspaceTarget.merge(assetFields).extend({ kind: z.enum(["text", "image"]) }),
-    assets_update: workspaceTarget.extend({ assetId: z.string().min(1) }).merge(assetFields.partial()),
+    assets_create: assetCreateSchema,
+    assets_update: workspaceTarget.extend({ assetId: z.string().min(1) }).merge(assetFields.partial()).extend({ material: materialDataSchema.partial().optional() }).strict(),
     assets_delete: workspaceTarget.extend({ assetId: z.string().min(1) }),
     templates_list: workspaceTarget.extend({ keyword: z.string().optional(), page: z.number().int().positive().optional(), pageSize: z.number().int().positive().optional() }),
     templates_get: workspaceTarget.extend({ templateId: z.string().min(1) }),
@@ -221,20 +241,22 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_director_scene: "读取当前画布中已打开的 3D 导演台场景对象、目标坐标和现有镜头。nodeId 必须是已打开的导演台节点；仅在该网页画布和当前工作区有效。",
     canvas_director_orbit: "为当前画布已打开的 3D 导演台规划环绕机位。先用 canvas_director_scene 取得目标对象 ID；apply=false 只预览布局，apply=true 向场景添加 count 个镜头，须经当前网页用户确认。距离、相对高度和镜头数量必须明确；导演台关闭、画布/工作区切换或只读时拒绝写入。响应不明时先核对场景镜头，避免重复添加。",
     canvas_apply_ops: "批量操作当前网页画布。ops 支持 add_node、update_node、delete_node、delete_connections、connect_nodes、set_viewport、select_nodes、run_generation。",
-    canvas_create_node: "创建任意类型节点：text、image、config、video、audio。适合创建占位图、媒体占位、配置节点或自定义 metadata 节点。",
+    canvas_create_node: "创建 text、image、config、video、audio、palette 或 material 节点。配色卡和材质卡可用快捷工具创建，或在 metadata.palette / metadata.material 中提供数据。",
     canvas_create_attachment_nodes: "把当前对话中用户上传的图片附件创建成真实画布图片节点。attachmentIds 使用本轮附件清单中的 ID；返回的节点 ID 可传给 canvas_create_generation_flow.referenceNodeIds 作为生成参考图。",
     canvas_import_artifact: "把当前工作区内的图片或文本类文件（Markdown、txt、csv、json 等）导入画布，path 使用绝对路径。PDF 或 Office 文档请先转为 PNG 图片或提取文本再导入。返回的节点 ID 可用于 canvas_create_generation_flow.referenceNodeIds。",
     canvas_export_image: "把当前画布图片的原始字节复制到当前会话工作区，返回 file.path、type、size，可直接用 shell/Pillow 检查透明通道、裁切或处理。nodeId 必须来自当前画布；多图节点可用 imageId 选择，省略时导出主图。本工具不修改画布、原图或聊天记录，不需要你获取登录 Cookie、猜测媒体接口或下载前端代码。",
     canvas_create_text_node: "在当前画布创建单个文本节点。",
     canvas_create_text_nodes: "批量创建文本节点，适合生成标题、段落、脚本、说明等内容块。",
     canvas_create_config_node: "创建生成配置节点，可指定 text/image/video/audio 模式和生成参数，可选择立即触发生成。",
+    canvas_create_palette_node: "创建配色卡节点。swatches 至少包含一个色块，每个色块提供 name 和 hex，可附色号 code、色卡簿 book、权重 ratio、应用部位 role。将返回的节点 ID 用作生图参考。",
+    canvas_create_material_node: "创建材质卡节点。category 必填，可用当前工作区的 storageKey 或 imageUrl 提供纹理，另可设置光泽、纹理尺度、染色目标和质感描述。无纹理时仍可提供文字约束。",
     canvas_create_image_prompt_flow: "创建提示词文本节点和图片生成配置节点，并自动连线，可选择立即触发生图。",
-    canvas_create_generation_flow: "创建通用生成流程：提示词文本节点、生成配置节点、参考节点连线，可用于文案、生图、视频或音频。",
+    canvas_create_generation_flow: "创建提示词节点和生成配置节点，并连接 referenceNodeIds。可用于文案、生图、视频或音频。生图引用 palette / material 时自动添加色板或纹理小样与结构化约束。",
     canvas_generate_text: "创建通用文本生成流程并立即触发生成。",
-    canvas_generate_image: "创建通用图片生成流程并立即触发生成。支持 background=transparent（需模型/供应商支持），生成完成不代表真实透明；用 canvas_export_image 导出后检查 Alpha。",
+    canvas_generate_image: "创建图片生成流程并立即触发生成。referenceNodeIds 可引用 palette / material，自动添加色板或纹理小样与结构化约束。支持 background=transparent（需模型和供应商支持），用 canvas_export_image 导出后检查 Alpha。",
     canvas_generate_video: "创建通用视频生成流程并立即触发生成。",
     canvas_generate_audio: "创建通用音频生成流程并立即触发生成。",
-    canvas_update_node: "更新节点基础字段或 metadata。",
+    canvas_update_node: "更新节点基础字段或 metadata。用 metadata.palette 更新配色卡，用 metadata.material 更新材质卡，tintColor=null 可清除手动染色。",
     canvas_update_node_text: "更新文本节点内容和标题。",
     canvas_move_nodes: "移动一个或多个节点，支持绝对坐标或 dx/dy 偏移。",
     canvas_resize_node: "调整节点尺寸。",
@@ -254,11 +276,12 @@ export const toolDescriptions: Record<ToolName, string> = {
     prompts_create: "在指定工作区新增提示词；title、prompt 必填，shared 默认 false（私有）。可提供 description、tags、coverDataUrl，等待服务端提交后返回条目。",
     prompts_update: "按 workspaceId 和 id 部分更新自建提示词，仅修改提供的字段；coverDataUrl=null 删除封面，shared=true 显式共享。等待服务端提交后返回条目。",
     prompts_delete: "永久删除指定工作区拥有的自建提示词。拒绝其他工作区共享条目与外部来源，服务端确认后返回 committed。",
-    assets_list: "列出用户「我的素材」，支持 kind（text/image/video）过滤、keyword 搜索和 page/pageSize 分页。为控制体积不返回图片/视频原始 data，仅返回封面与元信息。",
-    assets_add: "向当前工作区新增素材，与 assets_create 相同且等待服务端保存；建议先 platform_get_context 并提供 workspaceId。kind=text 用 content，kind=image 用 imageUrl。",
-    assets_get: "按 workspaceId 和 assetId 读取素材详情与媒体存储引用。",
-    assets_create: "在指定工作区创建文本或图片素材。kind=text 必须提供 content；kind=image 提供 imageUrl 或当前工作区 storageKey（二选一），可复用 media_import/模板/画布已有图片。支持 title、tags、source、note，等待媒体和素材记录保存后返回 committed/revision。",
-    assets_update: "部分更新指定工作区的文本或图片素材，支持 title、tags、source、note、content 或 imageUrl/storageKey（二选一）。storageKey经当前工作区鉴权后复制。遵循当前产品规则，视频素材暂不可编辑。等待服务端保存后返回 revision。",
+    color_books_query: "只读查询色卡簿。内置 ID：builtin-furniture-cmf（家具快速配色）、standard-pantone-tcx（纺织面料）、standard-pantone-tpg（硬质表面、PE 藤、塑料）、standard-ral-k7（金属框架、粉末喷涂）、standard-pantone-c（涂层纸印刷与包装）、standard-pantone-u（非涂层纸印刷与包装）。省略 bookId 时查询全部内置色卡和当前浏览器导入的色卡包。支持 keyword、family 过滤，提供 matchHex 时按屏幕参考色的 CIEDE2000 色差升序返回最近色号，limit 为 1–50，默认检索 20 条、匹配 10 条。各体系色号及参考色须分别使用，生产以实物样板为准。",
+    assets_list: "列出指定工作区的素材，支持 kind（all/text/image/video/palette/material）、keyword（含色号、材质编码与质感描述）和分页，返回摘要及封面。",
+    assets_add: "与 assets_create 相同，在指定工作区新增文本、图片、配色卡或材质素材，等待服务端保存。",
+    assets_get: "按 workspaceId 和 assetId 读取素材详情，包括配色卡色块、材质数据及媒体存储引用。",
+    assets_create: "创建工作区素材。text 提供 content，palette 提供 palette.swatches，material 提供 material（含 category）。image 和 material 用 imageUrl 或当前工作区 storageKey 提供图片或纹理（二选一）。等待保存后返回 committed 和 revision。",
+    assets_update: "部分更新工作区素材。所有类型都可改 title、tags、source、note，video 仅支持这四项。text 可改 content，palette 可改 palette，material 可部分更新 material（tintColor=null 清除染色）。image 和 material 可用 imageUrl 或 storageKey 替换图片或纹理。等待保存后返回 committed 和 revision。",
     assets_delete: "删除指定工作区的素材记录，返回服务端提交确认；不表示清除画布或模板中仍引用的媒体。",
     templates_list: "列出工作区模板摘要，支持 keyword、page/pageSize。模板为独立图和媒体副本，不是源画布引用。",
     templates_get: "读取工作区模板完整节点、连线、媒体引用、输入槽位和模型参数；实例化前根据节点 ID 提供 inputs/replacements。",

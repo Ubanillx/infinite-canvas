@@ -16,7 +16,28 @@ export enum CanvasNodeType {
     Video = "video",
     Audio = "audio",
     Group = "group",
+    Palette = "palette",
+    Material = "material",
 }
+
+export type MaterialTintColor = { hex: string; code?: string; book?: string; name?: string; nameZh?: string };
+export type PaletteSwatch = MaterialTintColor & { id: string; name: string; ratio: number; role?: string };
+export type CanvasPaletteData = { swatches: PaletteSwatch[]; note?: string };
+
+export type MaterialCategory = "fabric" | "leather" | "wood" | "stone" | "metal";
+export type MaterialFinish = "matte" | "soft" | "satin" | "brushed" | "glossy";
+export type MaterialScale = "fine" | "medium" | "coarse";
+export type CanvasMaterialData = {
+    category: MaterialCategory;
+    finish: MaterialFinish;
+    scale: MaterialScale;
+    dyeable: boolean;
+    followUpstreamPalette?: boolean;
+    code?: string;
+    promptHint?: string;
+    tintColor?: MaterialTintColor;
+    sourceAssetId?: string;
+};
 
 // Node types are open strings: built-ins use CanvasNodeType and plugins use "<pluginId>:<name>".
 export type CanvasNodeTypeId = CanvasNodeType | (string & {});
@@ -62,6 +83,8 @@ export type CanvasGenerationTaskBinding = {
 };
 
 export type CanvasNodeMetadata = {
+    palette?: CanvasPaletteData;
+    material?: CanvasMaterialData;
     pluginScene?: { data: unknown; attachments: Array<{ slot: string; storageKey: string }> };
     generationTask?: CanvasGenerationTaskBinding;
     generationDispatchError?: { requestId?: string; kind: CanvasGenerationMode; message: string; createdAt: string };

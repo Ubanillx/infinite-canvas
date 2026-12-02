@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
-import type { ToolName } from "./schemas.js";
+import type { z } from "zod";
+import type { paletteSwatchSchema, ToolName, toolInputSchemas } from "./schemas.js";
 import { nextCanvasX } from "./tools.js";
 import type { CanvasNode, CanvasNodeType, CanvasSnapshot } from "./types.js";
 
@@ -9,6 +10,24 @@ export type CanvasToolRequest = { name: "canvas_apply_ops"; input: Record<string
 /** 将上层画布工具调用转换为前端可执行的批量操作。 */
 export function buildCanvasToolRequest(name: ToolName, input: Record<string, unknown>, state: CanvasSnapshot | null): CanvasToolRequest {
     if (name === "canvas_apply_ops") return { name, input };
+    if (name === "canvas_create_palette_node") {
+        const { swatches, note, ...placement } = input as z.input<typeof toolInputSchemas.canvas_create_palette_node>;
+        return buildCanvasToolRequest("canvas_create_node", { ...placement, nodeType: "palette", metadata: {
+            palette: {
+                swatches: swatches.map(({ id, ratio = 1, hex, ...swatch }: z.input<typeof paletteSwatchSchema>) => ({ ...swatch, id: id?.trim() || crypto.randomUUID(), hex: normalizeHex(hex), ratio })),
+                note,
+            },
+            status: "success",
+        } }, state);
+    }
+    if (name === "canvas_create_material_node") {
+        const { title, x, y, width, height, storageKey, imageUrl, finish = "matte", scale = "medium", dyeable = true, followUpstreamPalette = true, tintColor, ...material } = input as z.infer<typeof toolInputSchemas.canvas_create_material_node>;
+        const content = storageKey || imageUrl;
+        return buildCanvasToolRequest("canvas_create_node", { title, x, y, width, height, nodeType: "material", metadata: {
+            material: { ...material, finish, scale, dyeable, followUpstreamPalette, ...(tintColor ? { tintColor: { ...tintColor, hex: normalizeHex(tintColor.hex) } } : {}) },
+            ...(storageKey ? { storageKey, content } : imageUrl ? { content } : {}), status: content ? "success" : "idle",
+        } }, state);
+    }
     if (name === "canvas_create_node") {
         const data = input as { nodeType: CanvasNodeType; title?: string; x?: number; y?: number; width?: number; height?: number; metadata?: Record<string, unknown> };
         return applyOps([{ type: "add_node", nodeType: data.nodeType, title: data.title, position: { x: data.x ?? nextCanvasX(state), y: data.y ?? 0 }, width: data.width, height: data.height, metadata: data.metadata }]);
@@ -68,6 +87,11 @@ export function buildCanvasToolRequest(name: ToolName, input: Record<string, unk
         return applyOps([runGenerationOp(data.nodeId, generationMode(data.mode), data.prompt, data.requestId)]);
     }
     throw new Error(`未知工具：${name}`);
+}
+
+function normalizeHex(hex: string) {
+    const digits = hex.replace(/^#/, "").toUpperCase();
+    return `#${digits.length === 3 ? Array.from(digits, (digit) => digit.repeat(2)).join("") : digits}`;
 }
 
 /** 按最大边限制计算附件图片节点尺寸，并保持原始比例。 */

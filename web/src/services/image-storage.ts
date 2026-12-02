@@ -269,8 +269,10 @@ export async function setImageBlob(storageKey: string, blob: Blob) {
 }
 
 export async function imageToDataUrl(image: { url?: string; dataUrl?: string; storageKey?: string }, options?: ImageReadOptions & { workspaceId?: string }) {
-    if (!image.dataUrl && image.storageKey && options?.workspaceId) return readFileAsDataUrl(await readWorkspaceMediaBlob(options.workspaceId, image.storageKey, options.signal));
-    const url = image.dataUrl || (await resolveImageUrl(image.storageKey, image.url || ""));
+    const inline = image.dataUrl !== image.storageKey ? image.dataUrl : undefined;
+    const fallback = image.url !== image.storageKey ? image.url : undefined;
+    if (!inline && image.storageKey && options?.workspaceId) return readFileAsDataUrl(await readWorkspaceMediaBlob(options.workspaceId, image.storageKey, options.signal));
+    const url = inline || (await resolveImageUrl(image.storageKey, fallback || ""));
     if (!url || url.startsWith("data:")) return url;
     return readFileAsDataUrl(await fetchImageBlob(url, options));
 }

@@ -8,6 +8,7 @@ export const CANVAS_SIDE_PANEL_DEFAULT_WIDTH = 280;
 const WIDTH_KEY = "canvas-side-panel-width";
 const OPEN_KEY = "canvas-side-panel-open";
 const NODE_VIEW_KEY = "canvas-side-panel-node-view";
+const ASSET_VIEW_KEY = "canvas-side-panel-asset-view";
 
 export type CanvasNodeViewMode = "list" | "grid";
 
@@ -23,9 +24,9 @@ function initialOpen() {
     return localStorage.getItem(OPEN_KEY) !== "0";
 }
 
-function initialNodeView(): CanvasNodeViewMode {
+function initialViewMode(key: string): CanvasNodeViewMode {
     if (typeof window === "undefined") return "list";
-    return localStorage.getItem(NODE_VIEW_KEY) === "grid" ? "grid" : "list";
+    return localStorage.getItem(key) === "grid" ? "grid" : "list";
 }
 
 type CanvasSidePanelStore = {
@@ -34,8 +35,10 @@ type CanvasSidePanelStore = {
     panelMounted: boolean;
     panelClosing: boolean;
     nodeViewMode: CanvasNodeViewMode;
+    assetViewMode: CanvasNodeViewMode;
     setWidth: (width: number) => void;
     setNodeViewMode: (mode: CanvasNodeViewMode) => void;
+    setAssetViewMode: (mode: CanvasNodeViewMode) => void;
     openPanel: () => void;
     closePanel: () => void;
     togglePanel: () => void;
@@ -46,11 +49,16 @@ export const useCanvasSidePanelStore = create<CanvasSidePanelStore>((set, get) =
     panelOpen: initialOpen(),
     panelMounted: initialOpen(),
     panelClosing: false,
-    nodeViewMode: initialNodeView(),
+    nodeViewMode: initialViewMode(NODE_VIEW_KEY),
+    assetViewMode: initialViewMode(ASSET_VIEW_KEY),
     setWidth: (width) => set({ width }),
     setNodeViewMode: (mode) => {
         if (typeof window !== "undefined") localStorage.setItem(NODE_VIEW_KEY, mode);
         set({ nodeViewMode: mode });
+    },
+    setAssetViewMode: (mode) => {
+        if (typeof window !== "undefined") localStorage.setItem(ASSET_VIEW_KEY, mode);
+        set({ assetViewMode: mode });
     },
     openPanel: () => {
         if (typeof window !== "undefined") localStorage.setItem(OPEN_KEY, "1");

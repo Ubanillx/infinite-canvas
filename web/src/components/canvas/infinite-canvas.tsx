@@ -170,19 +170,23 @@ export function InfiniteCanvas({ containerRef, overlayRef, viewport, liveViewpor
     }, [onViewportChange, viewportTask]);
 
     useEffect(() => {
+        const ignoresSpacePan = (target: EventTarget | null) => {
+            if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+            const element = target instanceof Element ? target : null;
+            return Boolean(element?.closest("[contenteditable='true'],button,[role='button'],[role='dialog'],[data-canvas-shortcuts-ignore]"));
+        };
+
         const handleKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Control") setIsControlPressed(true);
             if (event.code !== "Space") return;
-            const target = event.target instanceof Element ? event.target : null;
-            if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']")) return;
+            if (ignoresSpacePan(event.target)) return;
             event.preventDefault();
             setIsSpacePressed(true);
         };
 
         const handleKeyUp = (event: KeyboardEvent) => {
             if (event.code === "Space") {
-                const target = event.target instanceof Element ? event.target : null;
-                if (!(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']"))) event.preventDefault();
+                if (!ignoresSpacePan(event.target)) event.preventDefault();
                 setIsSpacePressed(false);
             }
             if (event.key === "Control") setIsControlPressed(false);

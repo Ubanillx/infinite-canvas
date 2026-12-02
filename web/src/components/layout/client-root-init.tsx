@@ -108,7 +108,7 @@ function ReadyClientRoot({ children }: { children: ReactNode }) {
             okText={t("conflict.refreshAndLoad")}
             cancelText={t("conflict.keepLocal")}
             closable={!conflict?.forceRefresh && !copying}
-            maskClosable={!conflict?.forceRefresh && !copying}
+            mask={{ closable: !conflict?.forceRefresh && !copying }}
             keyboard={!conflict?.forceRefresh && !copying}
             confirmLoading={copying}
             footer={(_, { OkBtn, CancelBtn }) => <>

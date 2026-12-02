@@ -28,7 +28,7 @@ export function buildPiTools(session: CanvasSession): AgentTool[] {
         name,
         label: toolLabel(name),
         description: name === "canvas_generate_image"
-            ? "创建图片生成流程并立即触发生成。支持 background=transparent（需模型支持）。需要检查实际透明像素时请用户切换到 Codex。"
+            ? toolDescriptions[name].replace("用 canvas_export_image 导出后检查 Alpha。", "需要检查实际透明像素时请用户切换到 Codex。")
             : toolDescriptions[name],
         parameters: Type.Unsafe(piToolSchema(name)),
         execute: async (_toolCallId, params) => {

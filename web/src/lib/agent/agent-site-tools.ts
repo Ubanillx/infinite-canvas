@@ -6,6 +6,8 @@ import { fetchPrompts } from "@/services/api/prompts";
 import { imageAspectOptions, imageQualityOptions, imageScaleOptions } from "@/components/image-settings-panel";
 import { videoResolutionOptions, videoSecondsRange, videoSizeOptions } from "@/components/video-settings-panel";
 import type { CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
+import { loadAllStandardColorBooks, loadStandardColorBook, searchColorBook } from "@/lib/color/color-books";
+import { ciede2000, hexToRgb, normalizeHex, rgbToLab } from "@/lib/color/color-math";
 import { clampVideoSeconds, inferMediaRatio, inferMediaScale } from "@/lib/media-size";
 import { isSeedanceVideoConfig, normalizeSeedanceDuration, seedanceDurationOptions, seedanceRatioOptions, seedanceResolutionOptions } from "@/lib/seedance-video";
 import { getActiveWorkspace } from "@/lib/workspace";
@@ -19,6 +21,7 @@ import { MEDIA_TOOL_NAMES, isMediaTool, runMediaTool } from "@/lib/agent/agent-m
 import { GENERATION_RESULT_TOOL_NAMES, isGenerationResultTool, runGenerationResultTool } from "@/lib/agent/agent-generation-results";
 import { modelOptionLabel, modelOptionName, normalizeModelOptionValue, resolveModelScript, selectableModelsByCapability, useConfigStore } from "@/stores/use-config-store";
 import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
+import { useColorBookStore } from "@/stores/use-color-book-store";
 import { reserveWorkbenchExecution } from "@/services/workbench-execution";
 
 // 平台工具复用工作区服务和 store；资源写入等待服务端确认，工作台生成提交服务端持久任务。
@@ -37,6 +40,7 @@ export const SITE_TOOL_NAMES = [
     "workbench_video_get_config",
     "workbench_video_generate",
     "prompts_search",
+    "color_books_query",
     "assets_add",
 ] as const;
 
@@ -73,6 +77,7 @@ export const SITE_TOOL_LABELS: Record<SiteToolName, string> = {
     get prompts_create() { return siteText("promptCreate"); },
     get prompts_update() { return siteText("promptUpdate"); },
     get prompts_delete() { return siteText("promptDelete"); },
+    get color_books_query() { return siteText("colorBooksQuery"); },
     get assets_list() { return siteText("assetList"); },
     get assets_add() { return siteText("assetAdd"); },
     get assets_get() { return siteText("assetGet"); },
@@ -134,11 +139,46 @@ export async function runSiteTool(name: SiteToolName, input: SiteToolInput, navi
             return runVideoWorkbench(input, navigate);
         case "prompts_search":
             return searchPrompts(input);
+        case "color_books_query":
+            return runColorBooksQuery(input);
         case "assets_add":
             return runResourceTool("assets_create", input);
         default:
             throw new Error(siteText("unknownTool", { name }));
     }
+}
+
+async function runColorBooksQuery({ bookId, keyword, family, matchHex, limit }: SiteToolInput) {
+    if (bookId !== undefined && (typeof bookId !== "string" || !bookId.trim())) throw new Error("请提供有效的 bookId");
+    if (keyword !== undefined && typeof keyword !== "string") throw new Error("keyword 必须是文本");
+    if (family !== undefined && typeof family !== "string") throw new Error("family 必须是文本");
+    const hex = typeof matchHex === "string" ? normalizeHex(matchHex) : null;
+    if (matchHex !== undefined && !hex) throw new Error("matchHex 必须是有效的 HEX 颜色");
+    if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50)) throw new Error("limit 必须是 1 到 50 的整数");
+    const target = hex ? rgbToLab(...hexToRgb(hex)) : null;
+    const standardBooks = bookId === undefined ? await loadAllStandardColorBooks() : [await loadStandardColorBook(bookId)];
+    const books = standardBooks.filter((book) => book !== null);
+    if (bookId === undefined || !books.length) {
+        await useColorBookStore.getState().load();
+        books.push(...useColorBookStore.getState().books.filter((book) => bookId === undefined || book.id === bookId));
+    }
+    if (!books.length) throw new Error("未找到指定的色卡簿，请先查询可用色卡簿");
+    const matches = books.flatMap((book) => searchColorBook(book, keyword ?? "", family?.trim()).flatMap((entry) => {
+        const hex = normalizeHex(entry.hex);
+        if (!hex) return [];
+        const deltaE = target ? ciede2000(target, rgbToLab(...hexToRgb(hex))) : undefined;
+        const { code, name, nameZh, family, lab } = entry;
+        return [{ bookId: book.id, bookName: book.name, brand: book.brand, system: book.system, code, name, nameZh, hex, family, ...(lab ? { lab } : {}), deltaE }];
+    }));
+    if (target) matches.sort((a, b) => (a.deltaE ?? 0) - (b.deltaE ?? 0));
+    return {
+        books: books.map(({ id, name, nameZh, brand, system, systemLabel, substrate, substrateZh, applications, applicationsZh, builtin, colors }) => ({
+            id, name, nameZh, brand, system, systemLabel, substrate, substrateZh, applications, applicationsZh,
+            builtin: Boolean(builtin), count: colors.length, families: [...new Set(colors.flatMap(({ family }) => family ? [family] : []))],
+        })),
+        totalMatches: matches.length,
+        matches: matches.slice(0, limit ?? (target ? 10 : 20)).map(({ deltaE, ...entry }) => deltaE === undefined ? entry : { ...entry, deltaE: Number(deltaE.toFixed(2)) }),
+    };
 }
 
 async function getGenerationStatus(input: SiteToolInput, canvasSnapshot?: CanvasAgentSnapshot | null) {
@@ -157,7 +197,7 @@ async function getGenerationStatus(input: SiteToolInput, canvasSnapshot?: Canvas
     if (taskId && !browserTask) await scriptIntents.iterate<ScriptIntent, void>((intent, key) => {
         if (intent.taskId === taskId && (key.startsWith(`${workspaceId}:image:`) || key.startsWith(`${workspaceId}:video:`))) browserIntentKind = key.startsWith(`${workspaceId}:image:`) ? "image" : "video";
     });
-    const kinds = mediaScope ? [scope] : ["image", "video", "text", "audio"] as const;
+    const kinds = mediaScope ? [scope] as const : ["image", "video", "text", "audio"] as const;
     const saved = taskId ? browserTask || browserIntentKind ? [] : [await getGenerationTask(workspaceId, taskId)] : (await Promise.all(kinds.map((kind) => listGenerationTasks(workspaceId, kind, { source: canvasOnly ? "canvas" : "all", projectId, requestId })))).flat();
     const matches = (task: (typeof saved)[number]) => (!taskId || task.id === taskId) && (!requestId || task.requestId === requestId)
         && (!mediaScope || task.kind === scope)

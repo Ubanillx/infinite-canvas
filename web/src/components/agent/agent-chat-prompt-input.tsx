@@ -110,7 +110,7 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
             return;
         }
         const snapshot = useAgentStore.getState().canvasContext?.snapshot;
-        const references = buildCanvasResourceReferences(snapshot?.nodes || []);
+        const references = buildCanvasResourceReferences(snapshot?.nodes || [], snapshot?.connections);
         const selectedIds = new Set(snapshot?.selectedNodeIds || []);
         setResourceCandidates([...references.filter((item) => selectedIds.has(item.nodeId)), ...references.filter((item) => !selectedIds.has(item.nodeId))]);
     };

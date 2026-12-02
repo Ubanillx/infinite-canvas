@@ -49,6 +49,10 @@ export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
             const metadata = node.metadata;
             const content = metadata?.content;
             if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && metadata?.storageKey) return { ...node, metadata: { ...metadata, content: await resolveMediaUrl(metadata.storageKey, content) } };
+            if (node.type === CanvasNodeType.Material && metadata?.storageKey) {
+                void ensureImagePreview(metadata.storageKey);
+                return { ...node, metadata: { ...metadata, content: await resolveImageUrl(metadata.storageKey, content) } };
+            }
             if (node.type !== CanvasNodeType.Image && metadata?.storageKey?.startsWith("image:")) return { ...node, metadata: { ...metadata, content: await resolveImageUrl(metadata.storageKey, content) } };
             if (node.type !== CanvasNodeType.Image || !metadata || !content) return node;
             const images = await Promise.all(

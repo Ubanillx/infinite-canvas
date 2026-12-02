@@ -35,7 +35,7 @@ export function createMcpServer(config: CanvasAgentConfig) {
 
 function canvasToolDefinition(name: ToolName): Tool {
     const inputSchema = zodToJsonSchema(toolInputSchemas[name], { strictUnions: true }) as Tool["inputSchema"];
-    const readOnlyHint = /^(platform_get_context|canvas_(list_projects|get_project|list_folders|get_state|get_selection|export_snapshot|director_scene)|prompts_(search|list|get)|assets_(list|get)|templates_(list|get|export)|media_get|generation_(get_status|list_results|get_result)|workbench_(image|video)_get_config)$/.test(name);
+    const readOnlyHint = /^(platform_get_context|canvas_(list_projects|get_project|list_folders|get_state|get_selection|export_snapshot|director_scene)|prompts_(search|list|get)|color_books_query|assets_(list|get)|templates_(list|get|export)|media_get|generation_(get_status|list_results|get_result)|workbench_(image|video)_get_config)$/.test(name);
     return { name, description: toolDescriptions[name], inputSchema, annotations: { readOnlyHint, ...(name.includes("delete") ? { destructiveHint: true } : {}) }, execution: { taskSupport: "forbidden" } };
 }
 

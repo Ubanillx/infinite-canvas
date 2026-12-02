@@ -10,7 +10,9 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { NodeGenerationInput } from "./canvas-node-generation";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
-import type { CanvasNodeData } from "@/types/canvas";
+import type { CanvasNodeData, MaterialTintColor } from "@/types/canvas";
+import { PaletteStrip, loadMaterialPreview, useMaterialPreview } from "./nodes/palette-material-nodes";
+import { paletteRatios, renderPaletteReferenceImage } from "@/lib/color/swatch-render";
 
 type CanvasConfigComposerProps = {
     nodeId: string;
@@ -18,6 +20,7 @@ type CanvasConfigComposerProps = {
     value: string;
     inputs: NodeGenerationInput[];
     connectedNodes?: CanvasNodeData[];
+    materialTints?: ReadonlyMap<string, MaterialTintColor>;
     onChange: (value: string) => void;
     onClose: () => void;
     onDisconnectReference?: (fromNodeId: string, toNodeId: string) => void;
@@ -34,7 +37,7 @@ type MentionState = {
 
 export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
 
-export function CanvasConfigComposer({ nodeId, nodes, value, inputs, connectedNodes = [], onChange, onClose, onDisconnectReference, onStartReferenceSelection }: CanvasConfigComposerProps) {
+export function CanvasConfigComposer({ nodeId, nodes, value, inputs, connectedNodes = [], materialTints, onChange, onClose, onDisconnectReference, onStartReferenceSelection }: CanvasConfigComposerProps) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const editorRef = useRef<HTMLDivElement>(null);
@@ -131,7 +134,7 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs, connectedNo
                 </div>
                 <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0" icon={<X className="size-3.5" />} onClick={onClose} />
             </div>
-            <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
+            <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} materialTints={materialTints} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
             <div className="relative rounded-xl">
                 {!value.trim() ? <div className="pointer-events-none absolute left-3 top-2 text-sm leading-7" style={{ color: theme.node.placeholder }}>{t("canvas.composer.placeholder")}</div> : null}
                 <div
@@ -206,7 +209,7 @@ function MentionMenu({ inputs, allInputs, activeIndex, theme, onSelect }: { inpu
     };
 
     return (
-        <div className="absolute left-2 top-[calc(100%+6px)] z-[90] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
+        <div className="absolute left-2 top-[calc(100%+6px)] z-[90] max-h-56 w-64 max-w-[calc(100%-16px)] overflow-y-auto rounded-xl border p-1 shadow-2xl" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
             {inputs.map((input, index) => (
                 <button
                     key={input.nodeId}
@@ -232,12 +235,15 @@ function MentionMenu({ inputs, allInputs, activeIndex, theme, onSelect }: { inpu
 }
 
 function ResourcePreview({ input }: { input: NodeGenerationInput }) {
+    const image = input.type === "image" ? input.image : undefined;
+    const url = useMaterialPreview(image?.dataUrl, image?.storageKey, input.type === "image" ? input.materialTintHex : undefined);
     if (input.type === "group") return <span className="grid size-9 shrink-0 place-items-center"><Group className="size-4" /></span>;
-    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-9 rounded-md object-cover" />;
+    if (input.type === "image" && input.swatches) return <PaletteStrip swatches={input.swatches} className="size-9 shrink-0 rounded-md" />;
+    if (url) return <img src={url} alt="" className="size-9 rounded-md object-cover" />;
     if (input.type === "video" && input.video) return <video src={input.video.url} className="size-9 rounded-md bg-black object-cover" muted preload="metadata" />;
     const Icon = input.type === "audio" ? Music2 : input.type === "video" ? Video : input.type === "image" ? ImageIcon : FileText;
     return (
-        <span className="grid size-9 shrink-0 place-items-center rounded-md bg-black/10">
+        <span className="grid size-9 shrink-0 place-items-center rounded-md">
             <Icon className="size-4" />
         </span>
     );
@@ -249,17 +255,33 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     wrapper.dataset.referenceNodeId = input.nodeId;
     wrapper.className = "mx-px inline-flex h-7 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
     Object.assign(wrapper.style, chipStyle(theme));
-    if (input.type === "image" && input.image) {
+    if (input.type === "image" && input.swatches) {
+        const swatches = input.swatches;
+        const ratios = paletteRatios(swatches);
+        wrapper.title = input.title;
+        wrapper.className = "mx-px inline-flex h-6 w-10 overflow-hidden rounded align-middle";
+        swatches.forEach((swatch, i) => {
+            const block = document.createElement("span");
+            block.style.backgroundColor = swatch.hex;
+            block.style.flex = `${ratios[i]} 1 0`;
+            wrapper.appendChild(block);
+        });
+        wrapper.addEventListener("click", () => onImagePreview(renderPaletteReferenceImage(swatches)));
+    } else if (input.type === "image" && input.image) {
         const image = document.createElement("img");
-        image.src = input.image.dataUrl;
+        const { dataUrl, storageKey } = input.image;
+        if (dataUrl) image.src = dataUrl;
         image.alt = input.title;
         image.className = "size-6 rounded object-cover";
         wrapper.className = "mx-px inline-flex size-6 items-center justify-center overflow-hidden rounded align-middle";
         wrapper.appendChild(image);
+        if (input.materialTintHex || (!dataUrl && storageKey)) {
+            void loadMaterialPreview(dataUrl, storageKey, input.materialTintHex).then((url) => { if (url) image.src = url; }).catch(() => undefined);
+        }
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
-            onImagePreview(input.image?.dataUrl || "");
+            if (image.hasAttribute("src")) onImagePreview(image.src);
         });
     } else {
         wrapper.title = input.type === "group" ? input.title : input.text || input.title;

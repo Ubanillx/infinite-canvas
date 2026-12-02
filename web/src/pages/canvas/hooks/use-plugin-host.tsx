@@ -181,7 +181,7 @@ export function FullscreenPluginPanel({ node, host, projectHost, theme, onClose 
 
     const Panel = definition?.Panel;
     return <Modal open centered footer={null} width="100vw" title={<span className="sr-only">{definition?.title || node.title}</span>}
-        closable={false} keyboard={false} maskClosable={false} onCancel={onClose}
+        closable={false} keyboard={false} mask={{ closable: false }} onCancel={onClose}
         style={{ maxWidth: "none", margin: 0, padding: 0 }}
         styles={{
             wrapper: { padding: 0, overflow: "hidden" },

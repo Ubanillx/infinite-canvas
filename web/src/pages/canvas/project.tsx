@@ -10,7 +10,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@/services
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { createVideoGenerationTask, isVideoTaskFailed, storeGeneratedVideo, waitForVideoGenerationTask } from "@/services/api/video";
 import { defaultConfig, resolveModelScript, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
-import { ensureImagePreview, uploadImage } from "@/services/image-storage";
+import { ensureImagePreview, imageToDataUrl, uploadImage } from "@/services/image-storage";
 import { uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
@@ -21,7 +21,8 @@ import { avoidCanvasNodeOverlap, expandCanvasGroups, placeCanvasNodes } from "@/
 import { autoLayoutCanvas } from "@/lib/canvas/canvas-auto-layout";
 import { assertCanvasTaskRequest, canvasTaskRetryConfig, savedCanvasTaskRetry } from "@/lib/canvas/canvas-generation-tasks";
 import { createFrameTask } from "@/lib/canvas/frame-task";
-import { useAssetStore } from "@/stores/use-asset-store";
+import { useAssetStore, type AssetDraft } from "@/stores/use-asset-store";
+import { useAssetMutationFeedback } from "@/lib/assets/asset-helpers";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
@@ -50,6 +51,10 @@ import { CanvasNodePromptPanel, type CanvasNodeGenerationMode } from "@/componen
 import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
+import { CanvasHoverPreviewOverlay, type CanvasHoverPreviewTarget } from "@/components/canvas/canvas-hover-preview";
+import { CanvasPalettePanel } from "@/components/canvas/canvas-palette-panel";
+import { CanvasMaterialPanel } from "@/components/canvas/canvas-material-panel";
+import type { MaterialNodeTextureChange } from "@/components/canvas/nodes/palette-material-nodes";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { flushCanvasSave, useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -60,7 +65,10 @@ import { FullscreenPluginPanel, usePluginHost } from "@/pages/canvas/hooks/use-p
 import type { PluginProjectHost } from "@/lib/canvas/plugin-project";
 import { readWorkspaceDataReceipt } from "@/services/workspace-data";
 import { CanvasScene } from "@/pages/canvas/components/canvas-scene";
-import { buildNodeMentionReferences, getGroupResourceNodes, isCanvasReferenceNode, reuseCanvasResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildNodeMentionReferences, getGroupResourceNodes, isCanvasReferenceNode, resolveEffectiveMaterialTint, reuseCanvasResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { extractDominantColorsFromImage, findNearestColor } from "@/lib/color/color-math";
+import { furnitureColorBook } from "@/lib/color/color-books";
+import { useColorBookStore } from "@/stores/use-color-book-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, nodeBounds, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
@@ -263,7 +271,7 @@ function InfiniteCanvasPage() {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const addAsset = useAssetStore((state) => state.addAsset);
+    const showAssetMutationResult = useAssetMutationFeedback();
     const cleanupAssetImages = useAssetStore((state) => state.cleanupImages);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const openProject = useCanvasStore((state) => state.openProject);
@@ -324,7 +332,7 @@ function InfiniteCanvasPage() {
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [reversePromptNodeIds, setReversePromptNodeIds] = useState<string[] | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
-    const [hoverPreviewNodeId, setHoverPreviewNodeId] = useState<string | null>(null);
+    const [hoverPreviewTarget, setHoverPreviewTarget] = useState<CanvasHoverPreviewTarget | null>(null);
     const [previewImageId, setPreviewImageId] = useState<string | null>(null);
     const [titleEditing, setTitleEditing] = useState(false);
     const [titleDraft, setTitleDraft] = useState("");
@@ -729,7 +737,7 @@ function InfiniteCanvasPage() {
     );
 
     const createConnectedNode = useCallback(
-        (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio, pending: PendingConnectionCreate) => {
+        (type: CanvasNodeType, pending: PendingConnectionCreate) => {
             const metadata = type === CanvasNodeType.Config ? { model: effectiveConfig.imageModel || effectiveConfig.model, size: effectiveConfig.size, count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count) } : undefined;
             const newNode = createCanvasNode(type, pending.position, metadata);
             const connection = normalizeConnection(pending.connection.nodeId, newNode.id, [...nodesRef.current, newNode], pending.connection.handleType);
@@ -841,7 +849,7 @@ function InfiniteCanvasPage() {
         const map = new Map<string, NodeGenerationInput[]>();
         resourceNodes.forEach((node) => {
             if (node.type !== CanvasNodeType.Config) return;
-            map.set(node.id, buildNodeGenerationInputs(node.id, resourceNodes, connections));
+            map.set(node.id, buildNodeGenerationInputs(node.id, resourceNodes, connections, true));
         });
         return map;
     }, [connections, resourceNodes, nodeRegistryVersion]);
@@ -852,7 +860,7 @@ function InfiniteCanvasPage() {
         if (dialogNodeId) ids.add(dialogNodeId);
         ids.forEach((id) => {
             const node = resourceNodeById.get(id);
-            if (node && (node.type === CanvasNodeType.Text || id === dialogNodeId)) map.set(id, buildNodeMentionReferences(node, resourceNodes, connections));
+            if (node && (node.type === CanvasNodeType.Text || (id === dialogNodeId && node.type !== CanvasNodeType.Config && node.type !== CanvasNodeType.Palette && node.type !== CanvasNodeType.Material))) map.set(id, buildNodeMentionReferences(node, resourceNodes, connections));
         });
         return map;
     }, [connections, dialogNodeId, resourceNodeById, resourceNodes, nodeRegistryVersion, selectedNodeIds, t]);
@@ -1285,7 +1293,7 @@ function InfiniteCanvasPage() {
         (nodeId: string) => {
             const node = nodesRef.current.find((item) => item.id === nodeId);
             if (!node) return;
-            setHoverPreviewNodeId(null);
+            setHoverPreviewTarget(null);
             const target = focusViewportForNode(node, sizeRef.current, measureFocusFrame(containerRef.current, nodeId));
             setSelectedNodeIds(new Set([nodeId]));
             setSelectedConnectionId(null);
@@ -1395,7 +1403,7 @@ function InfiniteCanvasPage() {
         setHistoryState({ canUndo: true, canRedo: false });
         setContextMenu(null);
         setDialogNodeId(null);
-        setHoverPreviewNodeId(null);
+        setHoverPreviewTarget(null);
         if (focusAnimRef.current) { cancelAnimationFrame(focusAnimRef.current); focusAnimRef.current = null; }
         const arranged = next.filter((node, index) => !selection || selection.includes(node.id) || node !== before.nodes[index]);
         const bounds = nodeBounds(arranged);
@@ -2110,6 +2118,39 @@ function InfiniteCanvasPage() {
         setNodes((prev) => prev.map((node) => (node.id === nodeId ? applyNodeConfigPatch(node, patch) : node)));
     }, []);
 
+    const handleMaterialTextureChange = useCallback<MaterialNodeTextureChange>((id, patch, sourceAssetId, material) => {
+        setNodes((previous) => previous.map((node) => node.id === id && node.metadata?.material ? {
+            ...node, metadata: { ...node.metadata, ...patch, material: { ...(material || node.metadata.material), sourceAssetId } },
+        } : node));
+    }, []);
+
+    const extractNodePalette = useCallback(async (node: CanvasNodeData) => {
+        const metadata = node.metadata;
+        if (!metadata || (!metadata.content && !metadata.storageKey)) return;
+        try {
+            const source = await imageToDataUrl({ storageKey: metadata.storageKey, dataUrl: metadata.storageKey ? undefined : metadata.content });
+            const colors = await extractDominantColorsFromImage(source);
+            if (!colors.length) { message.warning(t("cmf.noColors")); return; }
+            const current = nodesRef.current.find((item) => item.id === node.id);
+            if (!current || current.metadata?.content !== metadata.content || current.metadata?.storageKey !== metadata.storageKey) return;
+            const books = [furnitureColorBook, ...useColorBookStore.getState().books];
+            const matches = colors.map((color) => findNearestColor(color.hex, books));
+            const swatches = colors.map(({ hex, ratio }, index) => {
+                const match = matches[index];
+                return { id: nanoid(), hex, ratio: ratio * 100, code: match?.entry.code, book: match?.book.name, name: match?.entry.name || hex, nameZh: match?.entry.nameZh };
+            });
+            const spec = getNodeSpec(CanvasNodeType.Palette);
+            const palette = createCanvasNode(CanvasNodeType.Palette, { x: current.position.x + current.width + 96 + spec.width / 2, y: current.position.y + current.height / 2 }, { palette: { swatches } });
+            setNodes((previous) => appendPlacedNodes(previous, [palette]));
+            setSelectedNodeIds(new Set([palette.id]));
+            setSelectedConnectionId(null);
+            setDialogNodeId(palette.id);
+            message.success(t("cmf.extracted", { count: swatches.length }));
+            const nearest = matches.flatMap((match, index) => match ? [`C${index + 1} · ${match.entry.code} (ΔE ${match.deltaE.toFixed(2)})`] : []);
+            if (nearest.length) message.info(t("cmf.nearestColors", { matches: nearest.join(" · ") }));
+        } catch { message.error(t("cmf.extractFailed")); }
+    }, [message, t]);
+
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
         if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content) return;
         const kind = node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : "image";
@@ -2157,16 +2198,36 @@ function InfiniteCanvasPage() {
 
     const saveNodeAsset = useCallback(
         async (node: CanvasNodeData) => {
+            if (getActiveWorkspace()?.role === "viewer") {
+                message.warning(t("assets.readOnly"));
+                return;
+            }
+            const saveAsset = async (asset: AssetDraft) => {
+                const result = await useAssetStore.getState().addAssetsAndSave([asset]);
+                if (showAssetMutationResult(result)) message.success(t("common.addedToAssets"));
+            };
+            const metadata = node.metadata;
+            if (node.type === CanvasNodeType.Palette && metadata?.palette?.swatches.length) {
+                await saveAsset({ kind: "palette", title: node.title, coverUrl: "", tags: [], source: "Canvas", data: metadata.palette });
+                return;
+            }
+            if (node.type === CanvasNodeType.Material && metadata?.material) {
+                try {
+                    const image = metadata.storageKey ? { storageKey: metadata.storageKey, url: metadata.content || "", width: metadata.naturalWidth || node.width, height: metadata.naturalHeight || node.height, bytes: metadata.bytes || 0, mimeType: metadata.mimeType || "image/png" }
+                        : await uploadImage(metadata.content || "");
+                    await saveAsset({ kind: "material", title: node.title, coverUrl: image.url, tags: [], source: "Canvas", data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType, material: { ...metadata.material, sourceAssetId: undefined } } });
+                } catch { message.error(t("common.mediaSaveFailed")); }
+                return;
+            }
             if (node.type === CanvasNodeType.Text) {
                 const content = node.metadata?.content?.trim();
                 if (!content) return message.error(t("canvas.projectPage.noTextToSave"));
-                addAsset({ kind: "text", title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasText"), coverUrl: "", tags: [], source: "Canvas", data: { content }, metadata: { source: "canvas", nodeId: node.id } });
-                message.success(t("common.addedToAssets"));
+                await saveAsset({ kind: "text", title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasText"), coverUrl: "", tags: [], source: "Canvas", data: { content }, metadata: { source: "canvas", nodeId: node.id } });
                 return;
             }
             if (node.type === CanvasNodeType.Video) {
                 if (!node.metadata?.content) return message.error(t("canvas.projectPage.noVideoToSave"));
-                addAsset({
+                await saveAsset({
                     kind: "video",
                     title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasVideo"),
                     coverUrl: "",
@@ -2175,12 +2236,11 @@ function InfiniteCanvasPage() {
                     data: { url: node.metadata.content, storageKey: node.metadata.storageKey, width: node.width, height: node.height, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "video/mp4" },
                     metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt },
                 });
-                message.success(t("common.addedToAssets"));
                 return;
             }
             if (!node.metadata?.content) return message.error(t("canvas.projectPage.noImageToSave"));
             const dataUrl = node.metadata.storageKey ? "" : node.metadata.content;
-            addAsset({
+            await saveAsset({
                 kind: "image",
                 title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage"),
                 coverUrl: node.metadata.content,
@@ -2196,9 +2256,8 @@ function InfiniteCanvasPage() {
                 },
                 metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt },
             });
-            message.success(t("common.addedToAssets"));
         },
-        [addAsset, message, t],
+        [message, showAssetMutationResult, t],
     );
 
     const openImageReversePrompt = useCallback(
@@ -2713,9 +2772,9 @@ function InfiniteCanvasPage() {
             let pendingChildIds: string[] = [];
 
             try {
-                const generationContext = await hydrateNodeGenerationContext(
-                    buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt),
-                );
+                const hasSourceImage = mode === "image" && sourceNode?.type === CanvasNodeType.Image && Boolean(sourceNode.metadata?.content) && !overwriteExisting;
+                const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt, hasSourceImage ? 1 : 0);
+                const generationContext = await hydrateNodeGenerationContext(context);
                 const effectivePrompt = generationContext.prompt.trim();
                 if (runController.signal.aborted || (!effectivePrompt && (mode === "text" || mode === "audio"))) return;
                 if (markSourceStatus) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...(node.type === CanvasNodeType.Config ? {} : { prompt }), status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
@@ -2732,7 +2791,12 @@ function InfiniteCanvasPage() {
                             : [];
                     const referenceImages = [...new Map([...sourceReference, ...generationContext.referenceImages].map((image) => [image.id, image])).values()];
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
-                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
+                    const modelScript = resolveModelScript(generationConfig, generationConfig.model);
+                    const replayReferences = (context.materialTints?.size || context.paletteImageIds?.size) ? await Promise.all(referenceImages.map(async (image) => (context.materialTints?.has(image.id) || context.paletteImageIds?.has(image.id))
+                        ? { ...image, storageKey: (await uploadImage(image.dataUrl, { signal: runController.signal })).storageKey }
+                        : image)) : referenceImages;
+                    if (runController.signal.aborted) return;
+                    const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, replayReferences);
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const parentPosition = sourceNode?.position || { x: 0, y: 0 };
@@ -2799,9 +2863,9 @@ function InfiniteCanvasPage() {
                     setDialogNodeId(nodeId);
 
                     const controller = rootId === nodeId ? runController : startGenerationRequest(rootId, nodeId, nodeId, runController);
-                    if (!resolveModelScript(generationConfig, generationConfig.model)) {
+                    if (!modelScript) {
                         try {
-                            await canvasTasks.run({ requestId, requestFingerprint, nodeId: rootId, originNodeId: nodeId, kind: "image", config: generationConfig, prompt: effectivePrompt, images: referenceImages, slotIds: imageIds, signal: controller.signal });
+                            await canvasTasks.run({ requestId, requestFingerprint, nodeId: rootId, originNodeId: nodeId, kind: "image", config: generationConfig, prompt: effectivePrompt, images: replayReferences, slotIds: imageIds, signal: controller.signal });
                         } finally {
                             if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
                         }
@@ -3166,8 +3230,9 @@ function InfiniteCanvasPage() {
                 }
                 const generationType = savedImageMetadata?.generationType;
                 const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
-                const retryReferenceImages =
-                    hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(sourceNode)) : [];
+                const submittedReferences = node.type === CanvasNodeType.Image ? binding?.references?.filter(({ kind }) => kind === "image") : undefined;
+                const retryReferenceImages = submittedReferences?.length ? submittedReferences.map(({ storageKey, name, mimeType }) => ({ id: storageKey, name: name || "reference.png", type: mimeType || "image/png", dataUrl: "", storageKey }))
+                    : hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(sourceNode)) : [];
                 if (controller.signal.aborted) return;
                 if (useReferenceImages && !retryReferenceImages) {
                     message.error(t("canvas.projectPage.referenceMissing"));
@@ -3313,10 +3378,11 @@ function InfiniteCanvasPage() {
 
     const retryBatchImage = useCallback((node: CanvasNodeData, imageId: string) => void handleRetryNode(node, imageId), [handleRetryNode]);
 
-    const generateImageFromTextNode = useCallback(
+    const generateImageFromResource = useCallback(
         (node: CanvasNodeData) => {
-            const prompt = (node.metadata?.content || node.metadata?.prompt || "").trim();
-            if (!prompt) {
+            const isText = node.type === CanvasNodeType.Text;
+            const prompt = isText ? (node.metadata?.content || node.metadata?.prompt || "").trim() : "";
+            if (isText && !prompt) {
                 message.warning(t("canvas.projectPage.emptyTextImage"));
                 return;
             }
@@ -3331,13 +3397,14 @@ function InfiniteCanvasPage() {
                 },
                 {
                     prompt: "",
+                    composerContent: isText ? undefined : `@[node:${sourceNode.id}] `,
                     model: effectiveConfig.imageModel || effectiveConfig.model,
                     size: effectiveConfig.size,
                     count: getGenerationCount(effectiveConfig.canvasImageCount || effectiveConfig.count),
                 },
             );
             const connection = { id: nanoid(), fromNodeId: sourceNode.id, toNodeId: configNode.id };
-            const nextNodes = appendPlacedNodes(nodesRef.current.map((item) => (item.id === sourceNode.id ? { ...item, metadata: { ...item.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS } } : item)), [configNode]);
+            const nextNodes = appendPlacedNodes(isText ? nodesRef.current.map((item) => (item.id === sourceNode.id ? { ...item, metadata: { ...item.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS } } : item)) : nodesRef.current, [configNode]);
             const nextConnections = [...connectionsRef.current, connection];
             nodesRef.current = nextNodes;
             connectionsRef.current = nextConnections;
@@ -3413,6 +3480,13 @@ function InfiniteCanvasPage() {
                     },
                 ]);
                 setSelectedNodeIds(new Set([id]));
+            } else if (payload.kind === "palette" || payload.kind === "material") {
+                const node = payload.kind === "palette" ? createCanvasNode(CanvasNodeType.Palette, getCanvasCenter(), { palette: payload.data })
+                    : createCanvasNode(CanvasNodeType.Material, getCanvasCenter(), { content: payload.data.dataUrl, storageKey: payload.data.storageKey, naturalWidth: payload.data.width, naturalHeight: payload.data.height, bytes: payload.data.bytes, mimeType: payload.data.mimeType, status: "success", material: { ...payload.data.material, sourceAssetId: payload.assetId } });
+                setNodes((previous) => appendPlacedNodes(previous, [{ ...node, title: payload.title }]));
+                setSelectedNodeIds(new Set([node.id]));
+                setSelectedConnectionId(null);
+                setDialogNodeId(node.id);
             } else {
                 insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey });
             }
@@ -3477,10 +3551,20 @@ function InfiniteCanvasPage() {
     }, []);
     const toggleMiniMap = useCallback(() => setIsMiniMapOpen((value) => !value), []);
 
+    const materialTints = useMemo(() => new Map(resourceNodes.flatMap((node) => {
+        if (node.type !== CanvasNodeType.Material) return [];
+        const tint = resolveEffectiveMaterialTint(node, resourceNodes, connections);
+        return tint ? [[node.id, tint] as const] : [];
+    })), [resourceNodes, connections]);
+
     const renderNodePanel = useCallback(
         (panelNode: CanvasNodeData) =>
             getNodeDefinition(panelNode.type)?.Panel ? (
                 renderPluginPanel(panelNode)
+            ) : panelNode.type === CanvasNodeType.Palette && panelNode.metadata?.palette ? (
+                <CanvasPalettePanel key={panelNode.id} palette={panelNode.metadata.palette} onChange={(palette) => handleConfigNodeChange(panelNode.id, { palette })} onClose={() => setDialogNodeId(null)} />
+            ) : panelNode.type === CanvasNodeType.Material && panelNode.metadata?.material ? (
+                <CanvasMaterialPanel key={panelNode.id} material={panelNode.metadata.material} effectiveTint={materialTints.get(panelNode.id)} hasTexture={Boolean(panelNode.metadata.content || panelNode.metadata.storageKey)} onChange={(material) => handleConfigNodeChange(panelNode.id, { material })} onTextureChange={(patch, sourceId, material) => handleMaterialTextureChange(panelNode.id, patch, sourceId, material)} onClose={() => setDialogNodeId(null)} />
             ) : panelNode.type === CanvasNodeType.Config ? (
                 <CanvasConfigComposer
                     nodeId={panelNode.id}
@@ -3488,6 +3572,7 @@ function InfiniteCanvasPage() {
                     value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
                     inputs={configInputsById.get(panelNode.id) || []}
                     connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
+                    materialTints={materialTints}
                     onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
                     onClose={() => setDialogNodeId(null)}
                     onDisconnectReference={disconnectNodeReference}
@@ -3500,6 +3585,7 @@ function InfiniteCanvasPage() {
                     isRunning={runningNodeId === panelNode.id}
                     mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
                     connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
+                    materialTints={materialTints}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
                     onGenerate={handleGenerateNode}
@@ -3513,7 +3599,7 @@ function InfiniteCanvasPage() {
                     }}
                 />
             ),
-        [configInputsById, confirmStopGeneration, connectedNodesByNodeId, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, mentionReferencesByNodeId, nodes, renderPluginPanel, runningNodeId, startNodeReferenceSelection],
+        [configInputsById, confirmStopGeneration, connectedNodesByNodeId, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleMaterialTextureChange, handleNodePromptChange, materialTints, mentionReferencesByNodeId, nodes, renderPluginPanel, runningNodeId, startNodeReferenceSelection],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -3533,26 +3619,6 @@ function InfiniteCanvasPage() {
         ),
         [configInputsById, confirmStopGeneration, handleConfigNodeChange, handleGenerateNode, runningNodeId],
     );
-
-    const hoverPreviewNode = hoverPreviewNodeId ? nodeById.get(hoverPreviewNodeId) || null : null;
-    const hoverPreviewMedia =
-        hoverPreviewNode && (hoverPreviewNode.type === CanvasNodeType.Image || hoverPreviewNode.type === CanvasNodeType.Video) && hoverPreviewNode.metadata?.content
-            ? {
-                  video: hoverPreviewNode.type === CanvasNodeType.Video,
-                  src: hoverPreviewNode.metadata.content,
-                  width: hoverPreviewNode.metadata.naturalWidth || hoverPreviewNode.width,
-                  height: hoverPreviewNode.metadata.naturalHeight || hoverPreviewNode.height,
-              }
-            : null;
-    const showHoverPreview = Boolean(hoverPreviewMedia);
-    const retainedPreviewRef = useRef<{ video: boolean; src: string; title: string; width: number; height: number } | null>(null);
-    // Written during render on purpose: the overlay stays mounted while it fades out, so the last preview has to be
-    // retained after the hovered node clears. Sizing reuses the measured container size instead of reading layout here.
-    if (hoverPreviewMedia) {
-        const previewSize = fitNodeSize(hoverPreviewMedia.width, hoverPreviewMedia.height, size.width * 0.9, size.height * 0.9);
-        retainedPreviewRef.current = { video: hoverPreviewMedia.video, src: hoverPreviewMedia.src, title: hoverPreviewNode?.title || "", width: previewSize.width, height: previewSize.height };
-    }
-    const retainedPreview = retainedPreviewRef.current;
 
     const topBar = useMemo(() => (
         <CanvasTopBar
@@ -3628,7 +3694,8 @@ function InfiniteCanvasPage() {
             onDecreaseFont={(node) => handleFontSizeChange(node.id, Math.max(10, (node.metadata?.fontSize || 14) - 2))}
             onIncreaseFont={(node) => handleFontSizeChange(node.id, Math.min(32, (node.metadata?.fontSize || 14) + 2))}
             onToggleDialog={(node) => setDialogNodeId((current) => (current === node.id ? null : node.id))}
-            onGenerateImage={generateImageFromTextNode}
+            onGenerateImage={generateImageFromResource}
+            onExtractPalette={(node) => void extractNodePalette(node)}
             onUpload={(node) => handleUploadRequest(node.id)}
             onDownload={downloadNodeImage}
             onSaveAsset={(node) => void saveNodeAsset(node)}
@@ -3649,7 +3716,7 @@ function InfiniteCanvasPage() {
             onDelete={(node) => deleteNodes(new Set([node.id]))}
             onUngroup={(node) => ungroupSelection(new Set([node.id]))}
         />
-    ), [visibleToolbarNode, toolbarScale, nodeRegistryVersion, buildNodeToolbarItems, keepNodeToolbar, hideNodeToolbar, handleFontSizeChange, generateImageFromTextNode, handleUploadRequest, downloadNodeImage, saveNodeAsset, handleNodeViewImage, openImageReversePrompt, handleRetryNode, toggleNodeFreeResize, deleteNodes, ungroupSelection]);
+    ), [visibleToolbarNode, toolbarScale, nodeRegistryVersion, buildNodeToolbarItems, keepNodeToolbar, hideNodeToolbar, handleFontSizeChange, generateImageFromResource, extractNodePalette, handleUploadRequest, downloadNodeImage, saveNodeAsset, handleNodeViewImage, openImageReversePrompt, handleRetryNode, toggleNodeFreeResize, deleteNodes, ungroupSelection]);
 
     const dialogNode = dialogNodeId ? nodeById.get(dialogNodeId) : undefined;
     const fullscreenPluginNode = dialogNode && getNodeDefinition(dialogNode.type)?.panelPresentation === "fullscreen" ? dialogNode : undefined;
@@ -3666,6 +3733,8 @@ function InfiniteCanvasPage() {
                     <CanvasNode
                         key={node.id}
                         data={node}
+                        tint={materialTints.get(node.id)}
+                        onMaterialTextureChange={node.type === CanvasNodeType.Material ? handleMaterialTextureChange : undefined}
                         scale={viewport.k}
                         isSelected={selectedNodeIds.has(node.id)}
                         isDragging={isNodeDragging && draggedNodeIds.has(node.id)}
@@ -3710,7 +3779,7 @@ function InfiniteCanvasPage() {
             }
             return element;
         };
-    }, [viewport.k, selectedNodeIds, showSelectionToolbar, isNodeDragging, draggedNodeIds, relatedHighlight, activeNodeId, connectionTargetNodeId, connectingParams, referencePickerNodeId, referenceConnectedNodeIds, resourceNodes, isNodeResizing, dialogNodeId, selectionBox, resourceNodesByGroup, dropTargetGroupId, expandedBatchNodeIds, showImageInfo, mentionReferencesByNodeId, pluginHost, nodeRegistryVersion, activeRenderNodePanel, renderNodeContentPanel, handleNodeMouseDown, handleNodeSelectCapture, handleNodeHoverStart, handleNodeHoverEnd, handleConnectStart, handleNodeResizeStart, handleNodeResize, handleNodeResizeEnd, handleNodeContentChange, handleNodeTitleChange, toggleBatchExpanded, setBatchPrimary, duplicateBatchImage, downloadBatchImage, retryBatchImage, deleteBatchImage, handleNodeRetry, handleNodeViewImage, activeSelectNodeReference, handleNodeContextMenu]);
+    }, [viewport.k, selectedNodeIds, showSelectionToolbar, isNodeDragging, draggedNodeIds, relatedHighlight, activeNodeId, connectionTargetNodeId, connectingParams, referencePickerNodeId, referenceConnectedNodeIds, resourceNodes, isNodeResizing, dialogNodeId, selectionBox, resourceNodesByGroup, dropTargetGroupId, expandedBatchNodeIds, showImageInfo, mentionReferencesByNodeId, pluginHost, nodeRegistryVersion, activeRenderNodePanel, renderNodeContentPanel, materialTints, handleMaterialTextureChange, handleNodeMouseDown, handleNodeSelectCapture, handleNodeHoverStart, handleNodeHoverEnd, handleConnectStart, handleNodeResizeStart, handleNodeResize, handleNodeResizeEnd, handleNodeContentChange, handleNodeTitleChange, toggleBatchExpanded, setBatchPrimary, duplicateBatchImage, downloadBatchImage, retryBatchImage, deleteBatchImage, handleNodeRetry, handleNodeViewImage, activeSelectNodeReference, handleNodeContextMenu]);
 
     const activeConnection = useMemo(() => connectingParams ? (
         <ActiveConnectionPath node={nodeById.get(connectingParams.nodeId)} handle={connectingParams} mouseWorld={mouseWorld} target={connectionTargetNodeId ? nodeById.get(connectionTargetNodeId) : undefined} />
@@ -3796,7 +3865,7 @@ function InfiniteCanvasPage() {
 
     return (
         <main data-canvas-project className="flex h-full min-h-0 overflow-hidden [--canvas-dock-height:3.5rem] [--canvas-mobile-dock-bottom:5.5rem]" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onHoverNode={setHoverPreviewNodeId} onInsertAsset={handleAssetInsert} />
+            <CanvasSidePanel nodes={nodes} connections={connections} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onHoverPreview={setHoverPreviewTarget} onInsertAsset={handleAssetInsert} />
             <section ref={viewportOverlayRef} className="relative min-w-0 flex-1 overflow-hidden">
                 {topBar}
 
@@ -3848,34 +3917,16 @@ function InfiniteCanvasPage() {
                                 setNodeCreatePosition(null);
                             }}
                             onClose={() => setNodeCreatePosition(null)}
+                            onOpenAssets={() => { setNodeCreatePosition(null); setAssetPickerOpen(true); }}
                         />
                     ) : null}
                 </InfiniteCanvas>
 
                 {referencePickerNodeId ? <button type="button" className="absolute left-1/2 top-4 z-[90] -translate-x-1/2 rounded-full border px-4 py-2 text-sm font-medium shadow-lg backdrop-blur" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} onClick={exitNodeReferenceSelection}>{t("canvas.references.selectingHint")}</button> : null}
 
-                <div
-                    className="pointer-events-none absolute inset-0 z-[80] flex items-center justify-center transition-opacity duration-200 ease-out"
-                    style={{ background: `color-mix(in srgb, ${theme.canvas.background} 76%, transparent)`, opacity: showHoverPreview ? 1 : 0 }}
-                >
-                    <div
-                        className="flex flex-col overflow-hidden rounded-2xl border transition-transform duration-200 ease-out"
-                        style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, boxShadow: "0 24px 60px rgba(0,0,0,.32)", transform: showHoverPreview ? "scale(1)" : "scale(0.95)" }}
-                    >
-                        {retainedPreview ? (
-                            <>
-                                <div className="max-w-full truncate px-3.5 py-2 text-sm font-medium" style={{ color: theme.node.text }}>
-                                    {retainedPreview.title || t(retainedPreview.video ? "assets.kinds.video" : "assets.kinds.image")}
-                                </div>
-                                <div className="overflow-hidden" style={{ width: retainedPreview.width, height: retainedPreview.height }}>
-                                    {retainedPreview.video ? <video src={retainedPreview.src} muted playsInline preload="metadata" className="size-full object-contain" /> : <img src={retainedPreview.src} alt={retainedPreview.title} className="size-full object-contain" />}
-                                </div>
-                            </>
-                        ) : null}
-                    </div>
-                </div>
+                <CanvasHoverPreviewOverlay target={hoverPreviewTarget} nodes={nodes} connections={connections} containerSize={size} theme={theme} />
 
-                <div className="absolute left-0 top-0 z-[70]" data-canvas-pan-overlay={visibleToolbarNode ? "" : undefined} style={visibleToolbarNode ? { transform: `translate(${viewport.x + (visibleToolbarNode.position.x + visibleToolbarNode.width / 2) * viewport.k}px, ${viewport.y + visibleToolbarNode.position.y * viewport.k - 14}px)`, translate: "var(--canvas-pan-x, 0px) var(--canvas-pan-y, 0px)" } : undefined}>
+                <div className="absolute left-0 top-0 z-[70]" data-canvas-pan-overlay={visibleToolbarNode ? "" : undefined} style={visibleToolbarNode ? { transform: `translate(${viewport.x + (visibleToolbarNode.position.x + visibleToolbarNode.width / 2) * viewport.k}px, ${Math.max(60, viewport.y + visibleToolbarNode.position.y * viewport.k - 14)}px)`, translate: "var(--canvas-pan-x, 0px) var(--canvas-pan-y, 0px)" } : undefined}>
                     {nodeHoverToolbar}
                 </div>
 

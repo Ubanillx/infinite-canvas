@@ -20,7 +20,8 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
         if (body.name === "prompts_delete") {
             res.statusCode = 409;
             res.end(JSON.stringify({ ok: false, error: "提示词版本冲突" }));
-        } else res.end(JSON.stringify({ ok: true, result: { status: "committed", workspaceId: body.input.workspaceId, revision: 9, id: "new-project" } }));
+        } else if (body.name === "color_books_query") res.end(JSON.stringify({ ok: true, result: { totalMatches: 1, matches: [{ code: "CMF-001", deltaE: 0 }] } }));
+        else res.end(JSON.stringify({ ok: true, result: { status: "committed", workspaceId: body.input.workspaceId, revision: 9, id: "new-project" } }));
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
@@ -43,6 +44,11 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     assert.ok("requestId" in imageProperties && "autoRun" in imageProperties && "background" in imageProperties);
     assert.ok(!("audioFormat" in imageProperties) && !("generateAudio" in imageProperties));
     assert.equal(tools.find((item) => item.name === "prompts_get")?.annotations?.readOnlyHint, true);
+    assert.equal(tools.find((item) => item.name === "color_books_query")?.annotations?.readOnlyHint, true);
+    assert.equal(tools.find((item) => item.name === "canvas_create_palette_node")?.annotations?.readOnlyHint, false);
+    assert.equal(tools.find((item) => item.name === "canvas_create_material_node")?.annotations?.readOnlyHint, false);
+    assert.ok(tools.find((item) => item.name === "canvas_create_palette_node")?.inputSchema.required?.includes("swatches"));
+    assert.ok(tools.find((item) => item.name === "canvas_create_material_node")?.inputSchema.required?.includes("category"));
     assert.equal(tools.find((item) => item.name === "canvas_director_scene")?.annotations?.readOnlyHint, true);
     assert.equal(tools.find((item) => item.name === "canvas_director_orbit")?.annotations?.readOnlyHint, false);
     assert.equal(tools.find((item) => item.name === "canvas_delete_folder")?.annotations?.destructiveHint, true);
@@ -81,4 +87,11 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     const conflict = await client.callTool({ name: "prompts_delete", arguments: { workspaceId: "workspace-a", id: "prompt" } });
     assert.equal(conflict.isError, true);
     assert.match(JSON.stringify(conflict.content), /提示词版本冲突/);
+    const requestCount = received.length;
+    assert.equal((await client.callTool({ name: "color_books_query", arguments: { matchHex: "red", limit: 51 } })).isError, true);
+    assert.equal(received.length, requestCount);
+    const colorInput = { matchHex: "#D7C5AA", limit: 1 };
+    const colorResult = await client.callTool({ name: "color_books_query", arguments: colorInput });
+    assert.deepEqual(colorResult.structuredContent, { totalMatches: 1, matches: [{ code: "CMF-001", deltaE: 0 }] });
+    assert.deepEqual(received.at(-1)?.body, { name: "color_books_query", input: colorInput });
 });

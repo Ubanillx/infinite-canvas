@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
+import { normalizeAgentCanvasMaterial, normalizeAgentPalette } from "@/lib/agent/agent-cmf-data";
 import type { AgentGenerationPreferences } from "@/lib/agent/agent-generation-preferences";
 import { expandCanvasGroups, placeCanvasNodes } from "@/lib/canvas/canvas-node-placement";
 import { getNodeSpec, isRegisteredNodeType } from "@/lib/canvas/node-registry";
@@ -49,6 +50,8 @@ export function applyCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops?: CanvasA
         if (op.type === "add_node") {
             const nodeType = op.nodeType && isRegisteredNodeType(op.nodeType) ? op.nodeType : CanvasNodeType.Text;
             const spec = getNodeSpec(nodeType);
+            const metadata = { ...spec.metadata, ...op.metadata, generationTask: undefined };
+            normalizeCmfMetadata(nodeType, metadata);
             const node: CanvasNodeData = {
                 id: op.id || `${nodeType}-${Date.now()}-${index}`,
                 type: nodeType,
@@ -56,7 +59,7 @@ export function applyCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops?: CanvasA
                 position: op.position || { x: op.x ?? index * 36, y: op.y ?? index * 36 },
                 width: op.width || spec.width,
                 height: op.height || spec.height,
-                metadata: { ...spec.metadata, ...op.metadata, generationTask: undefined },
+                metadata,
             };
             nodes = [...nodes, node];
             addedIds.add(node.id);
@@ -69,6 +72,14 @@ export function applyCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops?: CanvasA
                 const metadata = { ...node.metadata, ...op.patch?.metadata, ...op.metadata };
                 const edited = { ...op.patch?.metadata, ...op.metadata };
                 if ((op.patch?.id !== undefined && op.patch.id !== node.id) || (op.patch?.type !== undefined && op.patch.type !== node.type) || ["content", "storageKey", "images", "texts"].some((key) => Object.prototype.hasOwnProperty.call(edited, key))) metadata.generationTask = undefined;
+                const type = op.patch?.type ?? node.type;
+                if (type === CanvasNodeType.Material) {
+                    if (edited.storageKey && edited.content === undefined) metadata.content = edited.storageKey;
+                    if (edited.content !== undefined && edited.content !== node.metadata?.content && edited.storageKey === undefined) metadata.storageKey = undefined;
+                }
+                if (type !== node.type || edited.palette !== undefined || edited.material !== undefined || edited.storageKey !== undefined || edited.content !== undefined) {
+                    normalizeCmfMetadata(type, metadata, node.metadata);
+                }
                 return { ...node, ...op.patch, metadata };
             });
         }
@@ -100,6 +111,14 @@ export function applyCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops?: CanvasA
     }
 
     return { ...snapshot, nodes, connections, selectedNodeIds, viewport };
+}
+
+function normalizeCmfMetadata(type: CanvasNodeTypeId, metadata: CanvasNodeMetadata, previous?: CanvasNodeMetadata) {
+    if (type === CanvasNodeType.Palette && metadata.palette) metadata.palette = normalizeAgentPalette(metadata.palette, true);
+    if (type === CanvasNodeType.Material) {
+        if (metadata.material) metadata.material = normalizeAgentCanvasMaterial(metadata.material, previous?.material);
+        if (metadata.storageKey && !metadata.content) metadata.content = metadata.storageKey;
+    }
 }
 
 function opLabel(type: string) {

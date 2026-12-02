@@ -548,6 +548,11 @@ function toolHistorySummary(tool: string, item: unknown, input: unknown) {
     }
     if (tool === "canvas_get_selection") return "已读取当前选中内容";
     if (tool === "prompts_search") return `找到 ${numberValue(field(result, "total"))} 条提示词`;
+    if (tool === "color_books_query") return `找到 ${numberValue(field(result, "totalMatches"))} 条匹配色卡`;
+    if (tool === "canvas_create_palette_node" || tool === "canvas_create_material_node") {
+        const count = arrayValue(field(result, "createdNodeIds")).length;
+        if (count) return `已创建 ${count} 个${tool === "canvas_create_palette_node" ? "配色卡" : "材质卡"}节点`;
+    }
     if (tool === "assets_list") return `共 ${numberValue(field(result, "total"))} 个资产`;
     if (tool === "assets_add") return "已加入我的素材";
     if (tool === "generation_get_status") {
@@ -599,6 +604,9 @@ function parseToolResult(result: unknown) {
 function toolInputRows(tool: string, input: unknown) {
     if (tool === "site_navigate") return [textRow("目标页面", routeName(String(field(input, "path") || "/")))].filter(Boolean);
     if (tool === "prompts_search") return [textRow("搜索内容", field(input, "query"))].filter(Boolean);
+    if (tool === "color_books_query") return [textRow("色卡簿 ID", field(input, "bookId")), textRow("搜索内容", field(input, "keyword")), textRow("色系", field(input, "family")), textRow("匹配颜色", field(input, "matchHex"))].filter(Boolean);
+    if (tool === "canvas_create_palette_node") return [textRow("标题", field(input, "title")), textRow("色块数量", arrayValue(field(input, "swatches")).length)].filter(Boolean);
+    if (tool === "canvas_create_material_node") return [textRow("标题", field(input, "title")), textRow("材质类别", field(input, "category"))].filter(Boolean);
     if (tool === "canvas_create_text_node") return [textRow("文本内容", field(input, "text"))].filter(Boolean);
     if (tool === "canvas_apply_ops") return [textRow("操作内容", summarizeCanvasOps(arrayValue(field(input, "ops"))))].filter(Boolean);
     if (tool === "canvas_create_attachment_nodes") return [textRow("图片数量", arrayValue(field(input, "attachmentIds")).length)].filter(Boolean);
@@ -724,6 +732,8 @@ function toolName(name: string) {
     if (name === "canvas_create_attachment_nodes") return "添加附件图片";
     if (name === "canvas_create_text_node") return "创建文本";
     if (name === "canvas_create_text_nodes") return "批量创建文本";
+    if (name === "canvas_create_palette_node") return "创建配色卡";
+    if (name === "canvas_create_material_node") return "创建材质卡";
     if (name === "canvas_create_config_node") return "创建生成配置";
     if (name === "canvas_create_image_prompt_flow") return "创建生图流程";
     if (name === "canvas_create_generation_flow") return "创建生成流程";
@@ -746,6 +756,7 @@ function toolName(name: string) {
     if (name === "workbench_video_generate") return "视频创作台生成";
     if (name === "prompts_search") return "搜索提示词";
     if (name === "assets_list") return "资产列表";
+    if (name === "color_books_query") return "查询色卡簿";
     if (name === "assets_add") return "添加资产";
     if (name === "generation_get_status") return "生成任务状态";
     return name ? `调用工具：${name}` : "工具操作";

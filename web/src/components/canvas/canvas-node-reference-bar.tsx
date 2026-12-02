@@ -1,4 +1,4 @@
-import { FileText, Image as ImageIcon, Music2, Plus, Puzzle, Video, X } from "lucide-react";
+import { FileText, Image as ImageIcon, Music2, Palette, Plus, Puzzle, SwatchBook, Video, X } from "lucide-react";
 import { Popover } from "antd";
 import { useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
@@ -8,9 +8,10 @@ import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { getGroupResourceNodes } from "@/lib/canvas/canvas-resource-references";
 import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData, type MaterialTintColor } from "@/types/canvas";
+import { MaterialDetails, PaletteDetails, PaletteStrip, useMaterialPreview } from "./nodes/palette-material-nodes";
 
-export function CanvasNodeReferenceBar({ nodeId, nodes, connectedNodes, onDisconnect, onStartSelection }: { nodeId: string; nodes: CanvasNodeData[]; connectedNodes: CanvasNodeData[]; onDisconnect?: (fromNodeId: string, toNodeId: string) => void; onStartSelection?: (nodeId: string) => void }) {
+export function CanvasNodeReferenceBar({ nodeId, nodes, connectedNodes, materialTints, onDisconnect, onStartSelection }: { nodeId: string; nodes: CanvasNodeData[]; connectedNodes: CanvasNodeData[]; materialTints?: ReadonlyMap<string, MaterialTintColor>; onDisconnect?: (fromNodeId: string, toNodeId: string) => void; onStartSelection?: (nodeId: string) => void }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const references = connectedNodes.flatMap((sourceNode) => (sourceNode.type === CanvasNodeType.Group ? getGroupResourceNodes(sourceNode.id, nodes) : [sourceNode]).map((node) => ({ node, sourceNodeId: sourceNode.id })));
@@ -18,7 +19,7 @@ export function CanvasNodeReferenceBar({ nodeId, nodes, connectedNodes, onDiscon
         <div className="mb-2">
             <div className="mb-1.5 text-[11px] font-medium" style={{ color: theme.node.muted }}>{t("canvas.references.title")}</div>
             <div className="thin-scrollbar flex min-h-12 gap-2 overflow-x-auto pb-1">
-                {references.map(({ node, sourceNodeId }) => <ReferenceItem key={`${sourceNodeId}:${node.id}`} node={node} onRemove={() => onDisconnect?.(sourceNodeId, nodeId)} />)}
+                {references.map(({ node, sourceNodeId }) => <ReferenceItem key={`${sourceNodeId}:${node.id}`} node={node} tint={materialTints?.get(node.id)} onRemove={() => onDisconnect?.(sourceNodeId, nodeId)} />)}
                 <button type="button" className="grid size-12 shrink-0 place-items-center rounded-xl border bg-transparent transition hover:opacity-70" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }} title={t("canvas.references.select")} onClick={() => onStartSelection?.(nodeId)}>
                     <Plus className="size-4" />
                 </button>
@@ -27,29 +28,38 @@ export function CanvasNodeReferenceBar({ nodeId, nodes, connectedNodes, onDiscon
     );
 }
 
-function ReferenceItem({ node, onRemove }: { node: CanvasNodeData; onRemove: () => void }) {
+function ReferenceItem({ node, tint, onRemove }: { node: CanvasNodeData; tint?: MaterialTintColor; onRemove: () => void }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const resource = getNodeDefinition(node.type)?.resource?.(node);
-    const content = node.metadata?.content || resource?.url;
-    const thumbnail = previewUrlFor(node.metadata?.storageKey) || content;
-    const Icon = resource?.kind === "image" || node.type === CanvasNodeType.Image ? ImageIcon : resource?.kind === "video" || node.type === CanvasNodeType.Video ? Video : resource?.kind === "audio" || node.type === CanvasNodeType.Audio ? Music2 : resource?.kind === "text" || node.type === CanvasNodeType.Text ? FileText : Puzzle;
+    const isMaterial = node.type === CanvasNodeType.Material;
+    const palette = node.type === CanvasNodeType.Palette ? node.metadata?.palette : undefined;
+    const materialUrl = useMaterialPreview(isMaterial ? node.metadata?.content : undefined, isMaterial ? node.metadata?.storageKey : undefined, tint?.hex);
+    const content = materialUrl || node.metadata?.content || resource?.url;
+    const thumbnail = (tint ? undefined : previewUrlFor(node.metadata?.storageKey)) || content;
+    const Icon = isMaterial ? SwatchBook : palette ? Palette : resource?.kind === "image" || node.type === CanvasNodeType.Image ? ImageIcon : resource?.kind === "video" || node.type === CanvasNodeType.Video ? Video : resource?.kind === "audio" || node.type === CanvasNodeType.Audio ? Music2 : resource?.kind === "text" || node.type === CanvasNodeType.Text ? FileText : Puzzle;
     return (
-        <Popover placement="topLeft" mouseEnterDelay={0.15} content={<ReferencePreview node={node} content={content} />}>
-            <div className="group relative grid size-12 shrink-0 place-items-center rounded-xl border" style={{ background: theme.toolbar.activeBg, borderColor: theme.toolbar.border }}>
+        <Popover placement="topLeft" mouseEnterDelay={0.15} trigger={["hover", "focus", "click"]} content={<ReferencePreview node={node} content={content} tint={tint} />}>
+            <div tabIndex={0} aria-label={node.title} className="group relative grid size-12 shrink-0 place-items-center rounded-xl border" style={{ background: isMaterial || palette ? "transparent" : theme.toolbar.activeBg, borderColor: theme.toolbar.border }}>
                 <span className="grid size-full place-items-center overflow-hidden rounded-[inherit]">
-                    {(resource?.kind === "image" || node.type === CanvasNodeType.Image) && thumbnail ? <img src={thumbnail} alt="" className="size-full object-cover" /> : (resource?.kind === "video" || node.type === CanvasNodeType.Video) && content ? <video src={content} className="size-full object-cover" muted /> : <Icon className="size-4 opacity-65" />}
+                    {palette?.swatches.length ? <PaletteStrip swatches={palette.swatches} className="size-full" /> : (isMaterial || resource?.kind === "image" || node.type === CanvasNodeType.Image) && thumbnail ? <img src={thumbnail} alt="" className="size-full object-cover" /> : (resource?.kind === "video" || node.type === CanvasNodeType.Video) && content ? <video src={content} className="size-full object-cover" muted /> : <Icon className="size-4 opacity-65" />}
                 </span>
-                <button type="button" className="absolute right-0 top-0 grid size-5 place-items-center rounded-full border opacity-0 shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} aria-label={t("canvas.references.disconnect")} title={t("canvas.references.disconnect")} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onRemove(); }}><X className="size-3" /></button>
+                <button type="button" className="absolute right-0 top-0 grid size-5 place-items-center rounded-full border shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:hover)]:opacity-0" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} aria-label={t("canvas.references.disconnect")} title={t("canvas.references.disconnect")} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onRemove(); }}><X className="size-3" /></button>
             </div>
         </Popover>
     );
 }
 
-function ReferencePreview({ node, content }: { node: CanvasNodeData; content?: string }) {
+function ReferencePreview({ node, content, tint }: { node: CanvasNodeData; content?: string; tint?: MaterialTintColor }) {
     const { t } = useTranslation();
     const resource = getNodeDefinition(node.type)?.resource?.(node);
+    if (node.type === CanvasNodeType.Palette && node.metadata?.palette) return <div className="max-h-60 w-64 space-y-2 overflow-auto"><PaletteStrip swatches={node.metadata.palette.swatches} className="h-12 rounded" /><PaletteDetails palette={node.metadata.palette} /></div>;
+    if (node.type === CanvasNodeType.Material && node.metadata?.material) return <div className="w-64 space-y-2">
+        {content ? <img src={content} alt={node.title} className="max-h-48 w-full rounded-lg object-contain" /> : null}
+        <MaterialDetails material={node.metadata.material} tint={tint} />
+        {node.metadata.material.promptHint ? <p className="max-h-24 overflow-auto whitespace-pre-wrap text-xs">{node.metadata.material.promptHint}</p> : null}
+    </div>;
     if ((resource?.kind === "image" || node.type === CanvasNodeType.Image) && content) return <img src={content} alt={node.title} className="max-h-52 w-72 rounded-lg object-contain" />;
     if ((resource?.kind === "video" || node.type === CanvasNodeType.Video) && content) return <video src={content} className="max-h-52 w-72 rounded-lg" muted controls />;
     if ((resource?.kind === "audio" || node.type === CanvasNodeType.Audio) && content) return <audio src={content} className="w-72" controls />;

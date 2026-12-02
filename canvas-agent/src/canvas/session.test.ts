@@ -9,7 +9,7 @@ import test from "node:test";
 
 import { fileCenterFor } from "../agent/file-center.js";
 import { CanvasSession } from "./session.js";
-import { siteToolNames, toolDescriptions, toolInputSchemas, toolNames } from "./schemas.js";
+import { piToolNames, siteToolNames, toolDescriptions, toolInputSchemas, toolNames } from "./schemas.js";
 
 test("平台管理工具在画布库也可分发，并原样返回服务端提交回执", async (t) => {
     const session = new CanvasSession();
@@ -82,6 +82,38 @@ test("画布工具请求携带正在运行的轮次归属，轮次外请求保�
     assert.equal(field(outside, "turnId"), undefined);
     session.resolveResult("canvas", { requestId: String(field(outside, "requestId")), connectionId: String(field(outside, "connectionId")), result: snapshot("project-1") });
     await second;
+});
+
+test("色卡查询无需画布，CMF 创建工具在双引擎注册并返回新节点 ID", async (t) => {
+    const session = new CanvasSession();
+    const client = connect(session, "cmf");
+    t.after(() => client.close());
+    const input = { family: "wood", matchHex: "#abc", limit: 3 };
+    const query = session.callTool("color_books_query", input);
+    const call = client.event("tool_call");
+    assert.equal(field(call, "name"), "color_books_query");
+    assert.deepEqual(field(call, "input"), input);
+    const colors = { totalMatches: 1, matches: [{ code: "CMF-081" }] };
+    session.resolveResult("cmf", { requestId: String(field(call, "requestId")), connectionId: String(field(call, "connectionId")), result: colors });
+    assert.deepEqual(await query, colors);
+    const before = snapshot("cmf-project");
+    session.updateState(before, "cmf");
+    for (const [type, name, args] of [
+        ["palette", "canvas_create_palette_node", { swatches: [{ name: "Oak", hex: "#abc" }] }],
+        ["material", "canvas_create_material_node", { category: "wood", storageKey: "image:oak" }],
+    ] as const) {
+        assert.ok(piToolNames.includes(name) && toolNames.includes(name));
+        const pending = session.callTool(name, args);
+        const event = client.events("tool_call").at(-1);
+        const op = (field(field(event, "input"), "ops") as Array<{ nodeType: typeof type; metadata: Record<string, unknown> }>)[0];
+        assert.equal(field(event, "name"), "canvas_apply_ops");
+        assert.equal(op.nodeType, type);
+        const node = { ...testNode(type), type: op.nodeType, metadata: op.metadata };
+        session.resolveResult("cmf", { requestId: String(field(event, "requestId")), connectionId: String(field(event, "connectionId")), result: { ...before, nodes: [...before.nodes, node] } });
+        assert.deepEqual(field(await pending, "createdNodeIds"), [type]);
+        before.nodes.push(node);
+    }
+    assert.ok(piToolNames.includes("color_books_query") && siteToolNames.includes("color_books_query"));
 });
 
 test("导演台工具仅派发到当前画布中的导演台节点", async (t) => {

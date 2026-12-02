@@ -1,14 +1,16 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { App, Image, Input, Popconfirm, Select, Spin, Tag } from "antd";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
-import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, Music2, Plus, Rows3, Search, Settings2, Square, Trash2, Type, Video } from "lucide-react";
+import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
+import { assetSearchText, assetSummary, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { exportCanvasNodes } from "@/lib/canvas/canvas-export";
 import { createFrameTask } from "@/lib/canvas/frame-task";
 import { getNodeDefinition, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
+import { resolveEffectiveMaterialTint } from "@/lib/canvas/canvas-resource-references";
 import { cn } from "@/lib/utils";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dialog";
@@ -16,25 +18,30 @@ import { ALL_PROMPTS_OPTION, collectPromptTags, fetchSourcePrompts, fetchWorkspa
 import { uploadMediaFile } from "@/services/file-storage";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { useImagePreview } from "@/hooks/use-image-preview";
-import { useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
+import { useAssetStore, type Asset, type AssetDraft, type AssetKind } from "@/stores/use-asset-store";
 import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
-import { CANVAS_SIDE_PANEL_MAX_WIDTH, CANVAS_SIDE_PANEL_MIN_WIDTH, CANVAS_SIDE_PANEL_MOTION_MS, useCanvasSidePanelStore } from "@/stores/use-canvas-side-panel-store";
+import { CANVAS_SIDE_PANEL_MAX_WIDTH, CANVAS_SIDE_PANEL_MIN_WIDTH, CANVAS_SIDE_PANEL_MOTION_MS, useCanvasSidePanelStore, type CanvasNodeViewMode } from "@/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
-import type { InsertAssetPayload } from "./asset-picker-modal";
+import { buildInsertPayload, type InsertAssetPayload } from "./asset-picker-modal";
+import { canNodeHoverPreview, type CanvasHoverPreviewTarget } from "./canvas-hover-preview";
+import { PaletteStrip, useMaterialPreview } from "./nodes/palette-material-nodes";
 
 const PANEL_MOTION_SECONDS = CANVAS_SIDE_PANEL_MOTION_MS / 1000;
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
+const ROW_ACTION_CLASS = "grid size-7 place-items-center rounded-md opacity-55 transition hover:bg-black/5 hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-white/10";
+const GRID_LAYOUT_CLASS = "grid gap-2 px-1 [grid-template-columns:repeat(auto-fill,minmax(88px,1fr))]";
 
 type PanelTab = "canvas" | "assets" | "prompts";
 
 type Props = {
     nodes: CanvasNodeData[];
+    connections?: CanvasConnection[];
     selectedNodeIds: Set<string>;
     onFocusNode: (nodeId: string) => void;
     onPreviewNode: (nodeId: string) => void;
-    onHoverNode: (nodeId: string | null) => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
     onInsertAsset: (payload: InsertAssetPayload) => void;
 };
 
@@ -45,6 +52,8 @@ const NODE_TYPE_ICON: Record<string, typeof Square> = {
     [CanvasNodeType.Text]: Type,
     [CanvasNodeType.Config]: Settings2,
     [CanvasNodeType.Group]: Square,
+    [CanvasNodeType.Palette]: Palette,
+    [CanvasNodeType.Material]: SwatchBook,
 };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -54,7 +63,12 @@ const STATUS_COLOR: Record<string, string> = {
     idle: "transparent",
 };
 
-export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, onHoverNode, onInsertAsset }: Props) {
+function clearPreviewOnLeave(event: ReactMouseEvent, onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void) {
+    const to = event.relatedTarget as Element | null;
+    if (!to || !to.closest("[data-side-panel-preview-item]")) onHoverPreview(null);
+}
+
+export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, connections = [], selectedNodeIds, onFocusNode, onPreviewNode, onHoverPreview, onInsertAsset }: Props) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const [tab, setTab] = useState<PanelTab>("canvas");
@@ -66,6 +80,7 @@ export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, selectedNo
     const [resizing, setResizing] = useState(false);
     const resizeCleanupRef = useRef<(() => void) | null>(null);
     useEffect(() => () => resizeCleanupRef.current?.(), []);
+    useEffect(() => { onHoverPreview(null); }, [tab, panelOpen, panelClosing, onHoverPreview]);
 
     const startResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
         event.preventDefault();
@@ -125,11 +140,11 @@ export const CanvasSidePanel = memo(function CanvasSidePanel({ nodes, selectedNo
                 </div>
                 <div className="min-h-0 flex-1 overflow-hidden">
                     {tab === "canvas" ? (
-                        <CanvasNodesTab nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={onFocusNode} onPreviewNode={onPreviewNode} onHoverNode={onHoverNode} theme={theme} />
+                        <CanvasNodesTab nodes={nodes} connections={connections} selectedNodeIds={selectedNodeIds} onFocusNode={onFocusNode} onPreviewNode={onPreviewNode} onHoverPreview={onHoverPreview} theme={theme} />
                     ) : tab === "assets" ? (
-                        <CanvasAssetsTab onInsert={onInsertAsset} theme={theme} />
+                        <CanvasAssetsTab onInsert={onInsertAsset} onHoverPreview={onHoverPreview} theme={theme} />
                     ) : (
-                        <CanvasPromptsTab onInsert={onInsertAsset} theme={theme} />
+                        <CanvasPromptsTab onInsert={onInsertAsset} onHoverPreview={onHoverPreview} theme={theme} />
                     )}
                 </div>
                 <button type="button" className="absolute inset-y-0 right-0 z-40 w-4 translate-x-1/2 cursor-col-resize" onPointerDown={startResize} aria-label={t("canvas.sidePanel.resize")} />
@@ -147,18 +162,67 @@ function TabButton({ label, active, theme, onClick }: { label: string; active: b
     );
 }
 
-// ---------------------------------------------------------------------------
-// Canvas tab: list nodes and center, zoom, and select the clicked node.
-// ---------------------------------------------------------------------------
-
-const NODE_FILTER_VALUES = ["all", CanvasNodeType.Image, CanvasNodeType.Video, CanvasNodeType.Text, CanvasNodeType.Audio, CanvasNodeType.Config, CanvasNodeType.Group];
-
-function nodePreviewText(node: CanvasNodeData) {
-    if (node.type === CanvasNodeType.Text) return node.metadata?.content || node.metadata?.prompt || "";
-    return getNodeDefinition(node.type)?.title || node.type;
+function SidePanelHeader({ title, count, action }: { title: string; count?: number; action?: ReactNode }) {
+    return (
+        <div className="flex min-h-12 shrink-0 items-center gap-2 px-3 pt-1">
+            <span className="min-w-0 truncate text-xs font-semibold">{title}</span>
+            <span className="min-w-0 flex-1 text-xs tabular-nums opacity-45">{count ?? ""}</span>
+            {action}
+        </div>
+    );
 }
 
-const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, onHoverNode, theme }: { nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onFocusNode: (nodeId: string) => void; onPreviewNode: (nodeId: string) => void; onHoverNode: (nodeId: string | null) => void; theme: CanvasTheme }) {
+function ViewModeToggle({ mode, onToggle, theme }: { mode: CanvasNodeViewMode; onToggle: () => void; theme: CanvasTheme }) {
+    const { t } = useTranslation();
+    const label = mode === "grid" ? t("canvas.sidePanel.viewList") : t("canvas.sidePanel.viewGrid");
+    return (
+        <button
+            type="button"
+            onClick={onToggle}
+            className="grid size-8 shrink-0 place-items-center rounded-md transition hover:bg-black/5 dark:hover:bg-white/10"
+            style={{ color: theme.node.muted }}
+            title={label}
+            aria-label={label}
+        >
+            {mode === "grid" ? <Rows3 className="size-4" /> : <LayoutGrid className="size-4" />}
+        </button>
+    );
+}
+
+function SidePanelGroupHeader({ icon: Icon, title, count, open, onToggle }: { icon: typeof Square; title: string; count?: number; open: boolean; onToggle: () => void }) {
+    return (
+        <button type="button" onClick={onToggle} aria-expanded={open} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10">
+            <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+            <Icon className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{title}</span>
+            {count !== undefined ? <span className="shrink-0 tabular-nums opacity-50">{count}</span> : null}
+        </button>
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Canvas tab: list or grid of nodes with hover quick preview and click-to-focus.
+// ---------------------------------------------------------------------------
+
+const NODE_FILTER_VALUES = ["all", ...Object.values(CanvasNodeType)];
+
+const CanvasNodesTab = memo(function CanvasNodesTab({
+    nodes,
+    connections,
+    selectedNodeIds,
+    onFocusNode,
+    onPreviewNode,
+    onHoverPreview,
+    theme,
+}: {
+    nodes: CanvasNodeData[];
+    connections: CanvasConnection[];
+    selectedNodeIds: Set<string>;
+    onFocusNode: (nodeId: string) => void;
+    onPreviewNode: (nodeId: string) => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
+    theme: CanvasTheme;
+}) {
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const { message } = App.useApp();
     const { t } = useTranslation();
@@ -171,7 +235,6 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
     const nodeViewMode = useCanvasSidePanelStore((state) => state.nodeViewMode);
     const setNodeViewMode = useCanvasSidePanelStore((state) => state.setNodeViewMode);
 
-    // The list does not display geometry. Export still reads the current nodes below.
     const nodesRef = useRef(nodes);
     const listNodesRef = useRef(nodes);
     const listNodes = useMemo(() => {
@@ -180,10 +243,23 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
     }, [nodes]);
     useLayoutEffect(() => { nodesRef.current = nodes; listNodesRef.current = listNodes; }, [nodes, listNodes]);
 
+    const nodeSubtitle = useCallback((node: CanvasNodeData) => {
+        if (node.type === CanvasNodeType.Text) return node.metadata?.content || node.metadata?.prompt || "";
+        if (node.type === CanvasNodeType.Palette && node.metadata?.palette?.swatches.length) {
+            return node.metadata.palette.swatches.map((swatch) => swatch.code || swatch.hex).slice(0, 3).join(" · ");
+        }
+        if (node.type === CanvasNodeType.Material && node.metadata?.material) {
+            const { category, finish, code } = node.metadata.material;
+            return [t(`cmf.${category}`), t(`cmf.${finish}`), code].filter(Boolean).join(" · ");
+        }
+        return getNodeDefinition(node.type)?.title || node.type;
+    }, [t]);
+
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return listNodes.filter((node) => (typeFilter === "all" || node.type === typeFilter) && (!query || [node.title, node.metadata?.content, node.metadata?.prompt].filter(Boolean).join(" ").toLowerCase().includes(query)));
-    }, [listNodes, keyword, typeFilter]);
+        return listNodes.filter((node) => (typeFilter === "all" || node.type === typeFilter) && (!query || [node.title, node.metadata?.content, node.metadata?.prompt, nodeSubtitle(node)].filter(Boolean).join(" ").toLowerCase().includes(query)));
+    }, [listNodes, keyword, typeFilter, nodeSubtitle]);
+
     const treeRows = useMemo(() => {
         const filteredIds = new Set(filtered.map((node) => node.id));
         const groups = new Set(listNodes.filter((node) => node.type === CanvasNodeType.Group).map((node) => node.id));
@@ -225,102 +301,101 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
     const activateNode = useCallback((node: CanvasNodeData) => {
         if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
         focusTimerRef.current = null;
-        const hasPreview = (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Video) && Boolean(node.metadata?.content);
-        if (!hasPreview) {
+        if (!canNodeHoverPreview(node)) {
             onFocusNode(node.id);
             return;
         }
-        onHoverNode(null);
+        onHoverPreview(null);
         focusTimerRef.current = window.setTimeout(() => {
             focusTimerRef.current = null;
             onFocusNode(node.id);
         }, PRESS_FOCUS_DELAY);
-    }, [onFocusNode, onHoverNode]);
+    }, [onFocusNode, onHoverPreview]);
 
     const nodeItems = useMemo(() => nodeViewMode === "grid" ? (
-                        <div className="grid gap-2 px-1 [grid-template-columns:repeat(auto-fill,minmax(88px,1fr))]">
-                            {filtered.map((node) => {
-                                const Icon = NODE_TYPE_ICON[node.type] || FileText;
-                                const isImage = node.type === CanvasNodeType.Image && node.metadata?.content;
-                                const isChecked = checked.has(node.id);
-                                const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
-                                return (
-                                    <button
-                                        key={node.id}
-                                        type="button"
-                                        data-node-item
-                                        onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))}
-                                        onMouseEnter={() => onHoverNode(node.id)}
-                                        onMouseLeave={(event) => {
-                                            const to = event.relatedTarget as Element | null;
-                                            if (!to || !to.closest("[data-node-item]")) onHoverNode(null);
-                                        }}
-                                        className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
-                                        style={active ? { background: theme.toolbar.activeBg } : undefined}
-                                        title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}
-                                    >
-                                        <span className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-md">
-                                            {isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-6 opacity-60" />}
-                                            {selectMode ? (
-                                                <span className="absolute left-1 top-1">
-                                                    <CheckMark checked={isChecked} theme={theme} />
-                                                </span>
-                                            ) : null}
-                                            {node.metadata?.status && node.metadata.status !== "idle" ? <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
-                                        </span>
-                                        <span className="mt-1 block truncate text-xs font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
-                                    </button>
-                                );
-                            })}
-                        </div>
-                ) : treeRows.length ? (
-                    <div className="space-y-1.5">
-                        {treeRows.map(({ node, depth, hasChildren }) => {
-                            const Icon = NODE_TYPE_ICON[node.type] || FileText;
-                            const isImage = node.type === CanvasNodeType.Image && node.metadata?.content;
-                            const isChecked = checked.has(node.id);
-                            const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
-                            return (
-                                <div
-                                    key={node.id}
-                                    data-node-item
-                                    className={cn("group relative flex items-center rounded-lg transition", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5")}
-                                    style={active ? { background: theme.toolbar.activeBg } : undefined}
-                                    onMouseEnter={() => onHoverNode(node.id)}
-                                    onMouseLeave={(event) => {
-                                        const to = event.relatedTarget as Element | null;
-                                        if (!to || !to.closest("[data-node-item]")) onHoverNode(null);
-                                    }}
+        <div className={GRID_LAYOUT_CLASS}>
+            {filtered.map((node) => {
+                const Icon = NODE_TYPE_ICON[node.type] || FileText;
+                const isImage = node.type === CanvasNodeType.Image && Boolean(node.metadata?.content || node.metadata?.storageKey);
+                const isChecked = checked.has(node.id);
+                const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
+                return (
+                    <button
+                        key={node.id}
+                        type="button"
+                        data-side-panel-preview-item
+                        onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))}
+                        onMouseEnter={() => onHoverPreview({ kind: "node", nodeId: node.id })}
+                        onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
+                        className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
+                        style={active ? { background: theme.toolbar.activeBg } : undefined}
+                        title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}
+                    >
+                        <span className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-md">
+                            {node.metadata?.palette?.swatches.length ? <PaletteStrip swatches={node.metadata.palette.swatches} className="size-full rounded-md" /> : node.type === CanvasNodeType.Material && (node.metadata?.content || node.metadata?.storageKey) ? <MaterialNodeThumbnail node={node} nodes={listNodes} connections={connections} /> : isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-6 opacity-60" />}
+                            {selectMode ? (
+                                <span className="absolute left-1 top-1">
+                                    <CheckMark checked={isChecked} theme={theme} />
+                                </span>
+                            ) : null}
+                            {node.metadata?.status && node.metadata.status !== "idle" ? <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
+                        </span>
+                        <span className="mt-1 block truncate text-xs font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
+                    </button>
+                );
+            })}
+        </div>
+    ) : treeRows.length ? (
+        <div className="space-y-1">
+            {treeRows.map(({ node, depth, hasChildren }) => {
+                const Icon = NODE_TYPE_ICON[node.type] || FileText;
+                const isImage = node.type === CanvasNodeType.Image && Boolean(node.metadata?.content);
+                const isChecked = checked.has(node.id);
+                const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
+                return (
+                    <div
+                        key={node.id}
+                        data-side-panel-preview-item
+                        className={cn("group relative flex items-center rounded-lg transition", depth && "ml-5", active ? "" : "hover:bg-black/5 dark:hover:bg-white/5")}
+                        style={active ? { background: theme.toolbar.activeBg } : undefined}
+                        onMouseEnter={() => onHoverPreview({ kind: "node", nodeId: node.id })}
+                        onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
+                    >
+                        {depth ? <span className="pointer-events-none absolute -left-3 top-[calc(-50%-0.4rem)] h-[calc(100%+0.4rem)] w-3 rounded-bl-md border-b border-l opacity-45" style={{ borderColor: theme.node.stroke }} /> : null}
+                        {node.type === CanvasNodeType.Group && hasChildren ? (
+                            <button type="button" onClick={() => setCollapsedGroups((prev) => (prev.has(node.id) ? new Set([...prev].filter((id) => id !== node.id)) : new Set(prev).add(node.id)))} className="ml-1 grid size-8 shrink-0 place-items-center rounded-md opacity-65 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={node.title}>
+                                <ChevronRight className={cn("size-3.5 transition-transform", !collapsedGroups.has(node.id) && "rotate-90")} />
+                            </button>
+                        ) : null}
+                        <button type="button" onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-1 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")} title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}>
+                            {selectMode ? <CheckMark checked={isChecked} theme={theme} /> : null}
+                            <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
+                                {node.metadata?.palette?.swatches.length ? <PaletteStrip swatches={node.metadata.palette.swatches} className="size-full rounded-md" /> : node.type === CanvasNodeType.Material && (node.metadata?.content || node.metadata?.storageKey) ? <MaterialNodeThumbnail node={node} nodes={listNodes} connections={connections} /> : isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-5 opacity-60" />}
+                            </span>
+                            <span className="min-w-0 flex-1 space-y-0.5">
+                                <span className="block truncate text-sm font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
+                                <span className="block truncate text-xs leading-snug opacity-50">{nodeSubtitle(node)}</span>
+                            </span>
+                            {node.metadata?.status && node.metadata.status !== "idle" ? <span className="size-1.5 shrink-0 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
+                        </button>
+                        {selectMode || !isImage ? null : (
+                            <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+                                <button
+                                    type="button"
+                                    onClick={() => { onHoverPreview(null); onPreviewNode(node.id); }}
+                                    className={ROW_ACTION_CLASS}
+                                    aria-label={t("canvas.sidePanel.preview")}
+                                    title={t("canvas.sidePanel.preview")}
                                 >
-                                    {depth ? <span className="pointer-events-none absolute -left-3 top-[calc(-50%-0.4rem)] h-[calc(100%+0.4rem)] w-3 rounded-bl-md border-b border-l opacity-45" style={{ borderColor: theme.node.stroke }} /> : null}
-                                    {node.type === CanvasNodeType.Group && hasChildren ? (
-                                        <button type="button" onClick={() => setCollapsedGroups((prev) => (prev.has(node.id) ? new Set([...prev].filter((id) => id !== node.id)) : new Set(prev).add(node.id)))} className="ml-1 grid size-8 shrink-0 place-items-center rounded-md opacity-65 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={node.title}>
-                                            <ChevronRight className={cn("size-3.5 transition-transform", !collapsedGroups.has(node.id) && "rotate-90")} />
-                                        </button>
-                                    ) : null}
-                                    <button type="button" onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")} title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}>
-                                        {selectMode ? <CheckMark checked={isChecked} theme={theme} /> : null}
-                                        <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
-                                            {isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-5 opacity-60" />}
-                                        </span>
-                                        <span className="min-w-0 flex-1 space-y-0.5">
-                                            <span className="block truncate text-sm font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
-                                            <span className="block truncate text-xs leading-snug opacity-50">{nodePreviewText(node)}</span>
-                                        </span>
-                                        {node.metadata?.status && node.metadata.status !== "idle" ? <span className="size-1.5 shrink-0 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
-                                    </button>
-                                    {selectMode || !isImage ? null : (
-                                        <div className="flex shrink-0 flex-col items-center gap-0.5 pr-1.5">
-                                            <button type="button" onClick={() => onPreviewNode(node.id)} className="grid size-8 place-items-center rounded-md opacity-55 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={t("canvas.sidePanel.preview")} title={t("canvas.sidePanel.preview")}>
-                                                <Eye className="size-4" />
-                                            </button>
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
+                                    <Eye className="size-4" />
+                                </button>
+                            </div>
+                        )}
                     </div>
-                ) : null, [nodeViewMode, filtered, treeRows, checked, selectMode, selectedNodeIds, theme, t, registryVersion, toggleChecked, activateNode, onHoverNode, onPreviewNode, collapsedGroups]);
+                );
+            })}
+        </div>
+    ) : null, [nodeViewMode, filtered, treeRows, listNodes, connections, checked, selectMode, selectedNodeIds, theme, t, registryVersion, toggleChecked, activateNode, onHoverPreview, onPreviewNode, collapsedGroups, nodeSubtitle]);
 
     const handleExport = useCallback(async () => {
         const targets = nodesRef.current.filter((node) => checked.has(node.id));
@@ -341,37 +416,32 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
     }, [checked, exitSelect, message, t]);
 
     return useMemo(() => (
-        <div className="flex h-full flex-col" onMouseLeave={() => onHoverNode(null)}>
-            <div className="flex min-h-12 items-center gap-2 px-3 pt-1">
-                <span className="min-w-0 truncate text-xs font-semibold">{t("canvas.sidePanel.elements")}</span>
-                <span className="min-w-0 flex-1 text-xs opacity-45">{nodes.length}</span>
-                {nodes.length ? <button
-                    type="button"
-                    onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
-                    aria-pressed={selectMode}
-                    className="ml-auto flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10"
-                    style={selectMode ? { background: theme.toolbar.activeBg, color: theme.toolbar.activeText } : { color: theme.node.muted }}
-                >
-                    <ListChecks className="size-4" />
-                    {selectMode ? t("common.cancel") : t("canvas.sidePanel.select")}
-                </button> : null}
-            </div>
-            {nodes.length ? <div className="space-y-2 px-3 pb-3">
-                <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchNodes")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-                <div className="flex items-center gap-2">
-                    <Select className="min-w-0 flex-1" value={typeFilter} onChange={setTypeFilter} aria-label={t("canvas.sidePanel.filterNodes")} options={NODE_FILTER_VALUES.map((value) => ({ value, label: value === "all" ? t("common.all") : t(`canvas.sidePanel.filter.${value}`) }))} />
+        <div className="flex h-full flex-col" onMouseLeave={() => onHoverPreview(null)}>
+            <SidePanelHeader
+                title={t("canvas.sidePanel.elements")}
+                count={nodes.length}
+                action={nodes.length ? (
                     <button
                         type="button"
-                        onClick={() => setNodeViewMode(nodeViewMode === "grid" ? "list" : "grid")}
-                        className="grid size-8 shrink-0 place-items-center rounded-md transition hover:bg-black/5 dark:hover:bg-white/10"
-                        style={{ color: theme.node.muted }}
-                        title={nodeViewMode === "grid" ? t("canvas.sidePanel.viewList") : t("canvas.sidePanel.viewGrid")}
-                        aria-label={nodeViewMode === "grid" ? t("canvas.sidePanel.viewList") : t("canvas.sidePanel.viewGrid")}
+                        onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
+                        aria-pressed={selectMode}
+                        className="ml-auto flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10"
+                        style={selectMode ? { background: theme.toolbar.activeBg, color: theme.toolbar.activeText } : { color: theme.node.muted }}
                     >
-                        {nodeViewMode === "grid" ? <Rows3 className="size-4" /> : <LayoutGrid className="size-4" />}
+                        <ListChecks className="size-4" />
+                        {selectMode ? t("common.cancel") : t("canvas.sidePanel.select")}
                     </button>
+                ) : null}
+            />
+            {nodes.length ? (
+                <div className="space-y-2 px-3 pb-3">
+                    <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchNodes")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+                    <div className="flex items-center gap-2">
+                        <Select className="min-w-0 flex-1" value={typeFilter} onChange={setTypeFilter} aria-label={t("canvas.sidePanel.filterNodes")} options={NODE_FILTER_VALUES.map((value) => ({ value, label: value === "all" ? t("common.all") : t(`canvas.sidePanel.filter.${value}`) }))} />
+                        <ViewModeToggle mode={nodeViewMode} onToggle={() => setNodeViewMode(nodeViewMode === "grid" ? "list" : "grid")} theme={theme} />
+                    </div>
                 </div>
-            </div> : null}
+            ) : null}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
                 {!nodes.length ? (
                     <div className="flex h-full flex-col items-center justify-center px-4 pb-20 text-center">
@@ -406,7 +476,7 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
                 </div>
             ) : null}
         </div>
-    ), [nodes.length, onHoverNode, theme, t, selectMode, exitSelect, keyword, typeFilter, nodeViewMode, setNodeViewMode, filtered.length, nodeItems, toggleAll, allChecked, checked.size, exporting, handleExport]);
+    ), [nodes.length, onHoverPreview, theme, t, selectMode, exitSelect, keyword, typeFilter, nodeViewMode, setNodeViewMode, filtered.length, nodeItems, toggleAll, allChecked, checked.size, exporting, handleExport]);
 });
 
 const NodeThumbnail = memo(function NodeThumbnail({ storageKey, content, title }: { storageKey?: string; content?: string; title: string }) {
@@ -414,6 +484,13 @@ const NodeThumbnail = memo(function NodeThumbnail({ storageKey, content, title }
     useEffect(() => { void ensureImagePreview(storageKey, { cachedOnly: true }); }, [storageKey]);
     const source = previewUrl || (!storageKey ? content : undefined);
     return source ? <img src={source} alt={title} loading="lazy" decoding="async" className="size-full object-cover" /> : <ImageIcon className="size-5 opacity-60" aria-hidden="true" />;
+});
+
+const MaterialNodeThumbnail = memo(function MaterialNodeThumbnail({ node, nodes, connections }: { node: CanvasNodeData; nodes: CanvasNodeData[]; connections: CanvasConnection[] }) {
+    const tint = resolveEffectiveMaterialTint(node, nodes, connections);
+    const previewUrl = useImagePreview(node.metadata?.storageKey);
+    const source = useMaterialPreview(node.metadata?.content || previewUrl, node.metadata?.storageKey, tint?.hex);
+    return source ? <img src={source} alt={node.title} loading="lazy" decoding="async" className="size-full object-cover" /> : <SwatchBook className="size-5 opacity-60" aria-hidden="true" />;
 });
 
 function CheckMark({ checked, theme }: { checked: boolean; theme: CanvasTheme }) {
@@ -425,29 +502,37 @@ function CheckMark({ checked, theme }: { checked: boolean; theme: CanvasTheme })
 }
 
 // ---------------------------------------------------------------------------
-// Assets tab: collapsible type groups, tag filtering, and click-to-insert.
+// Assets tab: collapsible type groups, list/grid views, hover quick preview, and click-to-insert.
 // ---------------------------------------------------------------------------
 
 const ASSET_GROUPS: { kind: AssetKind; icon: typeof Square }[] = [
     { kind: "image", icon: ImageIcon },
     { kind: "video", icon: Video },
     { kind: "text", icon: FileText },
+    { kind: "palette", icon: Palette },
+    { kind: "material", icon: SwatchBook },
 ];
 
-function buildInsertPayload(asset: Asset): InsertAssetPayload {
-    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
-    if (asset.kind === "video") return { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height };
-    return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
-}
-
-const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onInsert: (payload: InsertAssetPayload) => void; theme: CanvasTheme }) {
+const CanvasAssetsTab = memo(function CanvasAssetsTab({
+    onInsert,
+    onHoverPreview,
+    theme,
+}: {
+    onInsert: (payload: InsertAssetPayload) => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
+    theme: CanvasTheme;
+}) {
     const { message } = App.useApp();
     const { t } = useTranslation();
     const assets = useAssetStore((state) => state.assets);
-    const addAsset = useAssetStore((state) => state.addAsset);
-    const removeAsset = useAssetStore((state) => state.removeAsset);
+    const hydrated = useAssetStore((state) => state.hydrated);
+    const assetViewMode = useCanvasSidePanelStore((state) => state.assetViewMode);
+    const setAssetViewMode = useCanvasSidePanelStore((state) => state.setAssetViewMode);
+    const showResult = useAssetMutationFeedback();
+    const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
     const [tagFilter, setTagFilter] = useState<string>("all");
+    const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
     const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
     const [uploading, setUploading] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
@@ -456,61 +541,80 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return assets.filter((asset) => (tagFilter === "all" || (asset.tags || []).includes(tagFilter)) && (!query || [asset.title, ...(asset.tags || [])].join(" ").toLowerCase().includes(query)));
-    }, [assets, keyword, tagFilter]);
+        return assets.filter((asset) => (kindFilter === "all" || asset.kind === kindFilter) && (tagFilter === "all" || (asset.tags || []).includes(tagFilter)) && (!query || assetSearchText(asset).includes(query)));
+    }, [assets, keyword, kindFilter, tagFilter]);
 
     const groups = useMemo(() => ASSET_GROUPS.map((group) => ({ ...group, items: filtered.filter((asset) => asset.kind === group.kind) })).filter((group) => group.items.length > 0), [filtered]);
 
     const handleFiles = async (fileList: FileList | null) => {
         const files = Array.from(fileList || []);
-        if (!files.length) return;
+        if (!files.length || uploading) return;
+        if (getActiveWorkspace()?.role === "viewer") { message.warning(t("assets.readOnly")); return; }
         setUploading(true);
         const hide = message.loading(t("canvas.sidePanel.addingAssets"), 0);
-        let added = 0;
+        const drafts: AssetDraft[] = [];
         try {
             for (const file of files) {
                 if (file.type.startsWith("image/")) {
                     const image = await uploadImage(file);
-                    addAsset({ kind: "image", title: file.name || t("assets.kinds.image"), coverUrl: image.url, tags: [], data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
-                    added += 1;
+                    drafts.push({ kind: "image", title: file.name || t("assets.kinds.image"), coverUrl: image.url, tags: [], data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
                 } else if (file.type.startsWith("video/")) {
                     const media = await uploadMediaFile(file, "video");
-                    addAsset({ kind: "video", title: file.name || t("assets.kinds.video"), coverUrl: "", tags: [], data: { url: media.url, storageKey: media.storageKey, width: media.width || 0, height: media.height || 0, bytes: media.bytes, mimeType: media.mimeType } });
-                    added += 1;
+                    drafts.push({ kind: "video", title: file.name || t("assets.kinds.video"), coverUrl: "", tags: [], data: { url: media.url, storageKey: media.storageKey, width: media.width || 0, height: media.height || 0, bytes: media.bytes, mimeType: media.mimeType } });
                 }
             }
-            if (added) message.success(t("canvas.sidePanel.addedAssets", { count: added }));
-            else message.warning(t("canvas.sidePanel.mediaOnly"));
+            if (!drafts.length) { message.warning(t("canvas.sidePanel.mediaOnly")); return; }
+            const result = await useAssetStore.getState().addAssetsAndSave(drafts);
+            if (showResult(result)) message.success(t("canvas.sidePanel.addedAssets", { count: drafts.length }));
         } catch (error) {
-            console.error(error);
-            message.error(t("canvas.sidePanel.addFailed"));
+            message.error(error instanceof Error ? error.message : t("canvas.sidePanel.addFailed"));
         } finally {
             hide();
             setUploading(false);
-            if (fileInputRef.current) fileInputRef.current.value = "";
         }
     };
 
+    const removeAsset = async (id: string) => {
+        onHoverPreview(null);
+        if (showResult(await useAssetStore.getState().removeAssetAndSave(id))) message.success(t("canvas.sidePanel.assetRemoved"));
+    };
+
+    const insertAsset = useCallback((asset: Asset) => {
+        onHoverPreview(null);
+        onInsert(buildInsertPayload(asset));
+    }, [onHoverPreview, onInsert]);
+
     return (
-        <div className="flex h-full flex-col">
-            <div className="flex min-h-12 items-center gap-2 px-3 pt-1">
-                <span className="text-xs font-semibold">{t("canvas.sidePanel.assets")}</span>
-                <span className="min-w-0 flex-1 text-xs opacity-45">{assets.length}</span>
-                <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="ml-auto flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/10"
-                    style={{ color: theme.node.text }}
-                >
-                    <Plus className="size-4" />
-                    {t("canvas.sidePanel.add")}
-                </button>
-                <input ref={fileInputRef} type="file" accept="image/*,video/*" multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
-            </div>
-            {assets.length ? <div className="px-3 pb-3">
-                <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchAssets")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-            </div> : null}
+        <div className="flex h-full flex-col" onMouseLeave={() => onHoverPreview(null)}>
+            <SidePanelHeader
+                title={t("canvas.sidePanel.assets")}
+                count={assets.length}
+                action={
+                    <>
+                        <button
+                            type="button"
+                            disabled={uploading || readOnly || !hydrated}
+                            title={readOnly ? t("assets.readOnly") : undefined}
+                            onClick={() => fileInputRef.current?.click()}
+                            className="ml-auto flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-medium transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/10"
+                            style={{ color: theme.node.text }}
+                        >
+                            <Plus className="size-4" />
+                            {t("canvas.sidePanel.add")}
+                        </button>
+                        <input ref={fileInputRef} type="file" accept="image/*,video/*" multiple hidden onChange={(e) => { void handleFiles(e.target.files); e.target.value = ""; }} />
+                    </>
+                }
+            />
+            {assets.length ? (
+                <div className="space-y-2 px-3 pb-3">
+                    <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchAssets")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+                    <div className="flex items-center gap-2">
+                        <Select aria-label={t("assets.type")} className="min-w-0 flex-1" value={kindFilter} onChange={setKindFilter} options={[{ value: "all", label: t("common.all") }, ...ASSET_GROUPS.map(({ kind }) => ({ value: kind, label: t(`assets.kinds.${kind}`) }))]} />
+                        <ViewModeToggle mode={assetViewMode} onToggle={() => setAssetViewMode(assetViewMode === "grid" ? "list" : "grid")} theme={theme} />
+                    </div>
+                </div>
+            ) : null}
             {allTags.length ? (
                 <div className="flex flex-wrap gap-1.5 px-3 pb-2">
                     <Tag.CheckableTag checked={tagFilter === "all"} className={cn("prompt-filter-tag", tagFilter === "all" && "is-active")} onChange={() => setTagFilter("all")}>
@@ -527,26 +631,31 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                 {groups.length ? (
                     <div className="space-y-1">
                         {groups.map((group) => {
-                            const isCollapsed = collapsed[group.kind];
+                            const open = !collapsed[group.kind];
                             return (
                                 <div key={group.kind}>
-                                    <button
-                                        type="button"
-                                        onClick={() => setCollapsed((prev) => ({ ...prev, [group.kind]: !prev[group.kind] }))}
-                                        className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100"
-                                    >
-                                        <ChevronRight className={cn("size-3.5 transition-transform", !isCollapsed && "rotate-90")} />
-                                        <group.icon className="size-3.5" />
-                                        <span>{t(`assets.kinds.${group.kind}`)}</span>
-                                        <span className="opacity-50">{group.items.length}</span>
-                                    </button>
-                                    {isCollapsed ? null : (
-                                        <div className="grid grid-cols-2 gap-2 px-1 pb-2 pt-1">
-                                            {group.items.map((asset) => (
-                                                <AssetCard key={asset.id} asset={asset} theme={theme} onInsert={() => onInsert(buildInsertPayload(asset))} onRemove={() => (removeAsset(asset.id), message.success(t("canvas.sidePanel.assetRemoved")))} />
-                                            ))}
-                                        </div>
-                                    )}
+                                    <SidePanelGroupHeader
+                                        icon={group.icon}
+                                        title={t(`assets.kinds.${group.kind}`)}
+                                        count={group.items.length}
+                                        open={open}
+                                        onToggle={() => setCollapsed((prev) => ({ ...prev, [group.kind]: !prev[group.kind] }))}
+                                    />
+                                    {open ? (
+                                        assetViewMode === "grid" ? (
+                                            <div className={cn(GRID_LAYOUT_CLASS, "pb-2 pt-1")}>
+                                                {group.items.map((asset) => (
+                                                    <AssetItem key={asset.id} asset={asset} viewMode="grid" theme={theme} readOnly={readOnly} onInsert={() => insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            <div className="space-y-0.5 pb-1.5 pt-0.5">
+                                                {group.items.map((asset) => (
+                                                    <AssetItem key={asset.id} asset={asset} viewMode="list" theme={theme} readOnly={readOnly} onInsert={() => insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
+                                                ))}
+                                            </div>
+                                        )
+                                    ) : null}
                                 </div>
                             );
                         })}
@@ -555,7 +664,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
                     <div className="flex h-full flex-col items-center justify-center px-4 pb-20 text-center">
                         <ImageIcon className="mb-4 size-7" strokeWidth={1.4} style={{ color: theme.node.faint }} />
                         <p className="text-sm font-medium">{t(assets.length ? "canvas.sidePanel.noMatchingAssets" : "canvas.sidePanel.noAssets")}</p>
-                        {assets.length ? <button type="button" onClick={() => { setKeyword(""); setTagFilter("all"); }} className="mt-2 rounded-md px-2 py-1 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10">{t("canvas.sidePanel.clearFilters")}</button> : null}
+                        {assets.length ? <button type="button" onClick={() => { setKeyword(""); setKindFilter("all"); setTagFilter("all"); }} className="mt-2 rounded-md px-2 py-1 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10">{t("canvas.sidePanel.clearFilters")}</button> : null}
                     </div>
                 )}
             </div>
@@ -563,63 +672,152 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ onInsert, theme }: { onI
     );
 });
 
-function AssetCard({ asset, theme, onInsert, onRemove }: { asset: Asset; theme: CanvasTheme; onInsert: () => void; onRemove: () => void }) {
+function AssetItem({
+    asset,
+    viewMode,
+    theme,
+    readOnly,
+    onInsert,
+    onRemove,
+    onHoverPreview,
+}: {
+    asset: Asset;
+    viewMode: CanvasNodeViewMode;
+    theme: CanvasTheme;
+    readOnly: boolean;
+    onInsert: () => void;
+    onRemove: () => Promise<void>;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
+}) {
     const { t } = useTranslation();
     const [previewOpen, setPreviewOpen] = useState(false);
+    const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
+    const canZoom = Boolean(previewSrc && (asset.kind === "image" || asset.kind === "material"));
+    const subtitle = useMemo(() => {
+        if (asset.kind === "palette") return asset.data.swatches.map((swatch) => swatch.code || swatch.hex).slice(0, 3).join(" · ") || t("assets.kinds.palette");
+        if (asset.kind === "material") {
+            const { category, finish, code, tintColor } = asset.data.material;
+            return [t(`cmf.${category}`), t(`cmf.${finish}`), code || tintColor?.code].filter(Boolean).join(" · ");
+        }
+        return assetSummary(asset) || t(`assets.kinds.${asset.kind}`);
+    }, [asset, t]);
+
+    const openLightbox = () => {
+        onHoverPreview(null);
+        setPreviewOpen(true);
+    };
+
+    if (viewMode === "grid") {
+        const cornerBtnStyle = { background: `color-mix(in srgb, ${theme.toolbar.panel} 88%, transparent)`, borderColor: theme.toolbar.border, color: theme.node.text };
+        const cornerBtnClass = "grid size-6 place-items-center rounded-md border backdrop-blur-xs transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-40";
+        return (
+            <div
+                data-side-panel-preview-item
+                onMouseEnter={() => onHoverPreview({ kind: "asset", asset })}
+                onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
+                className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
+            >
+                <div className="relative aspect-square w-full overflow-hidden rounded-md">
+                    <button type="button" onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${asset.title} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
+                        <AssetCover asset={asset} coverSrc={coverSrc} compact />
+                    </button>
+                    <div className="absolute right-1 top-1 flex items-center gap-1 opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
+                        {canZoom ? (
+                            <button type="button" onClick={openLightbox} className={cornerBtnClass} style={cornerBtnStyle} aria-label={t("canvas.sidePanel.preview")} title={t("canvas.sidePanel.preview")}>
+                                <Eye className="size-3.5" />
+                            </button>
+                        ) : null}
+                        <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
+                            <button type="button" disabled={readOnly} className={cornerBtnClass} style={cornerBtnStyle} title={t(readOnly ? "assets.readOnly" : "canvas.sidePanel.removeAsset")} aria-label={t("canvas.sidePanel.removeAsset")}>
+                                <Trash2 className="size-3.5" />
+                            </button>
+                        </Popconfirm>
+                    </div>
+                </div>
+                <button type="button" onClick={onInsert} title={asset.title} className="mt-1 block truncate text-left text-xs font-medium leading-snug">
+                    {asset.title || t(`assets.kinds.${asset.kind}`)}
+                </button>
+                {previewOpen && canZoom ? <Image src={previewSrc} alt={asset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: setPreviewOpen }} /> : null}
+            </div>
+        );
+    }
+
     return (
-        <div className="group relative aspect-square overflow-hidden rounded-lg border" style={{ borderColor: theme.node.stroke, background: theme.node.panel }}>
-            <AssetCover asset={asset} />
-            {asset.kind === "image" ? (
-                <>
-                    <button
-                        type="button"
-                        onClick={() => setPreviewOpen(true)}
-                        className="absolute right-1 top-1 grid size-8 place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-stone-900 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80"
-                        aria-label={t("canvas.sidePanel.preview")}
-                        title={t("canvas.sidePanel.preview")}
-                    >
+        <div
+            data-side-panel-preview-item
+            onMouseEnter={() => onHoverPreview({ kind: "asset", asset })}
+            onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
+            className="group relative flex items-center rounded-lg transition hover:bg-black/5 dark:hover:bg-white/5"
+        >
+            <button type="button" onClick={onInsert} title={t("canvas.sidePanel.inserted")} className="flex min-w-0 flex-1 items-center gap-3 py-2 pl-2 pr-1 text-left">
+                <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
+                    <AssetCover asset={asset} coverSrc={coverSrc} />
+                </span>
+                <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="block truncate text-sm font-medium leading-snug">{asset.title || t(`assets.kinds.${asset.kind}`)}</span>
+                    <span className="block truncate text-xs leading-snug opacity-50">{subtitle}</span>
+                </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+                {canZoom ? (
+                    <button type="button" onClick={openLightbox} className={ROW_ACTION_CLASS} aria-label={t("canvas.sidePanel.preview")} title={t("canvas.sidePanel.preview")}>
                         <Eye className="size-4" />
                     </button>
-                    {previewOpen ? <Image src={asset.data.dataUrl} alt={asset.title} style={{ display: "none" }} preview={{ visible: true, src: asset.data.dataUrl, onVisibleChange: setPreviewOpen }} /> : null}
-                </>
-            ) : null}
-            <div className="absolute inset-x-0 bottom-0 flex items-center justify-end gap-1 p-1">
+                ) : null}
                 <button
                     type="button"
                     onClick={onInsert}
-                    className="grid size-8 place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-stone-900 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80"
+                    className={ROW_ACTION_CLASS}
+                    style={{ color: theme.toolbar.activeText }}
                     aria-label={t("canvas.sidePanel.inserted")}
+                    title={t("canvas.sidePanel.inserted")}
                 >
                     <Plus className="size-4" />
                 </button>
-                <Popconfirm title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onConfirm={onRemove}>
+                <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
                     <button
                         type="button"
-                        className="grid size-8 place-items-center rounded-full bg-white/90 text-stone-700 shadow-sm backdrop-blur transition hover:bg-white hover:text-red-500 dark:bg-black/60 dark:text-stone-100 dark:hover:bg-black/80 dark:hover:text-red-400"
+                        className={ROW_ACTION_CLASS}
+                        disabled={readOnly}
+                        title={t(readOnly ? "assets.readOnly" : "canvas.sidePanel.removeAsset")}
                         aria-label={t("canvas.sidePanel.removeAsset")}
                     >
                         <Trash2 className="size-4" />
                     </button>
                 </Popconfirm>
             </div>
+            {previewOpen && canZoom ? <Image src={previewSrc} alt={asset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: setPreviewOpen }} /> : null}
         </div>
     );
 }
 
-function AssetCover({ asset }: { asset: Asset }) {
-    if (asset.kind === "text") return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2.5 text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
-    if (asset.kind === "video") {
-        if (asset.coverUrl) return <img src={asset.coverUrl} alt="" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
-        return <video src={`${asset.data.url}#t=0.1`} muted playsInline preload="metadata" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
+function AssetCover({ asset, coverSrc, compact }: { asset: Asset; coverSrc: string; compact?: boolean }) {
+    if (asset.kind === "palette") return <PaletteStrip swatches={asset.data.swatches} className="size-full rounded-md" />;
+    if (asset.kind === "text") {
+        if (compact) return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2 text-left text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
+        return <FileText className="size-5 opacity-60" aria-hidden="true" />;
     }
-    return <img src={asset.coverUrl || asset.data.dataUrl} alt="" className="size-full object-cover transition duration-300 group-hover:scale-[1.04]" />;
+    if (asset.kind === "video") {
+        if (coverSrc) return <img src={coverSrc} alt="" className="size-full object-cover" />;
+        return <video src={`${asset.data.url}#t=0.1`} muted playsInline preload="metadata" className="size-full object-cover" />;
+    }
+    if (coverSrc) return <img src={coverSrc} alt="" className="size-full object-cover" />;
+    return asset.kind === "material" ? <SwatchBook className="size-5 opacity-60" aria-hidden="true" /> : <ImageIcon className="size-5 opacity-60" aria-hidden="true" />;
 }
 
 // ---------------------------------------------------------------------------
-// Prompt library tab: collapsible source groups, lazy loading, and copy or text-node insertion actions.
+// Prompt library tab: collapsible source groups, hover quick preview, and view/insert actions.
 // ---------------------------------------------------------------------------
 
-const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { onInsert: (payload: InsertAssetPayload) => void; theme: CanvasTheme }) {
+const CanvasPromptsTab = memo(function CanvasPromptsTab({
+    onInsert,
+    onHoverPreview,
+    theme,
+}: {
+    onInsert: (payload: InsertAssetPayload) => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
+    theme: CanvasTheme;
+}) {
     const { message } = App.useApp();
     const { t } = useTranslation();
     const sources = usePromptSourceStore((state) => state.sources);
@@ -645,7 +843,8 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { o
     });
     const showWorkspacePrompts = Boolean(workspaceId) && (!workspaceQuery.isSuccess || Boolean(workspaceQuery.data?.length));
     const showGroups = showWorkspacePrompts || enabledSources.length > 0;
-    const tags = collectPromptTags([...(workspaceQuery.data || []), ...sourceQueries.flatMap((query) => query.data || [])]);
+    const loadedPrompts = [...(workspaceQuery.data || []), ...sourceQueries.flatMap((query) => query.data || [])];
+    const tags = collectPromptTags(loadedPrompts);
 
     const copyPrompt = async (prompt: string) => {
         try {
@@ -656,55 +855,75 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({ onInsert, theme }: { o
         }
     };
 
+    const openDetail = useCallback((prompt: Prompt) => {
+        onHoverPreview(null);
+        setDetail(prompt);
+    }, [onHoverPreview]);
+
+    const insertPrompt = useCallback((payload: InsertAssetPayload) => {
+        onHoverPreview(null);
+        onInsert(payload);
+    }, [onHoverPreview, onInsert]);
+
     return (
-        <div className="flex h-full flex-col">
-            {showGroups ? <div className="flex shrink-0 flex-col gap-2 px-3 pb-3 pt-3">
-                <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchPrompts")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-                {tags.length || enabledSources.length || tag ? (
-                    <Select<string>
-                        aria-label={t("prompts.category")}
-                        value={tag}
-                        onChange={setTag}
-                        onOpenChange={setTagPickerOpen}
-                        showSearch={{ optionFilterProp: "label" }}
-                        loading={tagPickerOpen && sourceQueries.some((query) => query.isLoading)}
-                        options={[{ value: "", label: t("canvas.sidePanel.allPromptCategories") }, ...tags.map((name) => ({ value: name, label: name }))]}
-                    />
-                ) : null}
-            </div> : null}
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {showGroups ? <div className="space-y-1">
-                    {showWorkspacePrompts ? (
-                        <PromptSourceGroup
-                            sourceName={t("canvas.sidePanel.workspacePrompts")}
-                            query={workspaceQuery}
-                            keyword={search}
-                            tag={tag}
-                            open={workspaceOpen}
-                            theme={theme}
-                            onToggle={() => setWorkspaceOpen((open) => !open)}
-                            onInsert={onInsert}
-                            onView={setDetail}
+        <div className="flex h-full flex-col" onMouseLeave={() => onHoverPreview(null)}>
+            <SidePanelHeader title={t("canvas.sidePanel.prompts")} count={loadedPrompts.length || undefined} />
+            {showGroups ? (
+                <div className="space-y-2 px-3 pb-3">
+                    <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchPrompts")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+                    {tags.length || enabledSources.length || tag ? (
+                        <Select<string>
+                            aria-label={t("prompts.category")}
+                            className="w-full"
+                            value={tag}
+                            onChange={setTag}
+                            onOpenChange={setTagPickerOpen}
+                            showSearch={{ optionFilterProp: "label" }}
+                            loading={tagPickerOpen && sourceQueries.some((query) => query.isLoading)}
+                            options={[{ value: "", label: t("canvas.sidePanel.allPromptCategories") }, ...tags.map((name) => ({ value: name, label: name }))]}
                         />
                     ) : null}
-                    {enabledSources.map((source, index) => (
-                        <PromptSourceGroup
-                            key={source.id}
-                            sourceName={source.name}
-                            query={sourceQueries[index]}
-                            keyword={search}
-                            tag={tag}
-                            open={!!expanded[source.id]}
-                            theme={theme}
-                            onToggle={() => setExpanded((prev) => ({ ...prev, [source.id]: !prev[source.id] }))}
-                            onInsert={onInsert}
-                            onView={setDetail}
-                        />
-                    ))}
-                </div> : <div className="flex h-full flex-col items-center justify-center px-4 pb-20 text-center">
-                    <BookOpen className="mb-4 size-7" strokeWidth={1.4} style={{ color: theme.node.faint }} />
-                    <p className="text-sm font-medium">{t("canvas.sidePanel.noPrompts")}</p>
-                </div>}
+                </div>
+            ) : null}
+            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+                {showGroups ? (
+                    <div className="space-y-1">
+                        {showWorkspacePrompts ? (
+                            <PromptSourceGroup
+                                sourceName={t("canvas.sidePanel.workspacePrompts")}
+                                query={workspaceQuery}
+                                keyword={search}
+                                tag={tag}
+                                open={workspaceOpen}
+                                theme={theme}
+                                onToggle={() => setWorkspaceOpen((open) => !open)}
+                                onInsert={insertPrompt}
+                                onView={openDetail}
+                                onHoverPreview={onHoverPreview}
+                            />
+                        ) : null}
+                        {enabledSources.map((source, index) => (
+                            <PromptSourceGroup
+                                key={source.id}
+                                sourceName={source.name}
+                                query={sourceQueries[index]}
+                                keyword={search}
+                                tag={tag}
+                                open={!!expanded[source.id]}
+                                theme={theme}
+                                onToggle={() => setExpanded((prev) => ({ ...prev, [source.id]: !prev[source.id] }))}
+                                onInsert={insertPrompt}
+                                onView={openDetail}
+                                onHoverPreview={onHoverPreview}
+                            />
+                        ))}
+                    </div>
+                ) : (
+                    <div className="flex h-full flex-col items-center justify-center px-4 pb-20 text-center">
+                        <BookOpen className="mb-4 size-7" strokeWidth={1.4} style={{ color: theme.node.faint }} />
+                        <p className="text-sm font-medium">{t("canvas.sidePanel.noPrompts")}</p>
+                    </div>
+                )}
             </div>
             <PromptDetailDialog prompt={detail} onClose={() => setDetail(null)} onCopy={(prompt) => void copyPrompt(prompt)} />
         </div>
@@ -721,6 +940,7 @@ function PromptSourceGroup({
     onToggle,
     onInsert,
     onView,
+    onHoverPreview,
 }: {
     sourceName: string;
     query: UseQueryResult<Prompt[]>;
@@ -731,6 +951,7 @@ function PromptSourceGroup({
     onToggle: () => void;
     onInsert: (payload: InsertAssetPayload) => void;
     onView: (prompt: Prompt) => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
 }) {
     const { t } = useTranslation();
     const filtering = Boolean(keyword || tag);
@@ -745,14 +966,9 @@ function PromptSourceGroup({
 
     return (
         <div>
-            <button type="button" onClick={onToggle} aria-expanded={showResults} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10">
-                <ChevronRight className={cn("size-3.5 transition-transform", showResults && "rotate-90")} />
-                <BookOpen className="size-3.5" />
-                <span className="min-w-0 flex-1 truncate">{sourceName}</span>
-                {showResults && query.isSuccess ? <span className="opacity-50">{filtered.length}</span> : null}
-            </button>
+            <SidePanelGroupHeader icon={BookOpen} title={sourceName} count={showResults && query.isSuccess ? filtered.length : undefined} open={showResults} onToggle={onToggle} />
             {showResults ? (
-                <div className="px-1 pb-2 pt-1">
+                <div className="pb-1.5 pt-0.5">
                     {query.isLoading ? (
                         <div className="flex justify-center py-6">
                             <Spin size="small" />
@@ -764,7 +980,7 @@ function PromptSourceGroup({
                     ) : filtered.length ? (
                         <div className="space-y-0.5">
                             {filtered.map((item) => (
-                                <PromptRow key={`${item.sourceId}:${item.id}`} item={item} theme={theme} onInsert={() => insertPrompt(item)} onView={() => onView(item)} />
+                                <PromptRow key={`${item.sourceId}:${item.id}`} item={item} theme={theme} onInsert={() => insertPrompt(item)} onView={() => onView(item)} onHoverPreview={onHoverPreview} />
                             ))}
                         </div>
                     ) : (
@@ -776,29 +992,48 @@ function PromptSourceGroup({
     );
 }
 
-function PromptRow({ item, theme, onInsert, onView }: { item: Prompt; theme: CanvasTheme; onInsert: () => void; onView: () => void }) {
+function PromptRow({
+    item,
+    theme,
+    onInsert,
+    onView,
+    onHoverPreview,
+}: {
+    item: Prompt;
+    theme: CanvasTheme;
+    onInsert: () => void;
+    onView: () => void;
+    onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
+}) {
     const { t } = useTranslation();
     return (
-        <div className="group relative flex items-center gap-2 rounded-lg px-2 py-1 transition hover:bg-black/5 dark:hover:bg-white/5">
-            {item.coverUrl ? (
-                <img src={item.coverUrl} alt="" className="size-9 shrink-0 rounded-md object-cover" loading="lazy" />
-            ) : (
-                <span className="grid size-9 shrink-0 place-items-center rounded-md">
-                    <FileText className="size-4 opacity-50" />
+        <div
+            data-side-panel-preview-item
+            onMouseEnter={() => onHoverPreview({ kind: "prompt", prompt: item })}
+            onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
+            className="group relative flex items-center rounded-lg transition hover:bg-black/5 dark:hover:bg-white/5"
+        >
+            <button type="button" onClick={onView} className="flex min-w-0 flex-1 items-center gap-3 py-2 pl-2 pr-1 text-left">
+                {item.coverUrl ? (
+                    <img src={item.coverUrl} alt="" className="size-10 shrink-0 rounded-md object-cover" loading="lazy" />
+                ) : (
+                    <span className="grid size-10 shrink-0 place-items-center rounded-md">
+                        <FileText className="size-5 opacity-60" />
+                    </span>
+                )}
+                <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="block truncate text-sm font-medium leading-snug">{item.title}</span>
+                    <span className="block truncate text-xs leading-snug opacity-50">{item.prompt}</span>
                 </span>
-            )}
-            <button type="button" onClick={onView} className="min-w-0 flex-1 text-left">
-                <div className="line-clamp-2 break-words text-sm font-medium leading-snug">{item.title}</div>
-                <div className="mt-0.5 truncate text-xs leading-snug" style={{ color: theme.node.muted }}>{item.prompt}</div>
             </button>
-            <div className="flex shrink-0 flex-col items-center gap-0.5">
-                <button type="button" onClick={onView} className="grid h-7 w-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10" aria-label={t("canvas.sidePanel.viewDetails")} title={t("canvas.sidePanel.viewDetails")}>
+            <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+                <button type="button" onClick={onView} className={ROW_ACTION_CLASS} aria-label={t("canvas.sidePanel.viewDetails")} title={t("canvas.sidePanel.viewDetails")}>
                     <Eye className="size-4" />
                 </button>
                 <button
                     type="button"
                     onClick={onInsert}
-                    className="grid h-7 w-8 place-items-center rounded-md opacity-60 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
+                    className={ROW_ACTION_CLASS}
                     style={{ color: theme.toolbar.activeText }}
                     aria-label={t("canvas.sidePanel.inserted")}
                     title={t("canvas.sidePanel.inserted")}

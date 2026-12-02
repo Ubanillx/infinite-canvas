@@ -1,490 +1,248 @@
-import { Copy, Download, FileUp, PencilLine, Plus, Search, Trash2, Upload } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { App, Button, Card, Drawer, Empty, Form, Image, Input, Modal, Pagination, Select, Space, Tag, Typography } from "antd";
+import { App, Button, Drawer, Empty, Image, Input, Modal, Pagination, Select, Spin, Tag } from "antd";
+import { Copy, Download, FileUp, PencilLine, Plus, Search, Trash2 } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { MaterialDetails, PaletteDetails, PaletteStrip } from "@/components/canvas/nodes/palette-material-nodes";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { useMediaDownload } from "@/hooks/use-media-download";
-import { formatBytes, readFileAsDataUrl } from "@/lib/image-utils";
-import { getImagePreviewRevision, subscribeImagePreviews, uploadImage } from "@/services/image-storage";
-import { assetCoverUrl, useAssetStore, type Asset, type AssetKind, type ImageAsset } from "@/stores/use-asset-store";
+import { assetSearchText, assetSummary, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { getActiveWorkspace } from "@/lib/workspace";
+import { assetKinds, useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
+import { AssetEditorModal } from "./components/asset-editor-modal";
 
-type AssetFormValues = {
-    kind: AssetKind;
-    title: string;
-    coverUrl: string;
-    tags: string[];
-    source?: string;
-    note?: string;
-    content?: string;
-};
+const kindOptions = ["all", ...assetKinds] as const;
 
-type ImageDraft = ImageAsset["data"] | null;
-
-const kindOptions = ["all", "text", "image", "video"] as const;
+type AssetActionsProps = { asset: Asset; readOnly: boolean; onEdit: () => void; onDelete: () => void };
 
 export default function AssetsPage() {
     const { message } = App.useApp();
     const { t } = useTranslation();
-    const copyText = useCopyText();
-    const downloadMedia = useMediaDownload();
-    const [form] = Form.useForm<AssetFormValues>();
-    const coverInputRef = useRef<HTMLInputElement>(null);
-    const imageInputRef = useRef<HTMLInputElement>(null);
-    const assetInputRef = useRef<HTMLInputElement>(null);
+    const showResult = useAssetMutationFeedback();
+    const assetInput = useRef<HTMLInputElement>(null);
     const assets = useAssetStore((state) => state.assets);
-    const addAsset = useAssetStore((state) => state.addAsset);
-    const updateAsset = useAssetStore((state) => state.updateAsset);
-    const removeAsset = useAssetStore((state) => state.removeAsset);
+    const hydrated = useAssetStore((state) => state.hydrated);
+    const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
+    const [tagFilter, setTagFilter] = useState<string>();
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(10);
-    const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
-    const [isAssetOpen, setIsAssetOpen] = useState(false);
-    const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
+    const [editor, setEditor] = useState<{ asset: Asset | null } | null>(null);
+    const [previewId, setPreviewId] = useState<string>();
     const [deletingAsset, setDeletingAsset] = useState<Asset | null>(null);
-    const [formKind, setFormKind] = useState<AssetKind>("text");
-    const [imageDraft, setImageDraft] = useState<ImageDraft>(null);
-    const coverUrl = Form.useWatch("coverUrl", form) || "";
-    const title = Form.useWatch("title", form) || "";
-    const tags = Form.useWatch("tags", form) || [];
-    const content = Form.useWatch("content", form) || "";
-    const validAssets = useMemo(() => assets.filter((asset) => asset.kind === "text" || asset.kind === "image" || asset.kind === "video"), [assets]);
+    const [deleting, setDeleting] = useState(false);
+    const [importing, setImporting] = useState(false);
 
-    const filteredAssets = useMemo(() => {
-        const query = keyword.trim().toLowerCase();
-        return validAssets.filter((asset) => {
-            if (kindFilter !== "all" && asset.kind !== kindFilter) return false;
-            if (!query) return true;
-            return assetSearchText(asset).includes(query);
+    const { counts, tags, searchable } = useMemo(() => {
+        const counts = { all: assets.length, text: 0, image: 0, video: 0, material: 0, palette: 0 };
+        const tags = new Set<string>();
+        const searchable = assets.map((asset) => {
+            counts[asset.kind] += 1;
+            asset.tags?.forEach((tag) => tags.add(tag));
+            return { asset, text: assetSearchText(asset) };
         });
-    }, [validAssets, keyword, kindFilter]);
+        return { counts, tags: [...tags].sort(), searchable };
+    }, [assets]);
+    const query = keyword.trim().toLowerCase();
+    const hasFilters = Boolean(query || tagFilter || kindFilter !== "all");
+    const filtered = searchable.filter(({ asset, text }) => (kindFilter === "all" || asset.kind === kindFilter) && (!tagFilter || asset.tags?.includes(tagFilter)) && (!query || text.includes(query)));
+    const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
+    const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+    const previewAsset = assets.find((asset) => asset.id === previewId) ?? (deletingAsset?.id === previewId ? deletingAsset : null);
+    const initialKind = kindFilter === "all" || kindFilter === "video" ? "text" : kindFilter;
+    const readOnlyTitle = readOnly ? t("assets.readOnly") : undefined;
 
-    const visibleAssets = useMemo(() => {
-        const start = (page - 1) * pageSize;
-        return filteredAssets.slice(start, start + pageSize);
-    }, [filteredAssets, page, pageSize]);
-
-    useEffect(() => {
-        const maxPage = Math.max(1, Math.ceil(filteredAssets.length / pageSize));
-        setPage((value) => Math.min(value, maxPage));
-    }, [filteredAssets.length, pageSize]);
-
-    const openCreate = () => {
-        setEditingAsset(null);
-        setImageDraft(null);
-        setFormKind("text");
-        form.setFieldsValue({ kind: "text", title: "", coverUrl: "", tags: [], source: t("assets.manual"), note: "", content: "" });
-        setIsAssetOpen(true);
+    const clearFilters = () => {
+        setKeyword("");
+        setKindFilter("all");
+        setTagFilter(undefined);
+        setPage(1);
     };
 
-    const openEdit = (asset: Asset) => {
-        setEditingAsset(asset);
-        setFormKind(asset.kind);
-        setImageDraft(asset.kind === "image" ? asset.data : null);
-        form.setFieldsValue({
-            kind: asset.kind,
-            title: asset.title,
-            coverUrl: asset.coverUrl,
-            tags: asset.tags || [],
-            source: asset.source,
-            note: asset.note,
-            content: asset.kind === "text" ? asset.data.content : "",
-        });
-        setIsAssetOpen(true);
-    };
-
-    const saveAsset = async () => {
-        const values = await form.validateFields();
-        const base = {
-            title: values.title.trim(),
-            coverUrl: values.coverUrl?.trim() || (values.kind === "image" && imageDraft ? imageDraft.dataUrl : ""),
-            tags: values.tags || [],
-            source: values.source?.trim(),
-            note: values.note?.trim(),
-            metadata: editingAsset?.metadata || { source: "manual" },
-        };
-
-        if (values.kind === "text") {
-            const asset = { ...base, kind: "text" as const, data: { content: (values.content || "").trim() } };
-            editingAsset ? updateAsset(editingAsset.id, asset) : addAsset(asset);
-        } else {
-            if (!imageDraft) {
-                message.error(t("assets.selectImage"));
-                return;
-            }
-            const asset = { ...base, kind: "image" as const, data: imageDraft };
-            editingAsset ? updateAsset(editingAsset.id, asset) : addAsset(asset);
-        }
-
-        message.success(editingAsset ? t("assets.updated") : t("assets.saved"));
-        setIsAssetOpen(false);
-    };
-
-    const readCoverFile = async (file?: File) => {
-        if (!file) return;
-        const dataUrl = await readFileAsDataUrl(file);
-        form.setFieldValue("coverUrl", dataUrl);
-    };
-
-    const readImageFile = async (file?: File) => {
-        if (!file || !file.type.startsWith("image/")) return;
+    const importZip = async (file?: File) => {
+        if (!file || importing) return;
+        if (getActiveWorkspace()?.role === "viewer") { message.warning(t("assets.readOnly")); return; }
+        setImporting(true);
         try {
-            const image = await uploadImage(file);
-            const draft = { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType };
-            setImageDraft(draft);
-            if (!form.getFieldValue("coverUrl")) form.setFieldValue("coverUrl", draft.dataUrl);
-            if (!form.getFieldValue("title")) form.setFieldValue("title", file.name);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : t("common.mediaSaveFailed"));
-        }
-    };
-
-    const copyAssetText = async (asset: Asset) => {
-        if (asset.kind !== "text") return;
-        copyText(asset.data.content, t("assets.textCopied"));
-    };
-
-    const downloadImage = async (asset: Asset) => {
-        if (asset.kind !== "image" && asset.kind !== "video") return;
-        const ext = asset.data.mimeType?.split("/")[1]?.split("+")[0] || (asset.kind === "video" ? "mp4" : "png");
-        await downloadMedia({ url: asset.kind === "video" ? asset.data.url : asset.data.dataUrl || asset.coverUrl, storageKey: asset.data.storageKey, kind: asset.kind }, `${asset.title || "asset"}.${ext}`);
-    };
-
-    const exportAllAssets = async () => {
-        if (!validAssets.length) {
-            message.warning(t("assets.noneToExport"));
-            return;
-        }
-        await exportAssets(validAssets, t("assets.packageName"));
-    };
-
-    const importAssetZip = async (file?: File) => {
-        if (!file) return;
-        try {
-            const importedAssets = await readAssetPackage(file);
-            importedAssets.forEach((asset) => {
-                const payload = { ...asset } as Record<string, unknown>;
-                delete payload.id;
-                delete payload.createdAt;
-                delete payload.updatedAt;
-                addAsset(payload as Parameters<typeof addAsset>[0]);
-            });
-            message.success(t("assets.imported", { count: importedAssets.length }));
+            const imported = await readAssetPackage(file);
+            const result = await useAssetStore.getState().addAssetsAndSave(imported);
+            if (showResult(result) && result.ok) message.success(t("assets.imported", { count: result.count ?? 0 }));
         } catch {
             message.error(t("assets.importFailed"));
         } finally {
-            if (assetInputRef.current) assetInputRef.current.value = "";
+            setImporting(false);
         }
     };
 
-    const confirmDelete = () => {
-        if (!deletingAsset) return;
-        removeAsset(deletingAsset.id);
-        message.success(t("assets.deleted"));
-        setDeletingAsset(null);
+    const exportLibrary = async () => {
+        try { await exportAssets(assets, t("assets.packageName")); }
+        catch { message.error(t("cmf.exportFailed")); }
+    };
+
+    const confirmDelete = async () => {
+        if (!deletingAsset || deleting) return;
+        setDeleting(true);
+        try {
+            if (!showResult(await useAssetStore.getState().removeAssetAndSave(deletingAsset.id))) return;
+            setPreviewId((id) => id === deletingAsset.id ? undefined : id);
+            setDeletingAsset(null);
+            message.success(t("assets.deleted"));
+        } finally {
+            setDeleting(false);
+        }
     };
 
     return (
         <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
             <main className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
-                <div className="flex w-full flex-col gap-6">
-                    <header className="flex flex-wrap items-end justify-between gap-5">
-                        <div><p className="text-xs text-muted-foreground">{t("assets.library")}</p><h1 className="mt-1 text-2xl font-semibold">{t("assets.title")}</h1><p className="mt-1 text-sm text-muted-foreground">{t("assets.description")}</p></div>
-                        <div className="flex max-w-full w-full flex-wrap gap-2 sm:w-auto">
-                            <Button icon={<Download className="size-4" />} onClick={() => void exportAllAssets()}>{t("assets.export")}</Button>
-                            <Button icon={<FileUp className="size-4" />} onClick={() => assetInputRef.current?.click()}>{t("assets.import")}</Button>
-                            <Button type="primary" className="order-first !shadow-none w-full sm:order-none sm:w-auto" icon={<Plus className="size-4" />} onClick={openCreate}>{t("assets.add")}</Button>
+                <div className="flex w-full flex-col gap-5">
+                    <header className="flex flex-wrap items-end justify-between gap-4">
+                        <div>
+                            <h1 className="text-2xl font-semibold">{t("assets.title")}</h1>
+                            <p className="mt-1 text-sm text-muted-foreground">{t("assets.description")}</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                            <Button icon={<FileUp className="size-4" />} loading={importing} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => assetInput.current?.click()}>{t("assets.import")}</Button>
+                            <Button icon={<Download className="size-4" />} disabled={!assets.length} onClick={() => void exportLibrary()}>{t("assets.export")}</Button>
+                            <Button type="primary" icon={<Plus className="size-4" />} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => setEditor({ asset: null })}>{t("assets.add")}</Button>
                         </div>
                     </header>
-                    <div className="flex flex-wrap items-center gap-3 border-b border-border pb-5">
-                        <div className="flex flex-wrap items-center gap-2"><span className="mr-1 text-xs text-muted-foreground">{t("assets.type")}</span>
-                            {kindOptions.map((option) => <button type="button" key={option} aria-pressed={kindFilter === option} className={`rounded-md border px-3 py-1.5 text-sm transition-colors ${kindFilter === option ? "border-border bg-accent text-foreground" : "border-border bg-card text-muted-foreground hover:bg-accent/50"}`} onClick={() => { setPage(1); setKindFilter(option); }}>{option === "all" ? t("common.all") : t(`assets.kinds.${option}`)}</button>)}
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+                        <div role="group" aria-label={t("assets.type")} className="flex flex-wrap items-center gap-2">
+                            {kindOptions.map((kind) => <button type="button" key={kind} aria-pressed={kindFilter === kind}
+                                className={`rounded-md border px-3 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-foreground ${kindFilter === kind ? "border-foreground/20 bg-accent font-medium text-foreground" : "border-border bg-card text-muted-foreground hover:bg-muted/70 hover:text-foreground"}`}
+                                onClick={() => { setPage(1); setKindFilter(kind); }}>
+                                {kind === "all" ? t("common.all") : t(`assets.kinds.${kind}`)} <span className="ml-1 tabular-nums opacity-70">{counts[kind]}</span>
+                            </button>)}
                         </div>
-                        <Input className="app-search-input w-full sm:!ml-auto sm:!w-[min(26rem,100%)]" prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
+                        <div className="flex w-full flex-wrap items-center gap-3 md:w-auto md:flex-nowrap">
+                            <Input className="app-search-input min-w-0 !w-full md:!w-72" aria-label={t("assets.search")} prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
+                            {(tags.length > 0 || tagFilter) && <Select className="w-36 shrink-0" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")} allowClear value={tagFilter} options={tags.map((tag) => ({ label: tag, value: tag }))} onChange={(tag) => { setPage(1); setTagFilter(tag); }} />}
+                            {hasFilters && <Button className="shrink-0" onClick={clearFilters}>{t("assets.clearFilters")}</Button>}
+                        </div>
                     </div>
-                    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
-                        {visibleAssets.map((asset) => (
-                            <AssetCard key={asset.id} asset={asset} onOpen={() => setPreviewAsset(asset)} onEdit={() => openEdit(asset)} onCopy={copyAssetText} onDownload={downloadImage} onDelete={() => setDeletingAsset(asset)} />
-                        ))}
-                    </div>
-
-                    {!visibleAssets.length ? <div className="flex flex-col items-center py-16"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("assets.empty")} className="!my-0" /><Button type="primary" className="!mt-4 !shadow-none" icon={<Plus className="size-4" />} onClick={openCreate}>{t("assets.add")}</Button></div> : null}
-
-                    <div className="flex justify-center pt-2">
-                        <Pagination
-                            current={page}
-                            pageSize={pageSize}
-                            total={filteredAssets.length}
-                            showSizeChanger
-                            pageSizeOptions={[10, 20, 50, 100]}
-                            onChange={(nextPage, nextPageSize) => {
-                                setPage(nextPage);
-                                setPageSize(nextPageSize);
-                            }}
-                        />
-                    </div>
+                    {!hydrated ? <div className="py-16 text-center"><Spin /></div> : visible.length ? (
+                        <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+                            {visible.map(({ asset }) => <AssetCard key={asset.id} asset={asset} readOnly={readOnly} onOpen={() => setPreviewId(asset.id)} onEdit={() => setEditor({ asset })} onDelete={() => setDeletingAsset(asset)} />)}
+                        </div>
+                    ) : (
+                        <Empty className="py-12" image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(assets.length ? "assets.noMatch" : "assets.empty")}>
+                            {assets.length ? <Button onClick={clearFilters}>{t("assets.clearFilters")}</Button> : <div className="flex flex-wrap justify-center gap-2">
+                                <Button type="primary" icon={<Plus className="size-4" />} disabled={readOnly} title={readOnlyTitle} onClick={() => setEditor({ asset: null })}>{t("assets.add")}</Button>
+                                <Button icon={<FileUp className="size-4" />} disabled={readOnly} title={readOnlyTitle} loading={importing} onClick={() => assetInput.current?.click()}>{t("assets.import")}</Button>
+                            </div>}
+                        </Empty>
+                    )}
+                    {assets.length > 10 && filtered.length > 0 && <div className="flex justify-center pt-2">
+                        <Pagination current={currentPage} pageSize={pageSize} total={filtered.length} showSizeChanger pageSizeOptions={[10, 20, 50, 100]} onChange={(nextPage, nextPageSize) => { setPage(nextPage); setPageSize(nextPageSize); }} />
+                    </div>}
                 </div>
             </main>
 
-            <Modal title={editingAsset ? t("assets.edit") : t("assets.add")} open={isAssetOpen} width={980} onCancel={() => setIsAssetOpen(false)} onOk={() => void saveAsset()} okText={t("common.save")} cancelText={t("common.cancel")} destroyOnHidden>
-                <div className="grid gap-6 pt-1 lg:grid-cols-[minmax(0,1fr)_320px]">
-                    <Form form={form} layout="vertical" requiredMark={false} initialValues={{ kind: "text", tags: [] }}>
-                        <Form.Item name="kind" label={t("assets.type")}>
-                            <Select
-                                options={[
-                                    { label: t("assets.kinds.text"), value: "text" },
-                                    { label: t("assets.kinds.image"), value: "image" },
-                                ]}
-                                onChange={(value) => setFormKind(value)}
-                            />
-                        </Form.Item>
-                        <Form.Item name="title" label={t("assets.fields.title")} rules={[{ required: true, message: t("assets.fields.titleRequired") }]}>
-                            <Input size="large" placeholder={t("assets.fields.titlePlaceholder")} />
-                        </Form.Item>
-                        <Form.Item name="coverUrl" label={t("assets.fields.coverUrl")}>
-                            <Space.Compact className="w-full">
-                                <Input placeholder={t("assets.fields.coverPlaceholder")} />
-                                <Button icon={<Upload className="size-3.5" />} onClick={() => coverInputRef.current?.click()}>
-                                    {t("common.upload")}
-                                </Button>
-                            </Space.Compact>
-                        </Form.Item>
-                        <Form.Item name="tags" label={t("assets.fields.tags")}>
-                            <Select mode="tags" tokenSeparators={[",", "，"]} placeholder={t("assets.fields.tagsPlaceholder")} />
-                        </Form.Item>
-                        <div className="grid gap-4 sm:grid-cols-2">
-                            <Form.Item name="source" label={t("assets.fields.source")}>
-                                <Input placeholder={t("assets.fields.sourcePlaceholder")} />
-                            </Form.Item>
-                            <Form.Item name="note" label={t("assets.fields.note")}>
-                                <Input placeholder={t("assets.fields.optional")} />
-                            </Form.Item>
-                        </div>
-                        {formKind === "text" ? (
-                            <Form.Item name="content" label={t("assets.fields.textContent")} rules={[{ required: true, message: t("assets.fields.textRequired") }]}>
-                                <Input.TextArea rows={8} placeholder={t("assets.fields.textPlaceholder")} />
-                            </Form.Item>
-                        ) : (
-                            <Form.Item label={t("assets.fields.imageContent")} required>
-                                <div className="rounded-lg border border-dashed border-border p-4">
-                                    <Button icon={<Upload className="size-4" />} onClick={() => imageInputRef.current?.click()}>
-                                        {t("assets.selectImageFile")}
-                                    </Button>
-                                    {imageDraft ? (
-                                        <Typography.Text type="secondary" className="ml-3 text-xs">
-                                            {imageDraft.width}x{imageDraft.height} · {formatBytes(imageDraft.bytes)}
-                                        </Typography.Text>
-                                    ) : (
-                                        <Typography.Text type="secondary" className="ml-3 text-xs">
-                                            {t("assets.noImageSelected")}
-                                        </Typography.Text>
-                                    )}
-                                </div>
-                            </Form.Item>
-                        )}
-                    </Form>
-                    <div className="rounded-xl border border-border bg-muted/40 p-4">
-                        <Typography.Text strong>{t("assets.preview")}</Typography.Text>
-                        <div className="mt-3 overflow-hidden rounded-lg border border-border bg-background">
-                            {coverUrl || imageDraft?.dataUrl ? (
-                                <img src={coverUrl || imageDraft?.dataUrl} alt="" className="aspect-[4/3] w-full object-cover" />
-                            ) : (
-                                <div className="flex aspect-[4/3] items-center justify-center bg-muted p-5 text-center text-sm text-muted-foreground">{content || t("assets.noCover")}</div>
-                            )}
-                            <div className="p-4">
-                                <Typography.Text strong ellipsis className="block">
-                                    {title || t("assets.untitled")}
-                                </Typography.Text>
-                                <div className="mt-2 flex flex-wrap gap-1.5">
-                                    {tags.length ? (
-                                        tags.map((tag) => (
-                                            <Tag key={tag} className="m-0">
-                                                {tag}
-                                            </Tag>
-                                        ))
-                                    ) : (
-                                        <Tag className="m-0">{t("assets.untagged")}</Tag>
-                                    )}
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                <input
-                    ref={coverInputRef}
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(event) => {
-                        void readCoverFile(event.target.files?.[0]);
-                        event.target.value = "";
-                    }}
-                />
-                <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(event) => {
-                        void readImageFile(event.target.files?.[0]);
-                        event.target.value = "";
-                    }}
-                />
-            </Modal>
-
-            <AssetDrawer asset={previewAsset} onClose={() => setPreviewAsset(null)} onCopy={copyAssetText} onDownload={downloadImage} />
-
-            <input ref={assetInputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importAssetZip(event.target.files?.[0])} />
-
-            <Modal title={t("assets.deleteTitle")} open={Boolean(deletingAsset)} onCancel={() => setDeletingAsset(null)} onOk={confirmDelete} okText={t("common.delete")} okButtonProps={{ danger: true }} cancelText={t("common.cancel")}>
+            <input ref={assetInput} type="file" accept="application/zip,.zip" hidden onChange={(event) => { void importZip(event.target.files?.[0]); event.target.value = ""; }} />
+            <AssetDrawer asset={previewAsset} readOnly={readOnly} onClose={() => setPreviewId(undefined)} onEdit={(asset) => setEditor({ asset })} onDelete={setDeletingAsset} />
+            {editor && <AssetEditorModal asset={editor.asset} initialKind={initialKind} readOnly={readOnly} onClose={() => setEditor(null)} />}
+            <Modal title={t("assets.deleteTitle")} open={Boolean(deletingAsset)} onCancel={() => { if (!deleting) setDeletingAsset(null); }} onOk={confirmDelete}
+                confirmLoading={deleting} okText={t("common.delete")} okButtonProps={{ danger: true, disabled: readOnly }} cancelText={t("common.cancel")}>
                 {t("assets.deleteConfirm", { name: deletingAsset?.title })}
             </Modal>
         </div>
     );
 }
 
-function AssetCard({ asset, onOpen, onEdit, onCopy, onDownload, onDelete }: { asset: Asset; onOpen: () => void; onEdit: () => void; onCopy: (asset: Asset) => void; onDownload: (asset: Asset) => void; onDelete: () => void }) {
+function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: () => void }) {
     const { t } = useTranslation();
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
-    const cover = assetCoverUrl(asset);
-    const summary = asset.kind === "text" ? asset.note?.trim() || "" : assetSummary(asset);
+    const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
+    const summary = asset.kind === "text" && !asset.note?.trim() ? "" : assetSummary(asset);
     return (
-        <Card
-            hoverable
-            className="overflow-hidden !rounded-lg !border-border !shadow-none hover:!shadow-none"
-            styles={{ body: { padding: 0 } }}
-            cover={
-                <button type="button" className="block w-full text-left" onClick={onOpen}>
-                    {cover ? (
-                        <img src={cover} alt={asset.title} className="aspect-[16/9] w-full bg-accent/30 object-contain" />
-                    ) : (
-                        <div className="flex aspect-[16/9] items-center justify-center overflow-hidden bg-accent/40 p-5 text-center text-sm leading-6 text-muted-foreground"><span className="line-clamp-5 break-words">{asset.kind === "text" ? asset.data.content : t("assets.noCover")}</span></div>
-                    )}
-                </button>
-            }
-        >
-            <button type="button" className="block w-full text-left" onClick={onOpen}>
-                <div className="p-4">
-                    <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                            <h2 className="line-clamp-1 text-sm font-semibold text-foreground">{asset.title}</h2>
-                            <Typography.Text type="secondary" className="mt-1 block text-xs">
-                                {asset.source || t("assets.unknownSource")}
-                            </Typography.Text>
-                        </div>
+        <article className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
+            <button type="button" className="flex w-full flex-1 flex-col text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-foreground" onClick={onOpen}>
+                {asset.kind === "palette" ? <PaletteStrip swatches={asset.data.swatches} className="aspect-[4/3] w-full bg-muted" /> : asset.kind === "text" ? (
+                    <span className="flex aspect-[4/3] w-full items-center bg-muted/50 p-4 text-sm leading-6 text-muted-foreground">
+                        <span className="line-clamp-5 whitespace-pre-wrap break-words">{asset.data.content}</span>
+                    </span>
+                ) : coverSrc ? <img src={coverSrc} alt="" loading="lazy" className="aspect-[4/3] w-full bg-muted object-cover" /> : asset.kind === "video" && previewSrc ? (
+                    <video src={`${previewSrc}#t=0.1`} muted playsInline preload="metadata" className="aspect-[4/3] w-full bg-muted object-cover" />
+                ) : <span className="grid aspect-[4/3] w-full place-items-center bg-muted text-sm text-muted-foreground">{t("assets.noCover")}</span>}
+                <div className="w-full space-y-2 p-3">
+                    <div className="flex min-w-0 items-start justify-between gap-2">
+                        <h2 className="line-clamp-2 break-words text-sm font-semibold" title={asset.title}>{asset.title}</h2>
                         <Tag className="m-0 shrink-0 text-[11px]">{t(`assets.kinds.${asset.kind}`)}</Tag>
                     </div>
-                    {summary ? <Typography.Paragraph type="secondary" ellipsis={{ rows: 3 }} className="!mb-0 !mt-2 !text-xs !leading-5">
-                        {summary}
-                    </Typography.Paragraph> : null}
-                    <div className="mt-3 flex flex-wrap gap-1.5">
-                        {(asset.tags || []).slice(0, 3).map((tag) => (
-                            <Tag key={tag} className="m-0 text-[11px]">
-                                {tag}
-                            </Tag>
-                        ))}
-                        {!asset.tags?.length ? <Tag className="m-0 text-[11px]">{t("assets.noTags")}</Tag> : null}
-                    </div>
+                    {(asset.source || summary) && <p className="line-clamp-2 break-words text-xs text-muted-foreground">{[asset.source, summary].filter(Boolean).join(" · ")}</p>}
+                    {asset.kind === "material" && <div className="text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
+                    {Boolean(asset.tags?.length) && <div className="flex flex-wrap gap-1">{asset.tags.slice(0, 3).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate text-[11px]" title={tag}>{tag}</Tag>)}</div>}
                 </div>
             </button>
-            <div className="flex items-center gap-2 px-4 pb-4">
-                <Button type="text" size="small" onClick={onOpen}>
-                    {t("common.view")}
-                </Button>
-                {asset.kind !== "video" ? (
-                    <Button type="text" size="small" icon={<PencilLine className="size-3.5" />} onClick={onEdit}>
-                        {t("common.edit")}
-                    </Button>
-                ) : null}
-                {asset.kind === "text" ? (
-                    <Button type="text" size="small" icon={<Copy className="size-3.5" />} onClick={() => void onCopy(asset)}>
-                        {t("common.copy")}
-                    </Button>
-                ) : null}
-                {asset.kind === "image" || asset.kind === "video" ? (
-                    <Button type="text" size="small" icon={<Download className="size-3.5" />} onClick={() => onDownload(asset)}>
-                        {t("common.download")}
-                    </Button>
-                ) : null}
-                <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>
-                    {t("common.delete")}
-                </Button>
+            <div className="flex flex-wrap items-center gap-1 border-t border-border px-2 py-1.5">
+                <AssetActions asset={asset} {...actions} compact />
             </div>
-        </Card>
+        </article>
     );
 }
 
-function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | null; onClose: () => void; onCopy: (asset: Asset) => void; onDownload: (asset: Asset) => void }) {
+function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: Asset | null; readOnly: boolean; onClose: () => void; onEdit: (asset: Asset) => void; onDelete: (asset: Asset) => void }) {
     const { t } = useTranslation();
-    useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
-    const cover = asset ? asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "") : "";
+    const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
     return (
-        <Drawer title={t("assets.details")} open={Boolean(asset)} size="large" onClose={onClose}>
-            {asset ? (
-                <div className="space-y-5">
-                    {cover ? (
-                        <Image src={assetCoverUrl(asset)} preview={{ src: cover }} alt={asset.title} className="rounded-lg" />
-                    ) : (
-                        <div className="rounded-lg border border-border bg-muted/40 p-5 text-sm leading-6 text-muted-foreground">{asset.kind === "text" ? asset.data.content : t("assets.noCover")}</div>
-                    )}
-                    <div>
-                        <Typography.Title level={4} className="!mb-2">
-                            {asset.title}
-                        </Typography.Title>
-                        <Space size={[4, 4]} wrap>
-                            <Tag>{t(`assets.kinds.${asset.kind}`)}</Tag>
-                            {(asset.tags || []).map((tag) => (
-                                <Tag key={tag}>{tag}</Tag>
-                            ))}
-                        </Space>
+        <Drawer title={t("assets.details")} open={Boolean(asset)} size="large" onClose={onClose}
+            footer={asset && <div className="flex flex-wrap gap-2"><AssetActions asset={asset} readOnly={readOnly} onEdit={() => onEdit(asset)} onDelete={() => onDelete(asset)} /></div>}>
+            {asset && <div className="space-y-4">
+                <div className="space-y-2">
+                    <h2 className="break-words text-lg font-semibold">{asset.title}</h2>
+                    <div className="flex flex-wrap gap-1">
+                        <Tag className="m-0">{t(`assets.kinds.${asset.kind}`)}</Tag>
+                        {(asset.tags || []).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate" title={tag}>{tag}</Tag>)}
                     </div>
-                    <div className="rounded-lg border border-border p-4">
-                        <Typography.Text type="secondary" className="block text-xs">
-                            {t("assets.fields.textContent")}
-                        </Typography.Text>
-                        {asset.kind === "text" ? (
-                            <Typography.Paragraph className="mt-2 whitespace-pre-wrap">{asset.data.content}</Typography.Paragraph>
-                        ) : asset.kind === "video" ? (
-                            <video src={asset.data.url} controls className="mt-2 aspect-video w-full rounded-lg bg-black" />
-                        ) : (
-                            <Typography.Text className="mt-2 block">
-                                {asset.data.width}x{asset.data.height} · {formatBytes(asset.data.bytes)} · {asset.data.mimeType}
-                            </Typography.Text>
-                        )}
-                    </div>
-                    {asset.note ? (
-                        <div>
-                            <Typography.Text type="secondary">{t("assets.fields.note")}</Typography.Text>
-                            <Typography.Paragraph className="mt-1">{asset.note}</Typography.Paragraph>
-                        </div>
-                    ) : null}
-                    <Space>
-                        {asset.kind === "text" ? (
-                            <Button type="primary" icon={<Copy className="size-4" />} onClick={() => onCopy(asset)}>
-                                {t("assets.copyText")}
-                            </Button>
-                        ) : null}
-                        {asset.kind === "image" || asset.kind === "video" ? (
-                            <Button type="primary" icon={<Download className="size-4" />} onClick={() => onDownload(asset)}>
-                                {asset.kind === "video" ? t("assets.downloadVideo") : t("assets.downloadImage")}
-                            </Button>
-                        ) : null}
-                    </Space>
+                    {asset.source && <p className="break-words text-sm text-muted-foreground">{t("assets.fields.source")} · {asset.source}</p>}
                 </div>
-            ) : null}
+                {asset.kind === "palette" ? <>
+                    <PaletteStrip swatches={asset.data.swatches} className="h-20 w-full rounded-lg bg-muted" />
+                    <PaletteDetails palette={asset.data} />
+                </> : asset.kind === "text" ? (
+                    <p className="whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 p-4 text-sm leading-6">{asset.data.content}</p>
+                ) : <>
+                    {asset.kind === "video" && previewSrc ? <video src={previewSrc} poster={coverSrc || undefined} controls preload="metadata" className="max-h-[60dvh] w-full rounded-lg bg-muted object-contain" /> :
+                        previewSrc ? <Image src={previewSrc} preview={{ src: previewSrc }} alt={asset.title} className="max-h-[60dvh] rounded-lg object-contain" /> :
+                        <p className="rounded-lg bg-muted p-4 text-sm text-muted-foreground">{t("assets.noCover")}</p>}
+                    <p className="text-xs tabular-nums text-muted-foreground">{assetSummary(asset)}</p>
+                    {asset.kind === "material" && <div className="space-y-2 rounded-lg border border-border p-3">
+                        <MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} />
+                        {asset.data.material.promptHint && <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">{asset.data.material.promptHint}</p>}
+                    </div>}
+                </>}
+                {asset.note && <div>
+                    <h3 className="text-sm text-muted-foreground">{t("assets.fields.note")}</h3>
+                    <p className="mt-1 whitespace-pre-wrap break-words text-sm">{asset.note}</p>
+                </div>}
+            </div>}
         </Drawer>
     );
 }
 
-function assetSummary(asset: Asset) {
-    if (asset.kind === "text") return asset.data.content;
-    const type = asset.data.mimeType.split("/")[1]?.split(";")[0]?.split("+")[0]?.toUpperCase() || asset.data.mimeType;
-    return `${asset.data.width}×${asset.data.height} · ${formatBytes(asset.data.bytes)} · ${type}`;
-}
-
-function assetSearchText(asset: Asset) {
-    return [asset.title, asset.source || "", asset.note || "", (asset.tags || []).join(" "), asset.kind === "text" ? asset.data.content : asset.data.mimeType].join(" ").toLowerCase();
+function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: AssetActionsProps & { compact?: boolean }) {
+    const { t, i18n } = useTranslation();
+    const copyText = useCopyText();
+    const download = useMediaDownload();
+    const canCopy = asset.kind === "text" || asset.kind === "palette";
+    const copyLabel = asset.kind === "palette" ? "assets.copyPalette" : "assets.copyText";
+    const mediaLabel = asset.kind === "video" ? "assets.downloadVideo" : "assets.downloadImage";
+    const readOnlyTitle = readOnly ? t("assets.readOnly") : undefined;
+    const buttonProps = compact ? { size: "small" as const } : {};
+    const copyOrDownload = () => {
+        if (asset.kind === "text") return copyText(asset.data.content, t("assets.textCopied"));
+        if (asset.kind === "palette") return copyText(formatPaletteCopyText(asset, i18n.language), t("assets.paletteCopied"));
+        const video = asset.kind === "video";
+        const ext = asset.data.mimeType?.split("/")[1]?.split(/[;+]/)[0] || (video ? "mp4" : "png");
+        void download({ url: asset.kind === "video" ? asset.data.url : asset.data.dataUrl || asset.coverUrl, storageKey: asset.data.storageKey, kind: video ? "video" : "image" }, `${asset.title || "asset"}.${ext}`);
+    };
+    return <>
+        <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} icon={<PencilLine className="size-3.5" />} onClick={onEdit}>{t("common.edit")}</Button>
+        <Button {...buttonProps} title={t(canCopy ? copyLabel : mediaLabel)} icon={canCopy ? <Copy className="size-3.5" /> : <Download className="size-3.5" />} onClick={copyOrDownload}>
+            {t(canCopy ? (compact ? "common.copy" : copyLabel) : (compact ? "common.download" : mediaLabel))}
+        </Button>
+        <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>{t("common.delete")}</Button>
+    </>;
 }

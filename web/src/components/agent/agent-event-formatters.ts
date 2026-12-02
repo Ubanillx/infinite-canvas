@@ -363,6 +363,8 @@ export function toolName(name: string) {
 }
 
 const toolTranslationKeys: Record<string, string> = {
+    canvas_create_palette_node: "createPalette",
+    canvas_create_material_node: "createMaterial",
     canvas_apply_ops: "canvasOps", canvas_get_state: "readCanvas", canvas_get_selection: "readSelection", canvas_export_snapshot: "exportSnapshot", canvas_create_node: "createNode", canvas_create_attachment_nodes: "addAttachments", canvas_import_artifact: "importArtifact", canvas_export_image: "exportImage", canvas_create_text_node: "createText", canvas_create_text_nodes: "createTexts", canvas_create_config_node: "createConfig", canvas_create_image_prompt_flow: "createImageFlow", canvas_create_generation_flow: "createGenerationFlow", canvas_generate_text: "generateText", canvas_generate_image: "generateImage", canvas_generate_video: "generateVideo", canvas_generate_audio: "generateAudio", canvas_update_node: "updateNode", canvas_update_node_text: "updateText", canvas_move_nodes: "moveNodes", canvas_resize_node: "resizeNode", canvas_delete_nodes: "deleteNodes", canvas_connect_nodes: "connectNodes", canvas_select_nodes: "selectNodes", canvas_set_viewport: "setViewport", canvas_run_generation: "runGeneration", site_navigate: "openPage",
 };
 
@@ -371,6 +373,7 @@ function siteToolSummary(name: string, result: unknown, input: unknown) {
     if (name === "site_navigate") return tr("openedRoute", { route: routeName(stringText(objectField(input, "path")) || "/") });
     if (name === "canvas_list_projects") return tr("canvasCount", { count: numberField(data, "total") });
     if (name === "prompts_search") return tr("promptCount", { count: numberField(data, "total") });
+    if (name === "color_books_query") return tr("colorMatches", { count: numberField(data, "totalMatches") });
     if (name === "assets_list") return tr("assetCount", { count: numberField(data, "total") });
     if (name === "assets_add") return tr("assetAdded");
     if (name === "generation_get_status") {
@@ -573,7 +576,7 @@ export function promptWithCanvasReferences(text: string, references: CanvasResou
     const task = text || tr("canvasReferenceTask");
     const list = references.map((item, index) => `${index + 1}. mention=${JSON.stringify(`@${item.label}`)}, nodeId=${JSON.stringify(item.nodeId)}, title=${JSON.stringify(item.title)}, type=${item.kind}`).join("\n");
     const imageHint = references.some((item) => item.kind === "image") ? tr("canvasReferenceImageHint") : "";
-    return tr("canvasReferencePrompt", { task, list, imageHint });
+    return [tr("canvasReferencePrompt", { task, list, imageHint }), ...references.flatMap(({ companionText }) => companionText ? [companionText] : [])].join("\n\n");
 }
 
 export function attachmentPayloadBytes(attachments: AgentAttachment[]) {
