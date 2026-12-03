@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
-import { App, Button, Empty, Image, Input, Modal, Pagination, Tag } from "antd";
+import { useMemo, useRef, useState } from "react";
+import { App, Button, Empty, Image, Input, Modal, Pagination, Select, Tag } from "antd";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { assetSearchText, prepareAssetInsertPayload, useAssetVisualPreview, type InsertAssetPayload } from "@/lib/assets/asset-helpers";
+import { assetMatchesTags, assetSearchText, prepareAssetInsertPayload, useAssetVisualPreview, type InsertAssetPayload } from "@/lib/assets/asset-helpers";
 import { assetKinds, useVisibleAssets, type Asset } from "@/stores/use-asset-store";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "./nodes/palette-material-nodes";
@@ -12,22 +12,33 @@ export { buildInsertPayload, type InsertAssetPayload } from "@/lib/assets/asset-
 
 type Props = {
     open: boolean;
-    defaultTab?: string;
     flat?: boolean;
-    onInsert: (payload: InsertAssetPayload) => void;
+    onInsert: (payload: InsertAssetPayload) => void | Promise<void>;
     onClose: () => void;
 };
 
 export function AssetPickerModal({ open, onInsert, onClose, flat = false }: Props) {
     const { t } = useTranslation();
+    const { message } = App.useApp();
+    const [inserting, setInserting] = useState(false);
+    const insertPending = useRef(false);
+    const insert = async (asset: Asset) => {
+        if (insertPending.current) return;
+        insertPending.current = true;
+        setInserting(true);
+        try { await onInsert(await prepareAssetInsertPayload(asset)); }
+        catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
+        finally { insertPending.current = false; setInserting(false); }
+    };
     return (
-        <Modal title={t("canvas.assetPicker.title")} open={open} onCancel={onClose} footer={null} width={flat ? "min(1360px, calc(100vw - 48px))" : 860} centered={flat} destroyOnHidden modalRender={(modal) => <div data-canvas-shortcuts-ignore data-canvas-no-zoom>{modal}</div>} classNames={flat ? { root: "image-workbench-overlay", body: "[&_button]:!shadow-none" } : undefined} styles={{ body: { padding: flat ? 0 : "0 24px 24px", height: flat ? "min(76dvh, 900px)" : "min(70dvh, 680px)" }, ...(flat ? { container: { boxShadow: "none", border: "1px solid var(--border)" } } : {}) }}>
-            <MyAssetsTab onInsert={onInsert} flat={flat} />
+        <Modal title={t("canvas.assetPicker.title")} open={open} onCancel={() => { if (!insertPending.current) onClose(); }} footer={null} width={flat ? "min(1360px, calc(100vw - 48px))" : 860} centered={flat} destroyOnHidden modalRender={(modal) => <div data-canvas-shortcuts-ignore data-canvas-no-zoom>{modal}</div>} classNames={flat ? { root: "image-workbench-overlay", body: "[&_button]:!shadow-none" } : undefined} styles={{ body: { padding: flat ? 0 : "0 24px 24px", height: flat ? "min(76dvh, 900px)" : "min(70dvh, 680px)" }, ...(flat ? { container: { boxShadow: "none", border: "1px solid var(--border)" } } : {}) }}>
+            <MyAssetsTab onInsert={insert} inserting={inserting} flat={flat} />
         </Modal>
     );
 }
 
 const PAGE_SIZE = 8;
+const kindOptions = ["all", ...assetKinds] as const;
 
 function PickerCard({ asset, onPreview, onInsert, disabled }: { asset: Asset; onPreview: () => void; onInsert: () => void; disabled: boolean }) {
     const { t } = useTranslation();
@@ -48,63 +59,59 @@ function PickerCard({ asset, onPreview, onInsert, disabled }: { asset: Asset; on
                 {asset.kind === "material" && <div className="px-2.5 pb-2.5 text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
             </button>
             <div className="border-t border-border p-2">
-                <button type="button" disabled={disabled} onClick={onInsert} className="h-8 w-full rounded-md border border-border bg-card text-xs font-medium text-foreground transition hover:bg-muted focus-visible:bg-muted focus-visible:outline-none disabled:opacity-50">{t("canvas.assetPicker.insert")}</button>
+                <button type="button" disabled={disabled} onClick={onInsert} className="h-8 w-full rounded-md text-xs font-medium text-foreground transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">{t("canvas.assetPicker.insert")}</button>
             </div>
         </div>
     );
 }
 
-function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayload) => void; flat: boolean }) {
+function MyAssetsTab({ onInsert, inserting, flat }: { onInsert: (asset: Asset) => Promise<void>; inserting: boolean; flat: boolean }) {
     const { t } = useTranslation();
-    const { message } = App.useApp();
     const assets = useVisibleAssets();
-    const [inserting, setInserting] = useState(false);
     const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
-    const [kindFilter, setKindFilter] = useState("all");
+    const [kindFilter, setKindFilter] = useState<(typeof kindOptions)[number]>("all");
+    const [tagFilter, setTagFilter] = useState<string[]>([]);
     const [page, setPage] = useState(1);
     const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
-    const kindOptions = ["all", ...(flat ? ["text", "image"] : assetKinds)];
-
-    const insert = async (asset: Asset) => {
-        if (inserting) return;
-        setInserting(true);
-        try { onInsert(await prepareAssetInsertPayload(asset)); }
-        catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
-        finally { setInserting(false); }
-    };
+    const tags = useMemo(() => [...new Set([...assets.flatMap((asset) => asset.tags || []), ...tagFilter])].sort(), [assets, tagFilter]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
         return assets
-            .filter((a) => !flat || (a.kind !== "palette" && a.kind !== "material"))
-            .filter((a) => kindFilter === "all" || a.kind === kindFilter)
+            .filter((a) => (kindFilter === "all" || a.kind === kindFilter) && assetMatchesTags(a, tagFilter))
             .filter((a) => !query || assetSearchText(a).includes(query));
-    }, [assets, keyword, kindFilter, flat]);
+    }, [assets, keyword, kindFilter, tagFilter]);
 
     const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)));
     const visible = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
-    const hasFilters = Boolean(keyword.trim() || kindFilter !== "all");
+    const hasFilters = Boolean(keyword.trim() || kindFilter !== "all" || tagFilter.length);
 
     const imageAsset = previewAsset?.kind === "image" || previewAsset?.kind === "material" ? previewAsset : null;
     const { previewSrc } = useAssetVisualPreview(previewAsset);
 
     return (
         <div className="flex h-full min-h-0 flex-col gap-4">
-            <div className="flex flex-col items-stretch gap-3">
-                <Input
-                    className="app-search-input !h-10 !w-full !rounded-lg"
-                    size="large"
-                    prefix={<Search className="size-4 text-muted-foreground" />}
-                    placeholder={t("canvas.assetPicker.search")}
-                    aria-label={t("canvas.assetPicker.search")}
-                    value={keyword}
-                    allowClear
-                    onChange={(e) => {
-                        setPage(1);
-                        setKeyword(e.target.value);
-                    }}
-                />
+            <div className="flex shrink-0 flex-col items-stretch gap-3">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <Input
+                        className="app-search-input !h-10 min-w-0 flex-1 !rounded-lg"
+                        size="large"
+                        prefix={<Search className="size-4 text-muted-foreground" />}
+                        placeholder={t("canvas.assetPicker.search")}
+                        aria-label={t("canvas.assetPicker.search")}
+                        value={keyword}
+                        allowClear
+                        onChange={(e) => {
+                            setPage(1);
+                            setKeyword(e.target.value);
+                        }}
+                    />
+                    <Select<string[]> mode="multiple" maxTagCount="responsive" showSearch={{ optionFilterProp: "label" }} allowClear
+                        className="w-full min-w-0 sm:w-60" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")}
+                        value={tagFilter} options={tags.map((tag) => ({ label: tag, value: tag }))}
+                        onChange={(next) => { setPage(1); setTagFilter(next); }} />
+                </div>
                 <div role="group" aria-label={t("assets.type")} className="flex flex-wrap gap-1.5">
                     {kindOptions.map((option) => (
                         <button
@@ -127,12 +134,12 @@ function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayloa
                 {visible.length ? (
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                         {visible.map((asset) => (
-                            <PickerCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} disabled={inserting || readOnly} onPreview={() => setPreviewAsset(asset)} onInsert={() => void insert(asset)} />
+                            <PickerCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} disabled={inserting || readOnly} onPreview={() => setPreviewAsset(asset)} onInsert={() => void onInsert(asset)} />
                         ))}
                     </div>
                 ) : (
                     <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(hasFilters ? "assets.noMatch" : "canvas.assetPicker.empty")} className="py-8">
-                        {hasFilters && <Button onClick={() => { setKeyword(""); setKindFilter("all"); setPage(1); }}>{t("assets.clearFilters")}</Button>}
+                        {hasFilters && <Button onClick={() => { setKeyword(""); setKindFilter("all"); setTagFilter([]); setPage(1); }}>{t("assets.clearFilters")}</Button>}
                     </Empty>
                 )}
             </div>

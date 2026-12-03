@@ -6,11 +6,16 @@ import { useMaterialPreview } from "@/components/canvas/nodes/palette-material-n
 import { useImagePreview } from "@/hooks/use-image-preview";
 import enUS from "@/i18n/locales/en-US";
 import zhCN from "@/i18n/locales/zh-CN";
-import { paletteRatios } from "@/lib/color/swatch-render";
+import { formatCmfCompositionDirective, formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
+import { paletteRatios, renderPaletteReferenceImage, tintMaterialImage } from "@/lib/color/swatch-render";
 import { formatBytes } from "@/lib/image-utils";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { copySharedAssetMedia } from "@/services/api/assets";
+import { remoteMediaUrl } from "@/services/api/remote-media";
+import { getImageBlob, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { resolvedMediaUrl } from "@/services/workspace-media";
 import { assetCoverUrl, isOwnAsset, type Asset, type AssetDraft, type AssetMutationResult, type MaterialAsset, type PaletteAsset } from "@/stores/use-asset-store";
+import type { GenerationTaskReference } from "@/types/generation-task";
 
 export type InsertAssetPayload = { kind: "text"; content: string; title: string } | { kind: "image"; dataUrl: string; title: string; storageKey?: string }
     | Pick<PaletteAsset, "kind" | "title" | "data"> | (Pick<MaterialAsset, "kind" | "title" | "data"> & { assetId?: string });
@@ -34,6 +39,60 @@ export async function prepareAssetForWorkspace(asset: Asset): Promise<Asset> {
 
 export async function prepareAssetInsertPayload(asset: Asset) {
     return buildInsertPayload(await prepareAssetForWorkspace(asset));
+}
+
+type WorkbenchAssetInsertion = { text: string } | {
+    reference: GenerationTaskReference & { kind: "image"; url: string; name: string; mimeType: string };
+    promptBlock?: (label: string) => string;
+};
+
+export async function prepareWorkbenchAssetInsertion(payload: InsertAssetPayload, workspaceId: string): Promise<WorkbenchAssetInsertion> {
+    const assertWorkspace = () => {
+        const workspace = getActiveWorkspace();
+        if (!workspaceId || workspace?.id !== workspaceId) throw new Error("工作区已切换，请在当前工作区重新选择素材");
+        if (workspace.role === "viewer") throw new Error("当前工作区为只读，不能插入素材");
+    };
+    assertWorkspace();
+    if (payload.kind === "text") return { text: payload.content };
+
+    const uploadReference = async (source: string) => {
+        assertWorkspace();
+        const { url, storageKey, mimeType, width, height } = await uploadImage(source, { workspaceId });
+        assertWorkspace();
+        if (!storageKey || !url || !mimeType.startsWith("image/")) throw new Error("参考图保存失败");
+        return { kind: "image" as const, name: payload.title, url, storageKey, mimeType, width, height };
+    };
+    if (payload.kind === "palette") return {
+        reference: await uploadReference(renderPaletteReferenceImage(payload.data.swatches)),
+        promptBlock: (label: string) => formatPalettePromptBlock(label, payload.title, payload.data),
+    };
+
+    const media = payload.kind === "material" ? payload.data : payload;
+    const storageKey = media.storageKey;
+    const blob = storageKey ? await getImageBlob(storageKey) : null;
+    assertWorkspace();
+    const url = blob?.type.startsWith("image/") ? await resolveImageUrl(storageKey) : "";
+    assertWorkspace();
+    const source = url || resolvedMediaUrl(media.dataUrl, storageKey);
+    if (!source) throw new Error("素材图片无法读取，请重新选择");
+
+    const material = payload.kind === "material" ? payload.data.material : undefined;
+    const tint = material?.dyeable ? material.tintColor : undefined;
+    const reference = tint?.hex
+        ? await uploadReference(await tintMaterialImage(remoteMediaUrl(source), tint.hex))
+        : url && storageKey && blob
+            ? { kind: "image" as const, name: payload.title, url, storageKey, mimeType: blob.type }
+            : await uploadReference(source);
+    return { reference, promptBlock: material ? (label: string) => formatMaterialPromptBlock(label, payload.title, material, tint) : undefined };
+}
+
+export function appendWorkbenchAssetPrompt(prompt: string, text: string, includeCompositionDirective = false) {
+    const directive = includeCompositionDirective ? formatCmfCompositionDirective() : "";
+    const existing = prompt.trimEnd();
+    const body = directive && (existing === directive || existing.endsWith(`\n\n${directive}`))
+        ? existing.slice(0, -directive.length).trimEnd() : existing;
+    const combined = [body, text.trim()].filter((part) => part.trim()).join("\n\n");
+    return directive && !combined.includes(directive) ? `${combined}\n\n${directive}`.trimStart() : combined;
 }
 
 export async function copyAssetToWorkspace(asset: Asset): Promise<AssetDraft> {

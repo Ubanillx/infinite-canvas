@@ -5,6 +5,12 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Workbench asset picker
+
+- In Image Studio, Video Studio, and the Create composer, switch among All, Text, Image, Material and Palette. Combine keyword and tag filters, change the asset type, then clear the filters. Check all four previews, including a tinted texture, in light and dark themes at a narrow viewport width. Verify that Video Studio's prompt toolbar wraps with its asset picker, settings, and generation controls still clickable.
+- Insert an existing image, an untinted texture, a tinted texture and a palette. Check that the existing media keys are reused and generated references are saved with new keys. Verify that each material or palette adds a matching image label and prompt block, with a single photo composition directive in Image Studio. At the video workbench's nine-image limit, check that an additional asset leaves both the references and prompt unchanged.
+- Isolated Chromium covered all three workbenches, four picker previews, both themes at 390×844, and the video image limit. With the generation worker disabled, Image Studio submitted two retrievable PNG references to a durable task. A fixture browser model script received both image data URLs and the CMF constraints. Live provider behavior and propagation from the Create composer to generation confirmation cards remain pending.
+
 ## Multi-tag intersection filtering
 
 - In My Assets and the canvas Assets sidebar, search for a tag beyond the first 20 options, select multiple tags, and verify that only items containing every selected tag are shown. Change scope or asset type, then remove individual tags or clear the filters. Check the controls at narrow viewport widths.

@@ -10,6 +10,7 @@ import { workspaceStoreName } from "@/lib/workspace";
 import { ReferenceOrderButtons } from "@/components/workbench/reference-order-buttons";
 import { moveListItem } from "@/lib/utils";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
+import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
 import { ModelPicker } from "@/components/model-picker";
 import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { VideoSettingsPanel, normalizeVideoResolutionValue, normalizeVideoSizeValue, videoModeLabel, videoSecondsLabel, videoSizeLabel } from "@/components/video-settings-panel";
@@ -97,8 +98,10 @@ export default function VideoPage() {
     const updateConfig = useConfigStore((state) => state.updateConfig);
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const [prompt, setPrompt] = useState("");
-    const [references, setReferences] = useState<ReferenceImage[]>([]);
+    const [{ prompt, references, assetLimitReached }, setDraft] = useState({ prompt: "", references: [] as ReferenceImage[], assetLimitReached: false });
+    const setPrompt = (prompt: string) => setDraft((draft) => ({ ...draft, prompt }));
+    const setReferences = (next: ReferenceImage[] | ((value: ReferenceImage[]) => ReferenceImage[])) =>
+        setDraft((draft) => ({ ...draft, references: typeof next === "function" ? next(draft.references) : next }));
     const [videoReferences, setVideoReferences] = useState<ReferenceVideo[]>([]);
     const [audioReferences, setAudioReferences] = useState<ReferenceAudio[]>([]);
     const [results, setResults] = useState<GenerationResult[]>([]);
@@ -131,6 +134,12 @@ export default function VideoPage() {
     const model = effectiveConfig.videoModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim());
     const configSummary = `${modelOptionLabel(effectiveConfig, model)} · ${normalizeResolution(effectiveConfig.vquality)}p · ${videoSizeLabel(effectiveConfig.size)} · ${videoSecondsLabel(effectiveConfig.videoSeconds)} · ${videoModeLabel(effectiveConfig.videoMode)}`;
+
+    useEffect(() => {
+        if (!assetLimitReached) return;
+        message.warning(t("videoWorkbench.imageReferenceLimit", { count: SEEDANCE_REFERENCE_LIMITS.images }));
+        setDraft((draft) => ({ ...draft, assetLimitReached: false }));
+    }, [assetLimitReached, message, t]);
 
     useEffect(() => {
         if (!running || !startedAt) return;
@@ -350,13 +359,27 @@ export default function VideoPage() {
     };
 
     const insertPickedAsset = async (payload: InsertAssetPayload) => {
-        if (payload.kind === "text") {
-            setPrompt(payload.content);
-        } else if (payload.kind === "image") {
-            const stored = await uploadImage(payload.dataUrl);
-            setReferences((value) => [...value, { id: nanoid(), name: payload.title, type: stored.mimeType, dataUrl: stored.url, storageKey: stored.storageKey }].slice(0, SEEDANCE_REFERENCE_LIMITS.images));
+        if (payload.kind !== "text" && references.length >= SEEDANCE_REFERENCE_LIMITS.images) {
+            message.warning(t("videoWorkbench.imageReferenceLimit", { count: SEEDANCE_REFERENCE_LIMITS.images }));
+            return;
         }
-        setAssetPickerOpen(false);
+        try {
+            const result = await prepareWorkbenchAssetInsertion(payload, pageWorkspaceIdRef.current || "");
+            if (!pageWorkspaceIsCurrent()) throw new Error("工作区已切换，请刷新工作台后再操作");
+            if ("text" in result) setPrompt(result.text);
+            else {
+                const { reference, promptBlock } = result;
+                const image = { id: nanoid(), name: reference.name, type: reference.mimeType, dataUrl: reference.url, storageKey: reference.storageKey };
+                setDraft((draft) => draft.references.length >= SEEDANCE_REFERENCE_LIMITS.images ? { ...draft, assetLimitReached: true } : {
+                    ...draft,
+                    references: [...draft.references, image],
+                    prompt: promptBlock ? appendWorkbenchAssetPrompt(draft.prompt, promptBlock(seedanceReferenceLabel("image", draft.references.length))) : draft.prompt,
+                });
+            }
+            setAssetPickerOpen(false);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("assets.addFailed"));
+        }
     };
 
     const createSession = () => {
@@ -586,7 +609,7 @@ export default function VideoPage() {
                     <div className="flex h-full min-h-[128px] w-full flex-col">
                         <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
                             <div className="flex min-w-0 items-center gap-3"><label htmlFor="video-prompt" className="text-sm font-semibold">{t("videoWorkbench.describe")}</label><div className="flex items-center gap-1 border-l border-border pl-2"><Tooltip title={t("workbench.viewPrompts")}><Button type="text" className="!size-8 !rounded-md !text-muted-foreground hover:!bg-muted/50 hover:!text-foreground" icon={<BookOpen className="size-4" />} aria-label={t("workbench.viewPrompts")} onClick={() => setPromptDialogOpen(true)} /></Tooltip><Tooltip title={t("workbench.viewAssets")}><Button type="text" className="!size-8 !rounded-md !text-muted-foreground hover:!bg-muted/50 hover:!text-foreground" icon={<FolderPlus className="size-4" />} aria-label={t("workbench.viewAssets")} onClick={() => setAssetPickerOpen(true)} /></Tooltip></div></div>
-                            <div className="flex min-w-0 flex-1 items-center justify-end gap-2"><span className="mr-1 hidden min-w-0 max-w-80 flex-1 truncate text-xs text-muted-foreground sm:block">{configSummary}</span><Button type="text" aria-pressed={settingsOpen} className={`!h-9 !shrink-0 !gap-2 !rounded-lg !px-3 !text-sm !text-muted-foreground hover:!bg-muted/50 hover:!text-foreground ${settingsOpen ? "!bg-muted/50" : ""}`} icon={<SlidersHorizontal className="size-4" />} onClick={() => { setLogsOpen(false); setSettingsOpen(true); }}>{t("workbench.settings")}</Button><Button type="primary" className="!h-9 !min-w-28 !shrink-0 !gap-2 !rounded-lg !px-4 !text-sm !font-medium disabled:!border-transparent disabled:!bg-muted/60 disabled:!text-muted-foreground/50" icon={<Sparkles className="size-4" />} loading={running} disabled={!canGenerate || running} onClick={() => void generate()}>{t("workbench.generate")}</Button></div>
+                            <div className="flex items-center justify-end gap-2 sm:min-w-0 sm:flex-1"><span className="mr-1 hidden min-w-0 max-w-80 flex-1 truncate text-xs text-muted-foreground sm:block">{configSummary}</span><Button type="text" aria-pressed={settingsOpen} className={`!h-9 !shrink-0 !gap-2 !rounded-lg !px-3 !text-sm !text-muted-foreground hover:!bg-muted/50 hover:!text-foreground ${settingsOpen ? "!bg-muted/50" : ""}`} icon={<SlidersHorizontal className="size-4" />} onClick={() => { setLogsOpen(false); setSettingsOpen(true); }}>{t("workbench.settings")}</Button><Button type="primary" className="!h-9 !min-w-28 !shrink-0 !gap-2 !rounded-lg !px-4 !text-sm !font-medium disabled:!border-transparent disabled:!bg-muted/60 disabled:!text-muted-foreground/50" icon={<Sparkles className="size-4" />} loading={running} disabled={!canGenerate || running} onClick={() => void generate()}>{t("workbench.generate")}</Button></div>
                         </div>
                         <Input.TextArea id="video-prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={4} placeholder={t("videoWorkbench.promptPlaceholder")} className="app-prompt-input !min-h-[96px] !flex-1" />
                     </div>
@@ -595,7 +618,7 @@ export default function VideoPage() {
                 <Drawer title={t("workbench.logs")} extra={<span className="text-sm text-muted-foreground">{logs.length}</span>} placement="right" size="min(420px, 100vw)" mask={false} open={logsOpen} onClose={() => setLogsOpen(false)} classNames={{ body: "thin-scrollbar [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}><LogPanel logs={logs} selectedLogIds={selectedLogIds} activeLogId={previewLog?.id} onSelectedLogIdsChange={setSelectedLogIds} onCreateSession={createSession} onDeleteSelected={() => setDeleteConfirmOpen(true)} onPreviewLog={previewGenerationLog} /></Drawer>
                 <Drawer title={t("videoWorkbench.generationSettings")} placement="right" size="min(420px, 100vw)" mask={false} open={settingsOpen} onClose={() => setSettingsOpen(false)} classNames={{ body: "thin-scrollbar [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}><GenerationSettings config={effectiveConfig} model={model} updateConfig={updateConfig} openConfigDialog={openConfigDialog} onClose={() => setSettingsOpen(false)} /></Drawer>
                 <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} flat />
-                <AssetPickerModal open={assetPickerOpen} defaultTab="my-assets" onInsert={(payload) => void insertPickedAsset(payload)} onClose={() => setAssetPickerOpen(false)} flat />
+                <AssetPickerModal open={assetPickerOpen} onInsert={insertPickedAsset} onClose={() => setAssetPickerOpen(false)} flat />
                 <Modal title={t("workbench.deleteLogs")} open={deleteConfirmOpen} onCancel={() => setDeleteConfirmOpen(false)} onOk={deleteSelectedLogs} okText={t("common.delete")} okButtonProps={{ danger: true }} cancelText={t("common.cancel")} classNames={{ footer: "[&_.ant-btn]:!shadow-none" }} styles={{ container: { boxShadow: "none", border: "1px solid var(--border)" } }}>{t("workbench.deleteLogsConfirm", { count: selectedLogIds.length })}</Modal>
             </div>
         </ConfigProvider>

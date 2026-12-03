@@ -12,6 +12,7 @@ import { ImageSettingsPanel, imageQualityLabel, imageSizeLabel } from "@/compone
 import { ModelPicker } from "@/components/model-picker";
 import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
+import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { modelOptionLabel, resolveModelScript, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
@@ -97,8 +98,10 @@ export default function ImagePage() {
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const addAsset = useAssetStore((state) => state.addAsset);
-    const [prompt, setPrompt] = useState("");
-    const [references, setReferences] = useState<ReferenceImage[]>([]);
+    const [{ prompt, references }, setDraft] = useState({ prompt: "", references: [] as ReferenceImage[] });
+    const setPrompt = (prompt: string) => setDraft((draft) => ({ ...draft, prompt }));
+    const setReferences = (next: ReferenceImage[] | ((value: ReferenceImage[]) => ReferenceImage[])) =>
+        setDraft((draft) => ({ ...draft, references: typeof next === "function" ? next(draft.references) : next }));
     const [results, setResults] = useState<GenerationResult[]>([]);
     const [legacyHistory, setLegacyHistory] = useState(initialHistory);
     const [taskHistory, setTaskHistory] = useState(initialHistory);
@@ -358,15 +361,22 @@ export default function ImagePage() {
     };
 
     const insertPickedAsset = async (payload: InsertAssetPayload) => {
-        if (payload.kind === "text") {
-            setPrompt(payload.content);
-        } else if (payload.kind === "image") {
-            const stored = await uploadImage(payload.dataUrl);
-            setReferences((value) => [...value, { id: nanoid(), name: payload.title, type: stored.mimeType, dataUrl: stored.url, storageKey: stored.storageKey }]);
-        } else {
-            message.warning(t("imageWorkbench.unsupportedAsset"));
+        try {
+            const result = await prepareWorkbenchAssetInsertion(payload, pageWorkspaceIdRef.current || "");
+            if (!pageWorkspaceIsCurrent()) throw new Error("工作区已切换，请刷新工作台后再操作");
+            if ("text" in result) setPrompt(result.text);
+            else {
+                const { reference, promptBlock } = result;
+                const image = { id: nanoid(), name: reference.name, type: reference.mimeType, dataUrl: reference.url, storageKey: reference.storageKey };
+                setDraft((draft) => ({
+                    references: [...draft.references, image],
+                    prompt: promptBlock ? appendWorkbenchAssetPrompt(draft.prompt, promptBlock(imageReferenceLabel(draft.references.length)), true) : draft.prompt,
+                }));
+            }
+            setAssetPickerOpen(false);
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("assets.addFailed"));
         }
-        setAssetPickerOpen(false);
     };
 
     const createSession = () => {
@@ -703,7 +713,7 @@ export default function ImagePage() {
                     <GenerationSettings config={effectiveConfig} model={model} updateConfig={updateConfig} openConfigDialog={openConfigDialog} onClose={() => setSettingsOpen(false)} />
                 </Drawer>
                 <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} flat />
-                <AssetPickerModal open={assetPickerOpen} defaultTab="my-assets" onInsert={(payload) => void insertPickedAsset(payload)} onClose={() => setAssetPickerOpen(false)} flat />
+                <AssetPickerModal open={assetPickerOpen} onInsert={insertPickedAsset} onClose={() => setAssetPickerOpen(false)} flat />
                 <Modal title={t("workbench.deleteLogs")} open={deleteConfirmOpen} onCancel={() => setDeleteConfirmOpen(false)} onOk={deleteSelectedLogs} okText={t("common.delete")} okButtonProps={{ danger: true }} cancelText={t("common.cancel")} classNames={{ footer: "[&_.ant-btn]:!shadow-none" }} styles={{ container: { boxShadow: "none", border: "1px solid var(--border)" } }}>
                     {t("workbench.deleteLogsConfirm", { count: selectedLogIds.length })}
                 </Modal>

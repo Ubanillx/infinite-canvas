@@ -2,15 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { App, Button, Drawer, Dropdown, Grid, Input, Modal, Tooltip } from "antd";
 import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, Download, Ellipsis, FolderPlus, History, ImageIcon, ImagePlus, MessageSquarePlus, PanelRight, Paperclip, Pencil, SlidersHorizontal, Sparkles, Square, Trash2, Video, X } from "lucide-react";
 import { nanoid } from "nanoid";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 
+import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { ModelPicker } from "@/components/model-picker";
 import { ImageSettingsPanel, imageQualityLabel } from "@/components/image-settings-panel";
 import { AudioSettingsPanel } from "@/components/audio-settings-panel";
 import { VideoSettingsPanel, videoResolutionLabel, videoSecondsLabel, videoSizeLabel } from "@/components/video-settings-panel";
 import { useMediaDownload } from "@/hooks/use-media-download";
+import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { audioFormatLabel, audioSpeedLabel, audioVoiceLabel } from "@/lib/audio-generation";
+import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { computeMediaSize, inferMediaRatio, inferMediaScale, parseAspectRatio, parsePixelSize } from "@/lib/media-size";
 import { isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution } from "@/lib/seedance-video";
 import { getActiveWorkspace } from "@/lib/workspace";
@@ -77,6 +81,7 @@ function resultReference(kind: MediaKind, output: GenerationTaskOutput): Generat
 
 export default function CreatePage() {
     const { message, modal } = App.useApp();
+    const { t } = useTranslation();
     const { sessionId } = useParams();
     const navigate = useNavigate();
     const { lg: dockHistory } = Grid.useBreakpoint();
@@ -109,6 +114,7 @@ export default function CreatePage() {
     const [tasks, setTasks] = useState<GenerationTask[]>([]);
     const [loadError, setLoadError] = useState("");
     const [uploading, setUploading] = useState(false);
+    const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [renaming, setRenaming] = useState<Session | null>(null);
     const [renameValue, setRenameValue] = useState("");
     const [advanceFailed, setAdvanceFailed] = useState("");
@@ -403,6 +409,27 @@ export default function CreatePage() {
             editComposer((current) => ({ references: [...current.references, ...uploaded] }));
         } catch (error) { message.error(error instanceof Error ? error.message : "参考素材上传失败"); }
         finally { setUploading(false); if (inputRef.current) inputRef.current.value = ""; }
+    }
+
+    async function insertPickedAsset(payload: InsertAssetPayload) {
+        if (composerDisabled || uploading || submitting.current) return;
+        setUploading(true);
+        try {
+            assertWritable();
+            const result = await prepareWorkbenchAssetInsertion(payload, workspaceId);
+            assertWritable();
+            editComposer((draft) => {
+                if ("text" in result) return { prompt: appendWorkbenchAssetPrompt(draft.prompt, result.text) };
+                const label = imageReferenceLabel(draft.references.filter((reference) => reference.kind === "image").length);
+                return {
+                    references: [...draft.references, result.reference],
+                    prompt: result.promptBlock ? appendWorkbenchAssetPrompt(draft.prompt, result.promptBlock(label)) : draft.prompt,
+                };
+            });
+            setAssetPickerOpen(false);
+            message.success(t("canvas.assetPicker.inserted"));
+        } catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
+        finally { setUploading(false); }
     }
 
     async function send() {
@@ -764,6 +791,7 @@ export default function CreatePage() {
                                 : <Button type="text" aria-label="配置语言模型" disabled={composerDisabled} onClick={() => openConfigDialog(false)}>配置模型</Button>}
                         </div>
                         <Tooltip title="添加参考素材"><Button type="text" icon={<Paperclip size={16} />} aria-label="添加参考素材" disabled={composerDisabled || uploading} onClick={() => inputRef.current?.click()} /></Tooltip>
+                        <Tooltip title={t("workbench.viewAssets")}><Button type="text" icon={<FolderPlus className="size-4" />} className="!size-8 !rounded-md !text-muted-foreground hover:!bg-muted/50 hover:!text-foreground" aria-label={t("workbench.viewAssets")} disabled={composerDisabled || uploading} onClick={() => setAssetPickerOpen(true)} /></Tooltip>
                         {languageScript && <span className="text-xs text-muted-foreground">此模型仅支持对话</span>}
                     </div>
                     {busy && activeReply?.status === "streaming" ? <Button className="shrink-0" icon={<Square size={14} />} aria-label="停止回复" onClick={() => turn.current?.abort()} /> :
@@ -780,6 +808,7 @@ export default function CreatePage() {
             <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-2">{historyContents}</div>
         </aside>}
         </div>
+        <AssetPickerModal open={assetPickerOpen} onInsert={insertPickedAsset} onClose={() => setAssetPickerOpen(false)} flat />
         <Modal title="重命名创作" open={Boolean(renaming)} onCancel={() => setRenaming(null)} okText="保存" cancelText="取消" confirmLoading={saving} okButtonProps={{ disabled: !renameValue.trim() || readOnly }} onOk={async () => {
             if (!renaming || !renameValue.trim()) return;
             try { await persist(sessionsRef.current.map((session) => session.id === renaming.id ? { ...session, title: renameValue.trim(), updatedAt: Date.now() } : session)); setRenaming(null); }
