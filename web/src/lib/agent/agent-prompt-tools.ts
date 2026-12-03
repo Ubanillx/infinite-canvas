@@ -22,7 +22,7 @@ export async function runPromptTool(name: PromptToolName, input: ToolInput): Pro
         assertAgentWorkspace(workspace.id);
         const owned = items.filter((item) => item.workspaceId === workspace.id);
         const filtered = owned.filter((item) =>
-            (!tags.length || tags.some((tag) => item.tags.includes(tag))) &&
+            tags.every((tag) => item.tags.includes(tag)) &&
             (!keyword || [item.title, item.prompt, item.description, ...item.tags].join(" ").toLowerCase().includes(keyword)),
         );
         return { workspaceId: workspace.id, total: filtered.length, page, pageSize, items: filtered.slice((page - 1) * pageSize, page * pageSize) };

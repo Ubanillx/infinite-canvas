@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "@/components/canvas/nodes/palette-material-nodes";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { useMediaDownload } from "@/hooks/use-media-download";
-import { assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { assetMatchesTags, assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { assetKinds, isOwnAsset, useAssetStore, useVisibleAssets, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
@@ -28,7 +28,7 @@ export default function AssetsPage() {
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
     const [scope, setScope] = useState<"all" | "workspace" | "shared">("all");
-    const [tagFilter, setTagFilter] = useState<string>();
+    const [tagFilter, setTagFilter] = useState<string[]>([]);
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(10);
     const [editor, setEditor] = useState<{ asset: Asset | null } | null>(null);
@@ -49,8 +49,8 @@ export default function AssetsPage() {
         return { counts, tags: [...tags].sort(), searchable };
     }, [assets, scope]);
     const query = keyword.trim().toLowerCase();
-    const hasFilters = Boolean(query || tagFilter || kindFilter !== "all" || scope !== "all");
-    const filtered = searchable.filter(({ asset, text }) => (kindFilter === "all" || asset.kind === kindFilter) && (!tagFilter || asset.tags?.includes(tagFilter)) && (!query || text.includes(query)));
+    const hasFilters = Boolean(query || tagFilter.length || kindFilter !== "all" || scope !== "all");
+    const filtered = searchable.filter(({ asset, text }) => (kindFilter === "all" || asset.kind === kindFilter) && assetMatchesTags(asset, tagFilter) && (!query || text.includes(query)));
     const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
     const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
     const previewAsset = assets.find((asset) => `${asset.ownerWorkspaceId || "own"}:${asset.id}` === previewId) ?? (deletingAsset && `${deletingAsset.ownerWorkspaceId || "own"}:${deletingAsset.id}` === previewId ? deletingAsset : null);
@@ -61,7 +61,7 @@ export default function AssetsPage() {
         setScope("all");
         setKeyword("");
         setKindFilter("all");
-        setTagFilter(undefined);
+        setTagFilter([]);
         setPage(1);
     };
 
@@ -121,10 +121,10 @@ export default function AssetsPage() {
                                 {kind === "all" ? t("common.all") : t(`assets.kinds.${kind}`)} <span className="ml-1 tabular-nums opacity-70">{counts[kind]}</span>
                             </button>)}
                         </div>
-                        <div className="flex w-full flex-wrap items-center gap-3 md:w-auto md:flex-nowrap">
+                        <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-3 md:w-auto">
                             <Select className="w-36 shrink-0" aria-label={t("assets.scope")} value={scope} options={(["all", "workspace", "shared"] as const).map((value) => ({ value, label: t(`assets.scopes.${value}`) }))} onChange={(value) => { setScope(value); setPage(1); }} />
                             <Input className="app-search-input min-w-0 !w-full md:!w-72" aria-label={t("assets.search")} prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
-                            {(tags.length > 0 || tagFilter) && <Select className="w-36 shrink-0" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")} allowClear value={tagFilter} options={tags.map((tag) => ({ label: tag, value: tag }))} onChange={(tag) => { setPage(1); setTagFilter(tag); }} />}
+                            {(tags.length > 0 || tagFilter.length > 0) && <Select<string[]> mode="multiple" maxTagCount="responsive" showSearch={{ optionFilterProp: "label" }} className="w-full min-w-0 md:w-52" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")} allowClear value={tagFilter} options={[...new Set([...tags, ...tagFilter])].map((tag) => ({ label: tag, value: tag }))} onChange={(next) => { setPage(1); setTagFilter(next); }} />}
                             {hasFilters && <Button className="shrink-0" onClick={clearFilters}>{t("assets.clearFilters")}</Button>}
                         </div>
                     </div>

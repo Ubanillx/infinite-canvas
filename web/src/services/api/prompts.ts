@@ -215,9 +215,10 @@ function summarizeRefresh(results: PromptSourceRefreshResult[]): PromptSourceRef
 }
 
 export function filterPrompts(items: Prompt[], options: { keyword: string; category: string; tags: string[] }) {
+    const tags = [...new Set(options.tags.map((tag) => tag.trim()).filter(Boolean))];
     return items.filter((item) => {
         if (isActiveOption(options.category) && item.category !== options.category) return false;
-        if (options.tags.length && !options.tags.some((tag) => item.tags.includes(tag))) return false;
+        if (!tags.every((tag) => item.tags.includes(tag))) return false;
         if (!options.keyword) return true;
         return [item.title, item.prompt, item.description, item.category, ...item.tags].join(" ").toLowerCase().includes(options.keyword);
     });

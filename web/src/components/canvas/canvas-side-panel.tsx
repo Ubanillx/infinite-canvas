@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { App, Image, Input, Popconfirm, Select, Spin, Tag } from "antd";
+import { App, Image, Input, Popconfirm, Select, Spin } from "antd";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
-import { assetSearchText, assetSummary, prepareAssetInsertPayload, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { assetMatchesTags, assetSearchText, assetSummary, prepareAssetInsertPayload, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { exportCanvasNodes } from "@/lib/canvas/canvas-export";
 import { createFrameTask } from "@/lib/canvas/frame-task";
@@ -188,9 +188,9 @@ function ViewModeToggle({ mode, onToggle, theme }: { mode: CanvasNodeViewMode; o
     );
 }
 
-function SidePanelGroupHeader({ icon: Icon, title, count, open, onToggle }: { icon: typeof Square; title: string; count?: number; open: boolean; onToggle: () => void }) {
+function SidePanelGroupHeader({ icon: Icon, title, count, open, onToggle }: { icon: typeof Square; title: string; count?: number; open: boolean; onToggle?: () => void }) {
     return (
-        <button type="button" onClick={onToggle} aria-expanded={open} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10">
+        <button type="button" onClick={onToggle} disabled={!onToggle} aria-expanded={open} className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs font-semibold opacity-75 transition enabled:hover:bg-black/5 enabled:hover:opacity-100 dark:enabled:hover:bg-white/10">
             <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
             <Icon className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">{title}</span>
@@ -529,18 +529,18 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
     const showResult = useAssetMutationFeedback();
     const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
-    const [tagFilter, setTagFilter] = useState<string>("all");
+    const [tagFilter, setTagFilter] = useState<string[]>([]);
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
     const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
     const [uploading, setUploading] = useState(false);
     const [inserting, setInserting] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    const allTags = useMemo(() => Array.from(new Set(assets.flatMap((asset) => asset.tags || []))).slice(0, 20), [assets]);
+    const allTags = useMemo(() => [...new Set([...assets.flatMap((asset) => asset.tags || []), ...tagFilter])].sort(), [assets, tagFilter]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return assets.filter((asset) => (kindFilter === "all" || asset.kind === kindFilter) && (tagFilter === "all" || (asset.tags || []).includes(tagFilter)) && (!query || assetSearchText(asset).includes(query)));
+        return assets.filter((asset) => (kindFilter === "all" || asset.kind === kindFilter) && assetMatchesTags(asset, tagFilter) && (!query || assetSearchText(asset).includes(query)));
     }, [assets, keyword, kindFilter, tagFilter]);
 
     const groups = useMemo(() => ASSET_GROUPS.map((group) => ({ ...group, items: filtered.filter((asset) => asset.kind === group.kind) })).filter((group) => group.items.length > 0), [filtered]);
@@ -606,25 +606,18 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
                     </>
                 }
             />
-            {assets.length ? (
+            {assets.length || tagFilter.length ? (
                 <div className="space-y-2 px-3 pb-3">
                     <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchAssets")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
                     <div className="flex items-center gap-2">
                         <Select aria-label={t("assets.type")} className="min-w-0 flex-1" value={kindFilter} onChange={setKindFilter} options={[{ value: "all", label: t("common.all") }, ...ASSET_GROUPS.map(({ kind }) => ({ value: kind, label: t(`assets.kinds.${kind}`) }))]} />
                         <ViewModeToggle mode={assetViewMode} onToggle={() => setAssetViewMode(assetViewMode === "grid" ? "list" : "grid")} theme={theme} />
                     </div>
-                </div>
-            ) : null}
-            {allTags.length ? (
-                <div className="flex flex-wrap gap-1.5 px-3 pb-2">
-                    <Tag.CheckableTag checked={tagFilter === "all"} className={cn("prompt-filter-tag", tagFilter === "all" && "is-active")} onChange={() => setTagFilter("all")}>
-                        {t("common.all")}
-                    </Tag.CheckableTag>
-                    {allTags.map((tag) => (
-                        <Tag.CheckableTag key={tag} checked={tagFilter === tag} className={cn("prompt-filter-tag", tagFilter === tag && "is-active")} onChange={() => setTagFilter((prev) => (prev === tag ? "all" : tag))}>
-                            {tag}
-                        </Tag.CheckableTag>
-                    ))}
+                    {allTags.length ? (
+                        <Select<string[]> mode="multiple" maxTagCount="responsive" allowClear showSearch={{ optionFilterProp: "label" }}
+                            className="w-full" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")}
+                            value={tagFilter} onChange={setTagFilter} options={allTags.map((tag) => ({ label: tag, value: tag }))} />
+                    ) : null}
                 </div>
             ) : null}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
@@ -664,7 +657,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
                     <div className="flex h-full flex-col items-center justify-center px-4 pb-20 text-center">
                         <ImageIcon className="mb-4 size-7" strokeWidth={1.4} style={{ color: theme.node.faint }} />
                         <p className="text-sm font-medium">{t(assets.length ? "canvas.sidePanel.noMatchingAssets" : "canvas.sidePanel.noAssets")}</p>
-                        {assets.length ? <button type="button" onClick={() => { setKeyword(""); setKindFilter("all"); setTagFilter("all"); }} className="mt-2 rounded-md px-2 py-1 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10">{t("canvas.sidePanel.clearFilters")}</button> : null}
+                        {assets.length ? <button type="button" onClick={() => { setKeyword(""); setKindFilter("all"); setTagFilter([]); }} className="mt-2 rounded-md px-2 py-1 text-xs font-medium transition hover:bg-black/5 dark:hover:bg-white/10">{t("canvas.sidePanel.clearFilters")}</button> : null}
                     </div>
                 )}
             </div>
@@ -822,7 +815,7 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
     const sources = usePromptSourceStore((state) => state.sources);
     const enabledSources = useMemo(() => sources.filter((source) => source.enabled), [sources]);
     const [keyword, setKeyword] = useState("");
-    const [tag, setTag] = useState("");
+    const [selectedTags, setSelectedTags] = useState<string[]>([]);
     const [tagPickerOpen, setTagPickerOpen] = useState(false);
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [workspaceOpen, setWorkspaceOpen] = useState(true);
@@ -835,7 +828,7 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
             ...enabledSources.map((source) => ({
                 queryKey: ["side-panel-prompts", source.id],
                 queryFn: () => fetchSourcePrompts(source.id),
-                enabled: Boolean(expanded[source.id] || search || tag || tagPickerOpen),
+                enabled: Boolean(expanded[source.id] || search || selectedTags.length || tagPickerOpen),
                 staleTime: 1000 * 60 * 60,
             })),
         ],
@@ -843,7 +836,8 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
     const showWorkspacePrompts = Boolean(workspaceId) && (!workspaceQuery.isSuccess || Boolean(workspaceQuery.data?.length));
     const showGroups = showWorkspacePrompts || enabledSources.length > 0;
     const loadedPrompts = [...(workspaceQuery.data || []), ...sourceQueries.flatMap((query) => query.data || [])];
-    const tags = collectPromptTags(loadedPrompts);
+    const tags = [...new Set([...collectPromptTags(loadedPrompts), ...selectedTags])];
+    const tagPickerLoading = tagPickerOpen && (workspaceQuery.isLoading || sourceQueries.some((query) => query.isLoading));
 
     const copyPrompt = async (prompt: string) => {
         try {
@@ -867,19 +861,23 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
     return (
         <div className="flex h-full flex-col" onMouseLeave={() => onHoverPreview(null)}>
             <SidePanelHeader title={t("canvas.sidePanel.prompts")} count={loadedPrompts.length || undefined} />
-            {showGroups ? (
+            {showGroups || selectedTags.length ? (
                 <div className="space-y-2 px-3 pb-3">
                     <Input className="app-search-input" allowClear prefix={<Search className="size-4" style={{ color: theme.node.muted }} />} placeholder={t("canvas.sidePanel.searchPrompts")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-                    {tags.length || enabledSources.length || tag ? (
-                        <Select<string>
-                            aria-label={t("prompts.category")}
+                    {tags.length || enabledSources.length ? (
+                        <Select<string[]>
+                            mode="multiple"
+                            maxTagCount="responsive"
+                            allowClear
+                            aria-label={t("assets.filterTags")}
+                            placeholder={t("assets.filterTags")}
                             className="w-full"
-                            value={tag}
-                            onChange={setTag}
+                            value={selectedTags}
+                            onChange={setSelectedTags}
                             onOpenChange={setTagPickerOpen}
                             showSearch={{ optionFilterProp: "label" }}
-                            loading={tagPickerOpen && sourceQueries.some((query) => query.isLoading)}
-                            options={[{ value: "", label: t("canvas.sidePanel.allPromptCategories") }, ...tags.map((name) => ({ value: name, label: name }))]}
+                            notFoundContent={tagPickerLoading ? <Spin size="small" /> : undefined}
+                            options={tags.map((name) => ({ value: name, label: name }))}
                         />
                     ) : null}
                 </div>
@@ -892,7 +890,7 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
                                 sourceName={t("canvas.sidePanel.workspacePrompts")}
                                 query={workspaceQuery}
                                 keyword={search}
-                                tag={tag}
+                                tags={selectedTags}
                                 open={workspaceOpen}
                                 theme={theme}
                                 onToggle={() => setWorkspaceOpen((open) => !open)}
@@ -907,7 +905,7 @@ const CanvasPromptsTab = memo(function CanvasPromptsTab({
                                 sourceName={source.name}
                                 query={sourceQueries[index]}
                                 keyword={search}
-                                tag={tag}
+                                tags={selectedTags}
                                 open={!!expanded[source.id]}
                                 theme={theme}
                                 onToggle={() => setExpanded((prev) => ({ ...prev, [source.id]: !prev[source.id] }))}
@@ -933,7 +931,7 @@ function PromptSourceGroup({
     sourceName,
     query,
     keyword,
-    tag,
+    tags,
     open,
     theme,
     onToggle,
@@ -944,7 +942,7 @@ function PromptSourceGroup({
     sourceName: string;
     query: UseQueryResult<Prompt[]>;
     keyword: string;
-    tag: string;
+    tags: string[];
     open: boolean;
     theme: CanvasTheme;
     onToggle: () => void;
@@ -953,19 +951,19 @@ function PromptSourceGroup({
     onHoverPreview: (target: CanvasHoverPreviewTarget | null) => void;
 }) {
     const { t } = useTranslation();
-    const filtering = Boolean(keyword || tag);
+    const filtering = Boolean(keyword || tags.length);
     const showResults = open || filtering;
 
     const filtered = useMemo(() => {
         const items = query.data || [];
-        return keyword || tag ? filterPrompts(items, { keyword, category: ALL_PROMPTS_OPTION, tags: tag ? [tag] : [] }) : items;
-    }, [query.data, keyword, tag]);
+        return keyword || tags.length ? filterPrompts(items, { keyword, category: ALL_PROMPTS_OPTION, tags }) : items;
+    }, [query.data, keyword, tags]);
 
     const insertPrompt = (item: Prompt) => onInsert({ kind: "text", content: item.prompt, title: item.title });
 
     return (
         <div>
-            <SidePanelGroupHeader icon={BookOpen} title={sourceName} count={showResults && query.isSuccess ? filtered.length : undefined} open={showResults} onToggle={onToggle} />
+            <SidePanelGroupHeader icon={BookOpen} title={sourceName} count={showResults && query.isSuccess ? filtered.length : undefined} open={showResults} onToggle={filtering ? undefined : onToggle} />
             {showResults ? (
                 <div className="pb-1.5 pt-0.5">
                     {query.isLoading ? (

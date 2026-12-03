@@ -16,9 +16,8 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect, flat = false 
     const [selectedCategory, setSelectedCategory] = useState(ALL_PROMPTS_OPTION);
     const { query, items, tags: promptTags, categories: promptCategories } = usePromptList({ keyword, tags: selectedTags, category: selectedCategory, enabled: open });
     const showCategories = promptCategories.length > 1;
-    const showTags = promptTags.length > 1;
+    const showTags = promptTags.length > 0;
     const toggleTag = (tag: string) => {
-        if (tag === ALL_PROMPTS_OPTION) return setSelectedTags([]);
         setSelectedTags((items) => (items.includes(tag) ? items.filter((item) => item !== tag) : [...items, tag]));
     };
     const selectPrompt = (prompt: string) => {
@@ -46,11 +45,12 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect, flat = false 
                         {promptCategories.map((category) => <Tag.CheckableTag key={category} checked={selectedCategory === category} className={cn("prompt-filter-tag", selectedCategory === category && "is-active")} onChange={() => setSelectedCategory(category)}>{category === ALL_PROMPTS_OPTION ? t("common.all") : category}</Tag.CheckableTag>)}
                     </div></> : null}
                     {showTags ? <><div className={cn("mb-2 text-xs font-semibold uppercase tracking-widest text-stone-400 dark:text-stone-500", showCategories && "mt-5")}>{t("prompts.tags")}</div><div className="flex flex-wrap gap-1.5">
+                        <Tag.CheckableTag checked={!selectedTags.length} className={cn("prompt-filter-tag", !selectedTags.length && "is-active")} onChange={() => setSelectedTags([])}>{t("common.all")}</Tag.CheckableTag>
                         {promptTags.map((tag) => {
-                            const active = tag === ALL_PROMPTS_OPTION ? selectedTags.length === 0 : selectedTags.includes(tag);
+                            const active = selectedTags.includes(tag);
                             return (
                                 <Tag.CheckableTag key={tag} checked={active} className={cn("prompt-filter-tag", active && "is-active")} onChange={() => toggleTag(tag)}>
-                                    {tag === ALL_PROMPTS_OPTION ? t("common.all") : tag}
+                                    {tag}
                                 </Tag.CheckableTag>
                             );
                         })}

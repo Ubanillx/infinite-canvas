@@ -8,7 +8,7 @@ import { createZip } from "../src/lib/zip";
 
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 if (!originalStorage) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
-const { assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, prepareAssetInsertPayload } = await import("../src/lib/assets/asset-helpers");
+const { assetMatchesTags, assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, prepareAssetInsertPayload } = await import("../src/lib/assets/asset-helpers");
 const { assetCoverUrl, assetKinds, getVisibleAssets, useAssetStore } = await import("../src/stores/use-asset-store");
 const { getWorkspaceDataError, waitForWorkspaceDataSave } = await import("../src/services/workspace-data");
 const { readAssetPackage } = await import("../src/pages/assets/asset-transfer");
@@ -41,6 +41,17 @@ test("asset search indexes metadata, material specs, color codes and bilingual n
     }
     expect(assetSearchText({ ...text("Prompt"), ...timestamps, id: "text" })).toContain("text body");
     expect(assetSummary(material)).toContain("800×600");
+});
+
+test.each([
+    { tags: [], ids: ["both", "mat", "pal"] },
+    { tags: ["Spring"], ids: ["both", "mat"] },
+    { tags: ["Spring", "outdoor"], ids: ["both"] },
+    { tags: ["Spring", "Spring", "outdoor"], ids: ["both"] },
+    { tags: ["outdoor", "missing"], ids: [] },
+])("asset filtering intersects $tags", ({ tags, ids }) => {
+    const assets = [{ ...material, id: "both", tags: ["outdoor", "Spring", "fabric"] }, material, palette];
+    expect(assets.filter((asset) => assetMatchesTags(asset, tags)).map(({ id }) => id)).toEqual(ids);
 });
 
 test("palette copy includes localized names, normalized weights and notes", () => {

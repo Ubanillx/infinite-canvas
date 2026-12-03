@@ -98,3 +98,22 @@ test("viewer cannot write even when the client sends a matching workspace ID", a
     await expect(runPromptTool("prompts_create", { workspaceId: workspace.id, title: "New", prompt: "Text" })).rejects.toThrow("只读");
     expect(requests).toHaveLength(0);
 });
+
+test.each([
+    { tags: [], ids: ["both", "outdoor", "fabric", "untagged"] },
+    { tags: ["outdoor"], ids: ["both", "outdoor"] },
+    { tags: ["outdoor", "fabric"], ids: ["both"] },
+    { tags: [" outdoor ", "outdoor", "", "fabric"], ids: ["both"] },
+    { tags: ["outdoor", "missing"], ids: [] },
+])("prompts_list intersects $tags before pagination", async ({ tags, ids }) => {
+    globalThis.fetch = async () => Response.json({ items: [
+        { ...ownPrompt, id: "both", tags: ["outdoor", "fabric", "olefin"] },
+        { ...ownPrompt, id: "outdoor", tags: ["outdoor"] },
+        { ...ownPrompt, id: "fabric", tags: ["fabric"] },
+        { ...ownPrompt, id: "untagged", tags: [] },
+        { ...foreignPrompt, tags: ["outdoor", "fabric"] },
+    ] });
+    const listed = await runPromptTool("prompts_list", { workspaceId: workspace.id, tags, pageSize: 2 }) as { total: number; items: Array<{ id: string }> };
+    expect(listed.total).toBe(ids.length);
+    expect(listed.items.map((item) => item.id)).toEqual(ids.slice(0, 2));
+});

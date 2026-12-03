@@ -61,6 +61,10 @@ export function assetSearchText(asset: Asset): string {
     return fields.filter(Boolean).join(" ").toLowerCase();
 }
 
+export function assetMatchesTags(asset: Asset, tags: string[]): boolean {
+    return tags.every((tag) => asset.tags?.includes(tag));
+}
+
 export function assetSummary(asset: AssetDraft): string {
     if (asset.kind === "text") return asset.note?.trim() || asset.data.content;
     if (asset.kind === "palette") return asset.note?.trim() || asset.data.note?.trim() || asset.data.swatches.map(({ hex }) => hex).join(" · ");

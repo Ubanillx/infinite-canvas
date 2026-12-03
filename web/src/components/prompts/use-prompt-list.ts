@@ -23,13 +23,13 @@ export function usePromptList({ keyword, tags, category, enabled = true }: { key
     });
     const firstPage = query.data?.pages[0];
     useEffect(() => {
-        if (firstPage?.tags?.length) setKnownTags(firstPage.tags);
+        if (firstPage) setKnownTags(firstPage.tags);
         if (firstPage?.categories?.length) setKnownCategories(firstPage.categories);
     }, [firstPage]);
     return {
         query,
         items: useMemo(() => query.data?.pages.flatMap((page) => page.items) || [], [query.data?.pages]),
-        tags: useMemo(() => [ALL_PROMPTS_OPTION, ...(knownTags.length ? knownTags : firstPage?.tags || [])], [firstPage?.tags, knownTags]),
+        tags: useMemo(() => [...new Set([...(firstPage?.tags ?? knownTags), ...tags])], [firstPage?.tags, knownTags, tags]),
         categories: useMemo(() => [ALL_PROMPTS_OPTION, ...(knownCategories.length ? knownCategories : firstPage?.categories || [])], [firstPage?.categories, knownCategories]),
         total: firstPage?.total || 0,
     };

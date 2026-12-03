@@ -5,6 +5,11 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Multi-tag intersection filtering
+
+- In My Assets and the canvas Assets sidebar, search for a tag beyond the first 20 options, select multiple tags, and verify that only items containing every selected tag are shown. Change scope or asset type, then remove individual tags or clear the filters. Check the controls at narrow viewport widths.
+- In the Prompts page, prompt picker, and canvas Prompts sidebar, select tags with and without a common match, remove tags individually, and clear the tag selection. Check that selections can still be removed after changing the search or source category, and verify the filtered counts for collapsed sources in the canvas sidebar. With `prompts_search` and `prompts_list`, verify that `tags` requires every supplied tag.
+
 ## Asset management
 
 - Switch between the Canvas, Assets, and Prompts tabs to verify aligned headers, filters, list/grid toggling, and flat row actions. Hover over images, text, palettes, materials and prompts to check the centered preview and dismissal. Verify video-node hover playback in the Canvas tab.

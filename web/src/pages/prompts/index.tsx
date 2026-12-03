@@ -43,7 +43,6 @@ export default function PromptsPage() {
     }, [promptCategoryOptions, query.data, selectedCategory]);
 
     const toggleTag = (tag: string) => {
-        if (tag === ALL_PROMPTS_OPTION) return setSelectedTags([]);
         setSelectedTags((items) => (items.includes(tag) ? items.filter((item) => item !== tag) : [...items, tag]));
     };
 
@@ -124,7 +123,7 @@ export default function PromptsPage() {
                     <div className="flex flex-col gap-3 border-b border-border pb-5 sm:flex-row sm:items-center sm:gap-x-6">
                         <div className="thin-scrollbar flex min-w-0 flex-1 items-center gap-4 overflow-x-auto pb-1">
                             {promptCategoryOptions.length > 1 ? <PromptFilter label={t("prompts.category")} options={promptCategoryOptions} selected={selectedCategory} onChange={setSelectedCategory} /> : null}
-                            {promptTags.length > 1 ? <PromptFilter label={t("prompts.tags")} options={promptTags} selected={selectedTags} onChange={toggleTag} /> : null}
+                            {promptTags.length ? <PromptFilter label={t("prompts.tags")} options={promptTags} selected={selectedTags} onChange={toggleTag} onClear={() => setSelectedTags([])} /> : null}
                         </div>
                         <Input className="app-search-input w-full shrink-0 sm:!w-[min(22rem,100%)]" prefix={<Search className="size-4 text-muted-foreground" />} value={titleKeyword} allowClear placeholder={t("prompts.search")} onChange={(event) => setTitleKeyword(event.target.value)} />
                     </div>
@@ -150,9 +149,18 @@ export default function PromptsPage() {
     );
 }
 
-function PromptFilter({ label, options, selected, onChange }: { label: string; options: string[]; selected: string | string[]; onChange: (value: string) => void }) {
+function PromptFilter({ label, options, selected, onChange, onClear }: { label: string; options: string[]; selected: string | string[]; onChange: (value: string) => void; onClear?: () => void }) {
     const { t } = useTranslation();
-    return <div className="flex shrink-0 items-center gap-2"><span className="mr-1 text-xs text-muted-foreground">{label}</span>{options.map((option) => { const active = Array.isArray(selected) ? option === ALL_PROMPTS_OPTION ? selected.length === 0 : selected.includes(option) : selected === option; return <button type="button" key={option} aria-pressed={active} className={`whitespace-nowrap rounded-md border px-3 py-1.5 text-sm transition-colors ${active ? "border-border bg-accent text-foreground" : "border-border bg-card text-muted-foreground hover:bg-accent/50"}`} onClick={() => onChange(option)}>{option === ALL_PROMPTS_OPTION ? t("common.all") : option}</button>; })}</div>;
+    const multiple = Array.isArray(selected);
+    const buttonClass = (active: boolean) => `whitespace-nowrap rounded-md border border-border px-3 py-1.5 text-sm transition-colors ${active ? "bg-accent text-foreground" : "bg-card text-muted-foreground hover:bg-accent/50"}`;
+    return <div role="group" aria-label={label} className="flex shrink-0 items-center gap-2">
+        <span className="mr-1 text-xs text-muted-foreground">{label}</span>
+        {multiple && <button type="button" aria-pressed={!selected.length} className={buttonClass(!selected.length)} onClick={onClear}>{t("common.all")}</button>}
+        {options.map((option) => {
+            const active = multiple ? selected.includes(option) : selected === option;
+            return <button type="button" key={option} aria-pressed={active} className={buttonClass(active)} onClick={() => onChange(option)}>{!multiple && option === ALL_PROMPTS_OPTION ? t("common.all") : option}</button>;
+        })}
+    </div>;
 }
 
 function PromptGrid({ items, onOpen, onCopy, onCreate, renderActions, emptyText }: { items: Prompt[]; onOpen: (item: Prompt) => void; onCopy: (item: Prompt) => void; onCreate: () => void; renderActions: (item: Prompt) => ReactNode; emptyText: string }) {
