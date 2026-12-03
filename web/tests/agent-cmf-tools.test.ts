@@ -11,5 +11,5 @@ test("agent CMF tools query color books, manage assets, and normalize canvas ope
     });
     const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
-    expect(`${stdout}\n${stderr}`).toMatch(/\b9 pass\b/);
+    expect(`${stdout}\n${stderr}`).toMatch(/\b11 pass\b/);
 });

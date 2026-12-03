@@ -6,8 +6,51 @@ const channel: ResolvedGenerationChannel = { id: "channel-1", baseUrl: "https://
 const imageJob = { kind: "image" as const, prompt: "test", settings: { count: 1 }, references: [] };
 const videoJob = { kind: "video" as const, prompt: "test", settings: {}, references: [] };
 const reply = (payload: unknown, contentType = "application/json") => ({ status: 200, headers: { "content-type": contentType }, bytes: Buffer.from(typeof payload === "string" ? payload : JSON.stringify(payload)) });
+const jpeg = Buffer.from("ffd8ffe000104a46494600010100000100010000ffd9", "hex");
+const webp = Buffer.from("524946461000000057454250565038200400000000000000", "hex");
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a03sAAAAASUVORK5CYII=", "base64");
+// A single 16×16 black MPEG-4 frame in an MP4 container.
+const mp4 = Buffer.from([
+    "AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAGW1kYXQAAAGzABAHAAABthYFGCPbfgAAAvdtb292AAAAbG12aGQA",
+    "AAAAAAAAAAAAAAAAAAPoAAAD6AABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAACAAACRnRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAD6AAAAAAAAAAAAAAAAAAAAAAA",
+    "AQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAEAAAABAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAA+gAAAAAAAEA",
+    "AAAAAb5tZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAEAAAABAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVv",
+    "SGFuZGxlcgAAAAFpbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABKXN0",
+    "YmwAAADFc3RzZAAAAAAAAAABAAAAtW1wNHYAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAEAAQAEgAAABIAAAAAAAAAAEAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY//8AAABPZXNkcwAAAAADgICAPgABAASAgIAwIBEAAAAAAw1AAAAAiAWAgIAeAAABsAEAAAG1",
+    "iRMAAAEAAAABIADEjYgADQCEAhRjBoCAgAECAAAAEHBhc3AAAAABAAAAAQAAABhzdHRzAAAAAAAAAAEAAAABAABAAAAAABxzdHNjAAAA",
+    "AAAAAAEAAAABAAAAAQAAAAEAAAAUc3RzegAAAAAAAAARAAAAAQAAABRzdGNvAAAAAAAAAAEAAAAsAAAAPXVkdGEAAAA1bWV0YQAAAAAA",
+    "AAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAIaWxzdA==",
+].join(""), "base64");
 
 describe("server generation adapter", () => {
+    test.each([
+        ["image/png", jpeg, "image/jpeg"],
+        ["image/png", webp, "image/webp"],
+        ["image/png", png, "image/png"],
+        ["image/png", Buffer.from("base"), "image/png"],
+        ["video/mp4", jpeg, "image/jpeg"],
+        ["image/png", mp4, "video/mp4"],
+        ["image/png", Buffer.from(" \r\n<!DOCTYPE html><html><body>Upstream error</body></html>"), "text/html"],
+        ["image/png;charset=binary", jpeg, "image/jpeg"],
+        ["application/octet-stream", jpeg, "image/jpeg"],
+        ["", webp, "image/webp"],
+    ] as const)("normalizes inline %s to the expected MIME type (%#)", async (declared, bytes, mimeType) => {
+        const dataUrl = `data:${declared};base64,${bytes.toString("base64")}`;
+        expect(await downloadOutput(channel, { kind: "inline", dataUrl })).toEqual({ bytes, mimeType });
+    });
+
+    test.each([
+        [" Image/PNG ; charset=binary ", jpeg, "image/jpeg"],
+        ["application/octet-stream", webp, "image/webp"],
+        ["", jpeg, "image/jpeg"],
+        ["", Buffer.from("video bytes"), "video/mp4"],
+    ] as const)("normalizes provider download MIME %s (%#)", async (declared, bytes, mimeType) => {
+        const request: ProviderRequest = async () => ({ status: 200, headers: { "content-type": declared }, bytes });
+        expect(await downloadOutput(channel, { kind: "provider", path: "files/image:download?alt=media" }, undefined, request)).toEqual({ bytes, mimeType });
+    });
+
     test("image submission returns replayable descriptor before media archive", async () => {
         let calls = 0;
         const request: ProviderRequest = async (_url, init) => { calls++; expect(init.method).toBe("POST"); return reply({ data: [{ b64_json: "aGVsbG8=" }] }); };
@@ -65,6 +108,15 @@ describe("server generation adapter", () => {
             return reply({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: "aW1hZ2U=" } }] } }] });
         };
         expect(await submitImage(gemini, imageJob, undefined, geminiRequest)).toEqual([{ kind: "inline", dataUrl: "data:image/jpeg;base64,aW1hZ2U=" }]);
+    });
+
+    test("Gemini strips MIME parameters before downloading the detected image format", async () => {
+        const gemini = { ...channel, apiFormat: "gemini" as const, baseUrl: "https://provider.example/v1beta" };
+        const data = jpeg.toString("base64");
+        const request: ProviderRequest = async () => reply({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png; charset=binary", data } }] } }] });
+        const outputs = await submitImage(gemini, imageJob, undefined, request);
+        expect(outputs).toEqual([{ kind: "inline", dataUrl: `data:image/png;base64,${data}` }]);
+        expect(await downloadOutput(gemini, outputs[0], undefined, request)).toEqual({ bytes: jpeg, mimeType: "image/jpeg" });
     });
 
     test("Gemini operation returns replayable provider path and terminal errors remain failed", async () => {

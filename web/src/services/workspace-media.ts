@@ -11,6 +11,10 @@ function localCache(key: string) {
 
 export function mediaCacheKey(key: string) { return `${getActiveWorkspace()?.id || "unselected"}:${key}`; }
 
+export function resolvedMediaUrl(value?: string, storageKey?: string) {
+    return value && value !== storageKey && !/^(?:image|video|audio|video-reference|audio-reference|file):[A-Za-z0-9_-]+$/.test(value) ? value : undefined;
+}
+
 export async function saveMediaBlob(key: string, blob: Blob, options?: { workspaceId: string; signal?: AbortSignal }) {
     if (options && getActiveWorkspace()?.id !== options.workspaceId) throw new Error("工作区已切换");
     const headers = options ? { "x-infinite-canvas-workspace": options.workspaceId } : workspaceHeaders();

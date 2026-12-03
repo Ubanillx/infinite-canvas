@@ -151,9 +151,16 @@ export default {
     assets: {
         title: "我的素材",
         library: "素材库",
-        description: "管理文本、图片、视频、材质和配色卡，可在画布中直接复用。",
+        description: "管理文本、图片、材质和配色卡，支持跨工作区共享与画布复用。",
         search: "搜索素材、标签、材质或色号",
         type: "类型",
+        scope: "素材范围",
+        scopes: { all: "全部", workspace: "本工作区", shared: "共享素材" },
+        share: "共享给所有工作区",
+        shareHint: "开启后，其他工作区成员可查看、下载并插入画布，但不能修改或删除",
+        shared: "已共享",
+        sharedFrom: "共享 · {{name}}",
+        saveCopy: "保存到本工作区",
         export: "导出素材",
         import: "导入素材",
         add: "新建素材",
@@ -176,7 +183,7 @@ export default {
         importFailed: "导入失败，请选择有效的素材压缩包",
         deleted: "素材已删除",
         packageName: "我的素材.zip",
-        kinds: { text: "文本", image: "图片", video: "视频", audio: "音频", palette: "配色卡", material: "材质" },
+        kinds: { text: "文本", image: "图片", audio: "音频", palette: "配色卡", material: "材质" },
         fields: {
             title: "标题",
             titleRequired: "请输入标题",
@@ -203,7 +210,6 @@ export default {
         copyText: "复制文本",
         copyPalette: "复制配色摘要",
         downloadImage: "下载图片",
-        downloadVideo: "下载视频",
         downloadFailed: "下载失败，请稍后重试",
     },
     notFound: {
@@ -568,7 +574,7 @@ export default {
         videoFrames: { first: "截取首帧", last: "截取尾帧", current: "截取当前帧", firstTitle: "{{name}} 首帧", lastTitle: "{{name}} 尾帧", currentTitle: "{{name}} 当前帧", captured: "已生成图片节点", failed: "帧截取失败，请重试" },
         sidePanel: {
             canvas: "画布", assets: "素材", prompts: "提示词库", resize: "调整左侧面板宽度", elements: "画布节点", select: "选择", searchNodes: "搜索节点", filterNodes: "筛选节点类型", focusNode: "定位到节点", preview: "放大预览", viewList: "切换为列表", viewGrid: "切换为缩略图", noNodes: "画布暂无节点", emptyNodeHint: "通过底部工具栏添加节点", noMatchingNodes: "无匹配节点", clearFilters: "清除筛选", clearAll: "取消全选", selected: "已选 {{count}}", exporting: "正在导出所选节点…", exportName: "画布节点-{{count}}个", exported: "已导出 {{count}} 个节点", exportFailed: "导出失败，请重试",
-            addingAssets: "正在添加素材…", addedAssets: "已添加 {{count}} 个素材", mediaOnly: "仅支持图片或视频文件", addFailed: "添加失败，请重试", searchAssets: "搜索素材", add: "添加", noAssets: "暂无素材", noMatchingAssets: "无匹配素材", inserted: "插入画布", removeAssetTitle: "移除该素材？", remove: "移除", removeAsset: "移除素材", assetRemoved: "素材已移除",
+            addingAssets: "正在添加素材…", addedAssets: "已添加 {{count}} 个素材", mediaOnly: "仅支持图片文件", addFailed: "添加失败，请重试", searchAssets: "搜索素材", add: "添加", noAssets: "暂无素材", noMatchingAssets: "无匹配素材", inserted: "插入画布", removeAssetTitle: "移除该素材？", remove: "移除", removeAsset: "移除素材", assetRemoved: "素材已移除",
             searchPrompts: "搜索提示词或分类", allPromptCategories: "全部分类", workspacePrompts: "工作区提示词", noPrompts: "暂无提示词", promptCopied: "已复制提示词", copyFailed: "复制失败", loadFailedRetry: "加载失败，点击重试", noMatchingPrompts: "无匹配提示词", sourceEmpty: "该来源暂无提示词", viewDetails: "查看详情",
             filter: { image: "图片", video: "视频", text: "文本", audio: "音频", config: "配置", group: "分组", palette: "配色卡", material: "材质卡" },
         },

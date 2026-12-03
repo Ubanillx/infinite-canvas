@@ -3,9 +3,8 @@ import { saveAs } from "file-saver";
 import { safeFileName } from "@/lib/utils";
 import { normalizeHex } from "@/lib/color/color-math";
 import { createZip, readZip } from "@/lib/zip";
-import { getMediaBlob, setMediaBlob } from "@/services/file-storage";
 import { getImageBlob, setImageBlob, uploadImage } from "@/services/image-storage";
-import type { Asset } from "@/stores/use-asset-store";
+import { assetKinds, type Asset } from "@/stores/use-asset-store";
 import type { CanvasMaterialData, MaterialCategory, MaterialFinish, MaterialScale, MaterialTintColor } from "@/types/canvas";
 
 const MATERIAL_CATEGORIES = new Set<MaterialCategory>(["fabric", "leather", "wood", "stone", "metal"]);
@@ -64,14 +63,14 @@ export async function exportAssets(assets: Asset[], filename: string) {
 
     await Promise.all(
         assets.map(async (asset) => {
-            if (asset.kind !== "image" && asset.kind !== "video" && asset.kind !== "material") return;
+            if (asset.kind !== "image" && asset.kind !== "material") return;
             const storageKey = asset.data.storageKey;
             if (!storageKey || exportedKeys.has(storageKey)) return;
             exportedKeys.add(storageKey);
-            const blob = asset.kind === "video" ? await getMediaBlob(storageKey) : await getImageBlob(storageKey);
+            const blob = await getImageBlob(storageKey);
             if (!blob && materialKeys.has(storageKey)) throw new Error("Missing material texture");
             if (!blob) return;
-            const path = `files/${safeFileName(storageKey)}.${fileExtension(blob.type, asset.kind)}`;
+            const path = `files/${safeFileName(storageKey)}.${fileExtension(blob.type)}`;
             files.push({ storageKey, path, mimeType: blob.type || asset.data.mimeType, bytes: blob.size });
             zipFiles.push({ name: path, data: blob });
         }),
@@ -88,7 +87,11 @@ export async function readAssetPackage(file: File) {
     if (!assetFile) throw new Error("missing assets.json");
     const data = JSON.parse(await assetFile.text()) as AssetExportFile;
     if (data.app !== "infinite-canvas" || data.version !== 1 || !Array.isArray(data.assets) || !Array.isArray(data.files)) throw new Error("Invalid asset package");
+    if (data.assets.some((asset) => !asset || !assetKinds.includes(asset.kind))) throw new Error("Unsupported asset kind");
     for (const asset of data.assets) {
+        asset.shared = false;
+        delete (asset as Record<string, unknown>).ownerWorkspaceId;
+        delete (asset as Record<string, unknown>).ownerWorkspaceName;
         if (asset?.kind === "palette") {
             const swatches = asset.data?.swatches;
             if (!optionalString(asset.data?.note) || !Array.isArray(swatches) || !swatches.length || swatches.some((swatch) => !swatch || typeof swatch.id !== "string" || typeof swatch.name !== "string" || !optionalString(swatch.code) || !optionalString(swatch.book) || !optionalString(swatch.nameZh) || !optionalString(swatch.role) || !Number.isFinite(swatch.ratio) || swatch.ratio <= 0 || typeof swatch.hex !== "string" || !normalizeHex(swatch.hex))) throw new Error("Invalid palette asset");
@@ -97,28 +100,25 @@ export async function readAssetPackage(file: File) {
         if (asset?.kind === "material") {
             const material = normalizeMaterialData(asset.data?.material);
             if (!material || (!asset.data?.storageKey && !asset.data?.dataUrl?.startsWith("data:image/"))) throw new Error("Invalid material asset");
-            asset.data.material = material;
+            asset.data.material = { ...material, sourceAssetId: undefined };
         }
     }
     const materialKeys = collectMaterialTextureKeys(data.assets);
+    const imageKeys = new Set(data.assets.flatMap((asset) => (asset.kind === "image" || asset.kind === "material") && asset.data.storageKey ? [asset.data.storageKey] : []));
     const filesByKey = new Map(data.files.map((item) => [item.storageKey, item]));
     if ([...materialKeys].some((key) => !zip.has(filesByKey.get(key)?.path || ""))) throw new Error("Missing material texture");
     const importedTextures = new Map<string, Awaited<ReturnType<typeof uploadImage>>>();
     const importedUrls = new Map<string, string>();
     await Promise.all(
-        data.files.map(async (item) => {
+        data.files.filter((item) => imageKeys.has(item.storageKey)).map(async (item) => {
             const blob = zip.get(item.path);
             if (!blob) return;
             const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
             if (materialKeys.has(item.storageKey)) importedTextures.set(item.storageKey, await uploadImage(typedBlob));
-            else importedUrls.set(item.storageKey, await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob)));
+            else importedUrls.set(item.storageKey, await setImageBlob(item.storageKey, typedBlob));
         }),
     );
     return Promise.all(data.assets.map(async (asset): Promise<Asset> => {
-        if (asset.kind === "video") {
-            const url = asset.data.storageKey && importedUrls.get(asset.data.storageKey);
-            return url ? { ...asset, data: { ...asset.data, url } } : asset;
-        }
         if (asset.kind !== "material" && asset.kind !== "image") return asset;
         const key = asset.data.storageKey;
         if (!key && asset.kind === "image") return asset;
@@ -138,12 +138,10 @@ function collectMaterialTextureKeys(assets: Asset[]) {
     return new Set(assets.flatMap((asset) => asset.kind === "material" && asset.data.storageKey ? [asset.data.storageKey] : []));
 }
 
-function fileExtension(mimeType: string, kind: Asset["kind"]) {
+function fileExtension(mimeType: string) {
     if (mimeType.includes("png")) return "png";
     if (mimeType.includes("jpeg")) return "jpg";
     if (mimeType.includes("webp")) return "webp";
     if (mimeType.includes("gif")) return "gif";
-    if (mimeType.includes("mp4")) return "mp4";
-    if (mimeType.includes("webm")) return "webm";
-    return kind === "video" ? "bin" : "png";
+    return "png";
 }

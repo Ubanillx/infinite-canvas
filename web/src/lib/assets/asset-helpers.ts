@@ -8,7 +8,38 @@ import enUS from "@/i18n/locales/en-US";
 import zhCN from "@/i18n/locales/zh-CN";
 import { paletteRatios } from "@/lib/color/swatch-render";
 import { formatBytes } from "@/lib/image-utils";
-import { assetCoverUrl, type Asset, type AssetDraft, type AssetMutationResult, type PaletteAsset } from "@/stores/use-asset-store";
+import { getActiveWorkspace } from "@/lib/workspace";
+import { copySharedAssetMedia } from "@/services/api/assets";
+import { assetCoverUrl, isOwnAsset, type Asset, type AssetDraft, type AssetMutationResult, type MaterialAsset, type PaletteAsset } from "@/stores/use-asset-store";
+
+export type InsertAssetPayload = { kind: "text"; content: string; title: string } | { kind: "image"; dataUrl: string; title: string; storageKey?: string }
+    | Pick<PaletteAsset, "kind" | "title" | "data"> | (Pick<MaterialAsset, "kind" | "title" | "data"> & { assetId?: string });
+
+export function buildInsertPayload(asset: Asset): InsertAssetPayload {
+    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
+    if (asset.kind === "palette") return { kind: "palette", title: asset.title, data: asset.data };
+    if (asset.kind === "material") return { kind: "material", title: asset.title, data: asset.data, assetId: isOwnAsset(asset) ? asset.id : undefined };
+    return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
+}
+
+export async function prepareAssetForWorkspace(asset: Asset): Promise<Asset> {
+    if (getActiveWorkspace()?.role === "viewer") throw new Error("当前工作区为只读，不能复制或插入素材");
+    if (isOwnAsset(asset) || (asset.kind !== "image" && asset.kind !== "material")) return asset;
+    const media = asset.data.storageKey ? await copySharedAssetMedia(asset.ownerWorkspaceId!, asset.data.storageKey) : undefined;
+    return { ...asset, coverUrl: media?.url || asset.coverUrl, data: {
+        ...asset.data, ...(media ? { storageKey: media.storageKey, dataUrl: media.url } : {}),
+        ...(asset.kind === "material" ? { material: { ...asset.data.material, sourceAssetId: undefined } } : {}),
+    } } as Asset;
+}
+
+export async function prepareAssetInsertPayload(asset: Asset) {
+    return buildInsertPayload(await prepareAssetForWorkspace(asset));
+}
+
+export async function copyAssetToWorkspace(asset: Asset): Promise<AssetDraft> {
+    const { id: _id, createdAt: _created, updatedAt: _updated, ownerWorkspaceId: _workspace, ownerWorkspaceName: _name, ...draft } = await prepareAssetForWorkspace(asset);
+    return { ...draft, shared: false };
+}
 
 export function assetSearchText(asset: Asset): string {
     const fields = [asset.title, ...(asset.tags || []), asset.source, asset.note];
@@ -52,14 +83,15 @@ export function formatPaletteCopyText(asset: PaletteAsset, language = "zh-CN"): 
 
 export function useAssetVisualPreview(asset: AssetDraft | null | undefined) {
     const image = asset?.kind === "image" || asset?.kind === "material" ? asset.data : undefined;
-    const thumbnail = useImagePreview(image?.storageKey);
+    const storageKey = asset && isOwnAsset(asset) ? image?.storageKey : undefined;
+    const thumbnail = useImagePreview(storageKey);
     const cover = asset ? assetCoverUrl(asset) : "";
     const tint = asset?.kind === "material" && asset.data.material.dyeable ? asset.data.material.tintColor?.hex : undefined;
     const source = image ? image.dataUrl || (image.storageKey ? undefined : cover) : undefined;
-    const resolved = useMaterialPreview(source, image?.storageKey, tint);
+    const resolved = useMaterialPreview(source, storageKey, tint);
     return {
         coverSrc: (tint ? resolved : undefined) || cover || thumbnail || resolved || "",
-        previewSrc: (asset?.kind === "video" ? asset.data.url : resolved) || cover || thumbnail || "",
+        previewSrc: resolved || cover || thumbnail || "",
     };
 }
 

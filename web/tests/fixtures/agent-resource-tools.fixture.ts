@@ -32,7 +32,12 @@ mock.module("localforage", () => ({ default: { createInstance: ({ storeName }: {
     setItem: async (_key: string, value: unknown) => { if (storeName === "color_books") savedBooks = value; return value; },
 }) } }));
 mock.module("../../src/stores/canvas/use-canvas-store", () => ({ useCanvasStore, flushCanvasSave: () => canvasCommit() }));
-mock.module("../../src/stores/use-asset-store", () => ({ useAssetStore, assetKinds: ["text", "image", "video", "palette", "material"], assetCoverUrl: (item: AssetDraft) => item.coverUrl }));
+mock.module("../../src/stores/use-asset-store", () => ({
+    useAssetStore, assetKinds: ["text", "image", "material", "palette"], assetCoverUrl: (item: AssetDraft) => item.coverUrl,
+    getVisibleAssets: () => [...assetState.assets, ...assetState.sharedAssets],
+    useVisibleAssets: () => [...assetState.assets, ...assetState.sharedAssets],
+    isOwnAsset: (item: Asset) => !item.ownerWorkspaceId || item.ownerWorkspaceId === activeWorkspace.id,
+}));
 mock.module("../../src/services/image-storage", () => ({
     uploadImage: () => imageUpload(), resolveImageUrl: async (_key: string, url: string) => url,
     previewUrlFor: () => undefined, subscribeImagePreviews: () => () => {}, imageToDataUrl: async () => "",
@@ -67,7 +72,7 @@ beforeEach(() => {
         deleteFolders: (ids: string[]) => { canvasState.folders = canvasState.folders.filter((item: any) => !ids.includes(item.id)); },
     };
     assetState = {
-        hydrated: true, assets: [],
+        hydrated: true, assets: [], sharedAssets: [], loadSharedAssets: async () => {},
         addAssetsAndSave: async ([item]: AssetDraft[]) => {
             const commit = await assetCommit();
             const id = `asset-${assetState.assets.length + 1}`;
@@ -147,9 +152,10 @@ describe("resource tools", () => {
             const original = { id: "asset-1", kind: "image", title: "Original", tags: [], updatedAt: "before", data: { dataUrl: "blob:old" } };
             assetState.assets = [original];
             let finishUpload!: (image: any) => void;
-            imageUpload = () => new Promise((resolve) => { finishUpload = resolve; });
+            const uploadStarted = Promise.withResolvers<void>();
+            imageUpload = () => new Promise((resolve) => { finishUpload = resolve; uploadStarted.resolve(); });
             const pending = runResourceTool("assets_update", { workspaceId: workspace.id, assetId: "asset-1", imageUrl: "data:image/png;base64,AA==" });
-            await Promise.resolve();
+            await uploadStarted.promise;
             assetState.assets = change === "delete" ? [] : [{ ...original, title: "Someone else's edit", updatedAt: "after" }];
             finishUpload({ url: "blob:new", storageKey: "image:new", width: 1, height: 1, bytes: 1, mimeType: "image/png" });
             await expect(pending).rejects.toThrow("素材已被修改或删除");
@@ -290,20 +296,33 @@ describe("agent CMF", () => {
         expect(assetState.assets[0].data).toMatchObject({ storageKey: "image:upload-2", material: { code: "FB-12", scale: "fine", tintColor: undefined, followUpstreamPalette: false } });
     });
 
-    test("updates only video information and enforces viewer access", async () => {
-        const data = { url: "blob:video", storageKey: "video:clip", mimeType: "video/mp4", width: 640, height: 360, bytes: 12 };
-        assetState.assets = [{ id: "video", kind: "video", title: "Clip", tags: [], data }];
-        const video = { ...target, assetId: "video" };
-        const fields = { title: "Assembly", tags: ["Demo"], source: "Studio", note: "New note" };
-        expect(await runResourceTool("assets_update", { ...video, ...fields })).toMatchObject({ status: "committed", id: "video", revision: 8 });
-        for (const forbidden of [{ content: "edit" }, { imageUrl: "new" }, { storageKey: "image:new" }, { data: { url: "blob:replacement" } }, { palette: { swatches: [swatch] } }, { material: { category: "wood" } }]) {
-            await expect(runResourceTool("assets_update", { ...video, ...forbidden })).rejects.toThrow("素材类型与内容不匹配");
-        }
-        expect(assetState.assets[0]).toMatchObject({ ...fields, data });
+    test("creates and toggles own sharing while viewers retain read access", async () => {
+        await runResourceTool("assets_create", { ...target, kind: "text", title: "Own", content: "Body", shared: true });
+        expect(assetState.assets[0].shared).toBe(true);
+        expect(await runResourceTool("assets_update", { ...target, assetId: "asset-1", shared: false })).toMatchObject({ status: "committed", revision: 8 });
+        expect(assetState.assets[0].shared).toBe(false);
         activeWorkspace = { ...workspace, role: "viewer" };
-        await expect(runResourceTool("assets_update", { ...video, note: "Blocked" })).rejects.toThrow("只读");
+        await expect(runResourceTool("assets_update", { ...target, assetId: "asset-1", shared: true })).rejects.toThrow("只读");
         await expect(runResourceTool("assets_create", { ...target, kind: "palette", title: "Blocked", palette: { swatches: [swatch] } })).rejects.toThrow("只读");
-        expect(await runResourceTool("assets_list", { ...target, kind: "video" })).toMatchObject({ total: 1 });
+        expect(await runResourceTool("assets_list", target)).toMatchObject({ total: 1, items: [{ shared: false, editable: false }] });
+    });
+
+    test("lists shared scopes and rejects changes to foreign assets", async () => {
+        assetState.assets = [{ id: "own", kind: "text", title: "Own", tags: [], data: { content: "Private" } }, { id: "published", kind: "text", title: "Published", shared: true, tags: [], data: { content: "Visible" } }];
+        assetState.sharedAssets = [{ id: "foreign", kind: "text", title: "Foreign", shared: true, ownerWorkspaceId: "workspace-b", ownerWorkspaceName: "B", tags: [], data: { content: "Shared" } }];
+        expect(await runResourceTool("assets_list", target)).toMatchObject({ total: 3 });
+        expect(await runResourceTool("assets_list", { ...target, scope: "workspace" })).toMatchObject({ total: 2, items: [{ id: "own", editable: true }, { id: "published", shared: true }] });
+        expect(await runResourceTool("assets_list", { ...target, scope: "shared" })).toMatchObject({ total: 2, items: [{ id: "published" }, { id: "foreign", ownerWorkspaceId: "workspace-b", ownerWorkspaceName: "B", editable: false }] });
+        expect(await runResourceTool("assets_get", { ...target, assetId: "foreign" })).toMatchObject({ asset: { id: "foreign", shared: true, editable: false, data: { content: "Shared" } } });
+        for (const tool of ["assets_update", "assets_delete"]) await expect(runResourceTool(tool as "assets_update" | "assets_delete", { ...target, assetId: "foreign", title: "Blocked" })).rejects.toThrow("其他工作区");
+        expect(assetState.sharedAssets[0].title).toBe("Foreign");
+    });
+
+    test("rejects video assets, invalid scope and non-boolean sharing", async () => {
+        await expect(runResourceTool("assets_list", { ...target, kind: "video" })).rejects.toThrow();
+        await expect(runResourceTool("assets_create", { ...target, kind: "video", title: "Clip" })).rejects.toThrow();
+        await expect(runResourceTool("assets_list", { ...target, scope: "foreign" })).rejects.toThrow("范围");
+        await expect(runResourceTool("assets_create", { ...target, kind: "text", title: "Text", content: "Body", shared: "true" })).rejects.toThrow("shared");
     });
 
     test("normalizes agent canvas operations for generic CMF creation and update", () => {

@@ -75,11 +75,12 @@ export function useMaterialPreview(source?: string, storageKey?: string, tintHex
         const workspaceId = getActiveWorkspace()?.id;
         const current = () => active && getActiveWorkspace()?.id === workspaceId;
         void loadMaterialPreview(source, storageKey, tintHex).then((url) => { if (current()) setPreview({ source, storageKey, tintHex, url }); }).catch(() => {
-            if (current()) setPreview({ source, storageKey, tintHex, url: source || "" });
+            if (current()) setPreview(undefined);
         });
         return () => { active = false; };
     }, [source, storageKey, tintHex]);
-    return preview && preview.source === source && preview.storageKey === storageKey && (tintHex || !preview.tintHex) ? preview.url : source;
+    if (preview && preview.source === source && preview.storageKey === storageKey && preview.tintHex === tintHex) return preview.url;
+    return tintHex ? undefined : source;
 }
 
 export function MaterialDetails({ material, tint, expanded = false }: { material: CanvasMaterialData; tint?: MaterialTintColor; expanded?: boolean }) {

@@ -21,6 +21,22 @@ test("MCP content 中的执行错误在历史详情中保留，不改写已有�
     assert.equal(JSON.stringify(thread), before);
 });
 
+test("生成状态回放将提交中、执行中和归档中的任务计入运行中", () => {
+    const summaries = [
+        { submitting: 2, archiving: 3, partial: 1, needs_attention: 2 },
+        { running: 1, submitting: 1, archiving: 1, partial: 0, needs_attention: 0 },
+    ];
+    const items = summaries.map((summary, index) => ({
+        id: `status-${index}`, type: "mcpToolCall", tool: "generation_get_status", status: "completed",
+        result: { content: [{ type: "text", text: JSON.stringify({ total: Object.values(summary).reduce((sum, count) => sum + count, 0), summary }) }] },
+    }));
+    const messages = threadMessages({ id: "thread-1", turns: [{ id: "turn-1", status: "completed", items }] });
+    const first = messages.find(({ itemId }) => itemId === "status-0");
+    assert.equal(first?.detail?.status, "completed");
+    assert.equal(first?.text, "共 8 个任务，排队 0，运行中 5，成功 0，部分完成 1，失败 0，待核对 2");
+    assert.equal(messages.find(({ itemId }) => itemId === "status-1")?.text, "共 3 个任务，排队 0，运行中 3，成功 0，失败 0");
+});
+
 test("线程摘要提取结构化状态类型", () => {
     assert.equal(summarizeCodexThread({ id: "thread-1", status: { type: "notLoaded" } }).status, "notLoaded");
     assert.equal(summarizeCodexThread({ id: "thread-1", status: "idle" }).status, "idle");

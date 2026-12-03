@@ -54,6 +54,7 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     assert.equal(tools.find((item) => item.name === "canvas_delete_folder")?.annotations?.destructiveHint, true);
     assert.ok(tools.find((item) => item.name === "assets_add")?.inputSchema.required?.includes("workspaceId"));
     assert.ok(tools.find((item) => item.name === "canvas_director_orbit")?.inputSchema.required?.includes("targetObjectId"));
+    assert.match(tools.find((item) => item.name === "canvas_get_tool_result")?.description || "", /UUID.*generation_get_status.*generation_get_result/);
     for (const name of ["templates_list", "templates_get", "templates_create", "templates_update", "templates_delete", "templates_instantiate", "templates_insert", "templates_export", "templates_import", "media_get", "media_import", "generation_list_results", "generation_get_result", "generation_resume_task", "generation_get_status", "workbench_image_generate", "workbench_video_generate"]) {
         assert.ok(tools.find((item) => item.name === name)?.inputSchema.required?.includes("workspaceId"), `${name} must require workspaceId`);
     }
@@ -84,6 +85,9 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     assert.match(JSON.stringify(missingRequest.content), /工具 workbench_image_generate 参数错误：requestId.*复用同一 ID/);
     const missingReceiptId = await client.callTool({ name: "canvas_get_tool_result", arguments: {} });
     assert.match(JSON.stringify(missingReceiptId.content), /工具 canvas_get_tool_result 参数错误：requestId.*请提供唯一 requestId/);
+    const generationReceipt = await client.callTool({ name: "canvas_get_tool_result", arguments: { requestId: "generation-1" } });
+    assert.equal(generationReceipt.isError, true);
+    assert.match(JSON.stringify(generationReceipt.content), /UUID.*generation_get_status/);
     const conflict = await client.callTool({ name: "prompts_delete", arguments: { workspaceId: "workspace-a", id: "prompt" } });
     assert.equal(conflict.isError, true);
     assert.match(JSON.stringify(conflict.content), /提示词版本冲突/);

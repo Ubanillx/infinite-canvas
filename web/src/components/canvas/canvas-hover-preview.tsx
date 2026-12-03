@@ -247,7 +247,7 @@ function NodePreviewBody({
     const isVideo = node.type === CanvasNodeType.Video;
     return (
         <MediaPreviewContent
-            title={node.title || t(isVideo ? "assets.kinds.video" : "assets.kinds.image")}
+            title={node.title || t(isVideo ? "canvas.nodeTypes.video" : "assets.kinds.image")}
             src={node.metadata?.content || imagePreview || ""}
             video={isVideo}
             width={node.metadata?.naturalWidth || node.width}
@@ -273,14 +273,13 @@ function AssetPreviewBody({ asset, containerSize, theme, visible }: { asset: Ass
     if (asset.kind === "text") {
         return <TextPreviewContent title={asset.title || t("assets.kinds.text")} subtitle={t("assets.kinds.text")} content={asset.data.content} note={asset.note} tags={asset.tags} theme={theme} />;
     }
-    const isVideo = asset.kind === "video";
     return (
         <MediaPreviewContent
-            title={asset.title || t(isVideo ? "assets.kinds.video" : "assets.kinds.image")}
+            title={asset.title || t("assets.kinds.image")}
             subtitle={assetSummary(asset)}
             tags={asset.tags}
             src={previewSrc || coverSrc}
-            video={isVideo}
+            video={false}
             width={asset.data.width || 800}
             height={asset.data.height || 600}
             containerSize={containerSize}

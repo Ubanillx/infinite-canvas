@@ -151,9 +151,16 @@ export default {
     assets: {
         title: "My Assets",
         library: "Asset library",
-        description: "Manage text, images, videos, materials, and palettes you can reuse on the canvas.",
+        description: "Manage text, images, materials, and palettes for sharing across workspaces and reusing on the canvas.",
         search: "Search assets, tags, materials, or color codes",
         type: "Type",
+        scope: "Asset scope",
+        scopes: { all: "All", workspace: "This workspace", shared: "Shared assets" },
+        share: "Share with all workspaces",
+        shareHint: "Members of other workspaces can view, download, and insert this asset, with editing and deletion reserved for this workspace.",
+        shared: "Shared",
+        sharedFrom: "Shared · {{name}}",
+        saveCopy: "Save to this workspace",
         export: "Export assets",
         import: "Import assets",
         add: "New asset",
@@ -176,7 +183,7 @@ export default {
         importFailed: "Import failed. Select a valid asset package.",
         deleted: "Asset deleted",
         packageName: "my-assets.zip",
-        kinds: { text: "Text", image: "Image", video: "Video", audio: "Audio", palette: "Palette", material: "Material" },
+        kinds: { text: "Text", image: "Image", audio: "Audio", palette: "Palette", material: "Material" },
         fields: {
             title: "Title",
             titleRequired: "Enter a title",
@@ -203,7 +210,6 @@ export default {
         copyText: "Copy text",
         copyPalette: "Copy palette summary",
         downloadImage: "Download image",
-        downloadVideo: "Download video",
         downloadFailed: "Download failed. Please try again.",
     },
     notFound: {
@@ -568,7 +574,7 @@ export default {
         videoFrames: { first: "Capture first frame", last: "Capture last frame", current: "Capture current frame", firstTitle: "{{name}} first frame", lastTitle: "{{name}} last frame", currentTitle: "{{name}} current frame", captured: "Image node created", failed: "Could not capture this frame. Try again." },
         sidePanel: {
             canvas: "Canvas", assets: "Assets", prompts: "Prompts", resize: "Resize left panel", elements: "Canvas elements", select: "Select", searchNodes: "Search nodes", filterNodes: "Filter element types", focusNode: "Focus node", preview: "Large preview", viewList: "Switch to list", viewGrid: "Switch to thumbnails", noNodes: "No nodes on this canvas", emptyNodeHint: "Add elements from the bottom toolbar", noMatchingNodes: "No matching elements", clearFilters: "Clear filters", clearAll: "Clear all", selected: "{{count}} selected", exporting: "Exporting selected elements…", exportName: "canvas-elements-{{count}}", exported: "Exported {{count}} elements", exportFailed: "Export failed. Try again.",
-            addingAssets: "Adding assets…", addedAssets: "Added {{count}} assets", mediaOnly: "Only image and video files are supported", addFailed: "Failed to add assets. Try again.", searchAssets: "Search assets", add: "Add", noAssets: "No assets", noMatchingAssets: "No matching assets", inserted: "Insert into canvas", removeAssetTitle: "Remove this asset?", remove: "Remove", removeAsset: "Remove asset", assetRemoved: "Asset removed",
+            addingAssets: "Adding assets…", addedAssets: "Added {{count}} assets", mediaOnly: "Only image files are supported", addFailed: "Failed to add assets. Try again.", searchAssets: "Search assets", add: "Add", noAssets: "No assets", noMatchingAssets: "No matching assets", inserted: "Insert into canvas", removeAssetTitle: "Remove this asset?", remove: "Remove", removeAsset: "Remove asset", assetRemoved: "Asset removed",
             searchPrompts: "Search prompts or categories", allPromptCategories: "All categories", workspacePrompts: "Workspace prompts", noPrompts: "No prompts", promptCopied: "Prompt copied", copyFailed: "Copy failed", loadFailedRetry: "Load failed. Click to retry.", noMatchingPrompts: "No matching prompts", sourceEmpty: "No prompts from this source", viewDetails: "View details",
             filter: { image: "Image", video: "Video", text: "Text", audio: "Audio", config: "Configuration", group: "Group", palette: "Palette", material: "Material" },
         },

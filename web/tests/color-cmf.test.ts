@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { parseColorBookAse, parseColorBookCsv, parseColorBookJson, exportColorBook } from "../src/lib/color/ase-parser";
 import { ciede2000, extractDominantColorsFromImage, findNearestColor, hexToRgb, labToRgb, normalizeHex, rgbToHex, rgbToLab } from "../src/lib/color/color-math";
 import { STANDARD_COLOR_BOOK_CATALOG, furnitureColorBook, getLoadedStandardColorBook, loadAllStandardColorBooks, loadStandardColorBook, searchColorBook } from "../src/lib/color/color-books";
-import { formatMaterialPromptBlock, formatPalettePromptBlock } from "../src/lib/color/prompt-format";
+import { formatCmfCompositionDirective, formatMaterialPromptBlock, formatPalettePromptBlock } from "../src/lib/color/prompt-format";
 import { CanvasNodeType, type CanvasConnection, type CanvasMaterialData, type CanvasNodeData, type CanvasPaletteData } from "../src/types/canvas";
 
 const palette: CanvasPaletteData = { swatches: [
@@ -188,14 +188,16 @@ test("formats labeled swatches, normalized weights and material constraints", ()
     expect(colors).toContain("图2的 C1：暖燕麦 · CMF-001 · #D7C5AA，占比 75%，应用部位：沙发主体");
     expect(colors).toContain("占比 25%");
     expect(colors).toContain("柔和日光");
-    expect(colors).toContain("严禁将色卡卡片、色块边框或编号文字渲染进最终画面");
+    expect(colors).toContain("自然应用于对应家具部件表面");
+    expect(colors).not.toMatch(/色卡卡片|色块边框|编号文字/);
     const texture = formatMaterialPromptBlock("图3", "Fabric", material, palette.swatches[0]);
-    for (const term of ["图3", "布艺", "哑光", "细纹", "FB-042", "紧密斜纹", "#D7C5AA", "缝线和褶皱", "严禁"]) expect(texture).toContain(term);
+    for (const term of ["图3表面已按目标色", "布艺", "哑光", "细纹", "FB-042", "紧密斜纹", "#D7C5AA", "织纹", "缝线", "褶皱"]) expect(texture).toContain(term);
+    expect(texture).not.toMatch(/小样|样卡边框|标签/);
 });
 
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 if (!originalStorage) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem: () => {} } });
-const { buildNodeGenerationContext, hydrateNodeGenerationContext } = await import("../src/components/canvas/canvas-node-generation");
+const { buildNodeGenerationContext, buildNodeGenerationInputs, hydrateNodeGenerationContext } = await import("../src/components/canvas/canvas-node-generation");
 const { formatNodeCompanionText } = await import("../src/lib/canvas/canvas-resource-references");
 const { createZip } = await import("../src/lib/zip");
 const { readAssetPackage } = await import("../src/pages/assets/asset-transfer");
@@ -271,7 +273,7 @@ test("direct and Composer generation label both modalities and upload synthesize
     expect(direct.referenceImages.map(({ id }) => id)).toEqual(["photo", "colors", "fabric", "raw"]);
     expect(direct.prompt).toStartWith("Render a sofa");
     expect(direct.prompt).toContain(`${imageReferenceLabel(1)}的 C1`);
-    expect(direct.prompt).toContain(`${imageReferenceLabel(2)}中的小样已按目标色`);
+    expect(direct.prompt).toContain(`${imageReferenceLabel(2)}表面已按目标色`);
     expect(direct.textCount).toBe(1);
     expect(labels).toEqual(["C1", "C2"]);
     const result = await hydrateNodeGenerationContext(direct);
@@ -286,7 +288,7 @@ test("direct and Composer generation label both modalities and upload synthesize
     const composer = await hydrateNodeGenerationContext(buildNodeGenerationContext(config.id, composerGraph, connections, prompt));
     expect(composer.referenceImages.map(({ id, storageKey }) => [id, storageKey])).toEqual([["fabric", undefined], ["colors", undefined]]);
     expect(composer.prompt).toStartWith(`Use ${imageReferenceLabel(0)} and ${imageReferenceLabel(1)}`);
-    expect(composer.prompt).toContain(`${imageReferenceLabel(0)}中的小样已按目标色`);
+    expect(composer.prompt).toContain(`${imageReferenceLabel(0)}表面已按目标色`);
     expect(composer.prompt).toContain(`${imageReferenceLabel(1)}的 C1`);
     expect(composer.prompt.match(/材质约束/g)).toHaveLength(1);
 
@@ -301,6 +303,119 @@ test("direct and Composer generation label both modalities and upload synthesize
     const off = { ...fabric, metadata: { ...fabric.metadata, material: { ...material, followUpstreamPalette: false } } };
     const offResult = await hydrateNodeGenerationContext(buildNodeGenerationContext(config.id, [config, off, colors], connections, ""));
     expect(offResult.referenceImages.find(({ id }) => id === "fabric")?.storageKey).toBe("image:fabric");
+}));
+
+test("uses one final full-frame composition directive for a palette and three materials", () => withColorCanvas(async () => {
+    const config = node("config", CanvasNodeType.Config, {});
+    const resources = [node("palette", CanvasNodeType.Palette, { palette }), ...(["fabric", "stone", "metal"] as const).map((category) =>
+        node(category, CanvasNodeType.Material, { material: { ...material, category }, content: baseImage }))];
+    const connections = resources.map(({ id }) => edge(id, config.id));
+    const mentions = `Render ${resources.map(({ id }) => `@[node:${id}]`).join(" ")} and repeat @[node:stone].`;
+    const contexts = [
+        buildNodeGenerationContext(config.id, [config, ...resources], connections, "Render a sofa"),
+        buildNodeGenerationContext(config.id, [{ ...config, metadata: { composerContent: mentions } }, ...resources], connections, mentions),
+    ];
+    for (const context of contexts) {
+        const blocks = context.prompt.split("\n\n");
+        expect(context.referenceImages.map(({ id }) => id)).toEqual(resources.map(({ id }) => id));
+        expect(blocks.filter((block) => block.includes("全画幅"))).toHaveLength(1);
+        expect(blocks.at(-1)).toContain("全画幅");
+        expect(context.prompt).not.toMatch(/小样|样卡边框|色卡卡片/);
+        const hardSurfaces = blocks.filter((block) => /材质：(?:石材|金属)/.test(block));
+        expect(hardSurfaces).toHaveLength(2);
+        for (const block of hardSurfaces) {
+            expect(block).toContain("反射");
+            expect(block).not.toMatch(/织纹|缝线|褶皱/);
+        }
+    }
+}));
+
+test("reuses an overwritten image prompt without duplicating CMF blocks", () => withColorCanvas(async () => {
+    const image = node("image", CanvasNodeType.Image, { content: baseImage });
+    const resources = [
+        node("palette", CanvasNodeType.Palette, { palette }),
+        node("fabric", CanvasNodeType.Material, { material, content: baseImage }),
+        node("stone", CanvasNodeType.Material, { material: { ...material, category: "stone" } }),
+    ];
+    const nodes = [image, ...resources];
+    const connections = resources.map(({ id }) => edge(id, image.id));
+    const context = buildNodeGenerationContext(image.id, nodes, connections, "Render a sofa");
+    const repeated = buildNodeGenerationContext(image.id, nodes, connections, context.prompt);
+    expect(repeated.prompt).toBe(context.prompt);
+    expect(repeated.prompt.match(/【配色约束｜/g)).toHaveLength(1);
+    expect(repeated.prompt.match(/【材质约束｜/g)).toHaveLength(2);
+    expect(repeated.prompt.split(formatCmfCompositionDirective())).toHaveLength(2);
+}));
+
+test("Composer skips CMF blocks already present alongside mentions", () => withColorCanvas(async () => {
+    const mentions = "Compare @[node:fabric] and @[node:palette].";
+    const config = node("config", CanvasNodeType.Config, { composerContent: mentions });
+    const resources = [node("palette", CanvasNodeType.Palette, { palette }), node("fabric", CanvasNodeType.Material, { material, content: baseImage })];
+    const nodes = [config, ...resources];
+    const connections = resources.map(({ id }) => edge(id, config.id));
+    const context = buildNodeGenerationContext(config.id, nodes, connections, mentions);
+    const [, ...blocks] = context.prompt.split("\n\n");
+    const repeated = buildNodeGenerationContext(config.id, nodes, connections, [mentions, ...blocks].join("\n\n"));
+    expect(repeated.prompt).toBe(context.prompt);
+    expect(repeated.referenceImages.map(({ id }) => id)).toEqual(["fabric", "palette"]);
+    const regeneratedFromSaved = buildNodeGenerationContext(config.id, nodes, connections, context.prompt);
+    expect(regeneratedFromSaved.prompt).toBe(context.prompt);
+    expect(regeneratedFromSaved.prompt.match(/【配色约束｜/g)).toHaveLength(1);
+    expect(regeneratedFromSaved.prompt.match(/【材质约束｜/g)).toHaveLength(1);
+    expect(regeneratedFromSaved.prompt.split(formatCmfCompositionDirective())).toHaveLength(2);
+}));
+
+test.each(["text", "video", "audio"] as const)("keeps CMF constraints without a photo directive in %s mode", (mode) => withColorCanvas(async () => {
+    const config = node("config", CanvasNodeType.Config, {});
+    const colors = node("palette", CanvasNodeType.Palette, { palette });
+    const fabric = node("fabric", CanvasNodeType.Material, { material, content: baseImage });
+    const connections = [colors, fabric].map(({ id }) => edge(id, config.id));
+    const prompt = "Describe the sofa";
+    const mentions = `${prompt} with @[node:palette] and @[node:fabric].`;
+    const composer = { ...config, metadata: { composerContent: mentions } };
+    for (const [source, input] of [[config, prompt], [composer, mentions], [composer, prompt]] as const) {
+        const context = buildNodeGenerationContext(config.id, [source, colors, fabric], connections, input, 0, mode);
+        expect(context.prompt).toContain("【配色约束｜");
+        expect(context.prompt).toContain("【材质约束｜");
+        expect(context.prompt).not.toContain(formatCmfCompositionDirective());
+    }
+}));
+
+test("adds the composition directive only for CMF resources used in generation", () => {
+    const config = node("config", CanvasNodeType.Config, {});
+    const photo = node("photo", CanvasNodeType.Image, { content: baseImage });
+    const text = node("text", CanvasNodeType.Text, { content: "Soft daylight" });
+    const textureless = node("stone", CanvasNodeType.Material, { material: { ...material, category: "stone" } });
+    const mentions = "Render @[node:photo] in @[node:text].";
+    const composer = { ...config, metadata: { composerContent: mentions } };
+    const connections = [photo, text].map(({ id }) => edge(id, config.id));
+    expect(buildNodeGenerationContext(config.id, [config, photo, text], connections, "Render").prompt).not.toContain("全画幅");
+    const allConnections = [...connections, edge(textureless.id, config.id)];
+    expect(buildNodeGenerationContext(config.id, [composer, photo, text, textureless], allConnections, mentions).prompt).not.toContain("全画幅");
+    expect(buildNodeGenerationContext(config.id, [config, textureless], allConnections, "Render").prompt.match(/全画幅/g)).toHaveLength(1);
+    expect(buildNodeGenerationContext(config.id, [composer, textureless], allConnections, "Use @[node:stone]").prompt.match(/全画幅/g)).toHaveLength(1);
+});
+
+test("keeps unresolved texture and image keys out of generation URLs until hydration", () => withColorCanvas(async () => {
+    const config = node("config", CanvasNodeType.Config, {});
+    const stone = { ...material, category: "stone" as const, dyeable: false };
+    const resources = [
+        node("raw", CanvasNodeType.Material, { material: stone, content: "image:raw", storageKey: "image:raw" }),
+        node("key-only", CanvasNodeType.Material, { material: stone, storageKey: "image:key-only" }),
+        node("photo", CanvasNodeType.Image, { content: "image:unresolved", storageKey: "image:photo" }),
+    ];
+    const nodes = [config, ...resources];
+    const connections = resources.map(({ id }) => edge(id, config.id));
+    const expected = resources.map(({ metadata }) => ({ dataUrl: "", storageKey: metadata?.storageKey }));
+    for (const previewOnly of [false, true]) {
+        const inputs = buildNodeGenerationInputs(config.id, nodes, connections, previewOnly);
+        expect(inputs).toMatchObject(expected.map((image) => ({ image })));
+    }
+    const context = buildNodeGenerationContext(config.id, nodes, connections, "Render");
+    expect(context.referenceImages).toMatchObject(expected);
+    expect(context.materialTints).toBeUndefined();
+    const hydrated = await hydrateNodeGenerationContext(context);
+    expect(hydrated.referenceImages).toMatchObject(expected.map((image) => ({ ...image, dataUrl: baseImage })));
 }));
 
 test("material texture keys remain protected in the workspace assets and canvas domains", () => {

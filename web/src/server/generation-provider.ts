@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { fileTypeFromBuffer } from "file-type";
 import { computeVideoSize, imageSizePresets, inferVideoRatio, clampVideoSeconds } from "../lib/media-size";
 import { openRemoteMedia } from "./remote-media";
 import { GENERATION_JSON_LIMIT_BYTES, GENERATION_MEDIA_LIMIT_BYTES, readGenerationBytes } from "./generation-media";
@@ -106,6 +107,14 @@ function unwrap(payload: any) {
     return payload?.data && !Array.isArray(payload.data) ? payload.data : payload;
 }
 
+async function normalizeMediaMime(bytes: Buffer, declared: string) {
+    const mimeType = declared.split(";")[0].trim().toLowerCase();
+    const detected = await fileTypeFromBuffer(bytes).catch(() => undefined);
+    if (detected?.mime) return detected.mime;
+    if (/^(?:image|video|audio)\//.test(mimeType) && mimeType !== "image/svg+xml" && /^<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(bytes.toString("utf8").trimStart())) return "text/html";
+    return mimeType;
+}
+
 async function remoteBytes(url: string, signal?: AbortSignal): Promise<GenerationMedia> {
     const source = new URL(url);
     const response = await openRemoteMedia(source, signal || new AbortController().signal);
@@ -113,7 +122,8 @@ async function remoteBytes(url: string, signal?: AbortSignal): Promise<Generatio
     let bytes: Buffer;
     try { bytes = await readGenerationBytes(response, GENERATION_MEDIA_LIMIT_BYTES, response.headers["content-length"]); }
     catch (error) { response.destroy(); throw error; }
-    return { bytes, mimeType: String(response.headers["content-type"] || "application/octet-stream").split(";")[0] };
+    const mimeType = await normalizeMediaMime(bytes, response.headers["content-type"] || "");
+    return { bytes, mimeType: mimeType || "application/octet-stream" };
 }
 
 function imageOutput(value: unknown): OutputDescriptor {
@@ -127,14 +137,17 @@ function imageOutput(value: unknown): OutputDescriptor {
 export async function downloadOutput(channel: ResolvedGenerationChannel, output: OutputDescriptor, signal?: AbortSignal, request: ProviderRequest = requestGenerationProvider): Promise<GenerationMedia> {
     if (output.kind === "remote") return remoteBytes(output.url, signal);
     if (output.kind === "inline") {
-        const match = /^data:(image\/[a-zA-Z0-9.+-]+|video\/[a-zA-Z0-9.+-]+|audio\/[a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(output.dataUrl);
+        const match = /^data:(?:((?:image|video|audio)\/[a-z0-9.+-]+|application\/octet-stream)(?:;[^;,\r\n]+)*)?;base64,([a-z0-9+/=]+)$/i.exec(output.dataUrl);
         if (!match) throw new Error("无效的生成媒体数据");
         if (Buffer.byteLength(match[2], "base64") > GENERATION_MEDIA_LIMIT_BYTES) throw new Error("生成媒体大小超过现有媒体边界");
-        return { bytes: Buffer.from(match[2], "base64"), mimeType: match[1] };
+        const bytes = Buffer.from(match[2], "base64");
+        const mimeType = await normalizeMediaMime(bytes, match[1] || "");
+        return { bytes, mimeType: mimeType || "application/octet-stream" };
     }
     if (!/^(?:videos\/[^/]+\/content|files\/[^/]+:download(?:\?alt=media)?)$/.test(output.path) || output.path.includes("..")) throw new Error("无效的供应商媒体路径");
     const response = await call(toChannel(channel), output.path, "GET", undefined, request, signal);
-    return { bytes: response.bytes, mimeType: response.headers["content-type"]?.split(";")[0] || "video/mp4" };
+    const mimeType = await normalizeMediaMime(response.bytes, response.headers["content-type"] || "");
+    return { bytes: response.bytes, mimeType: mimeType || "video/mp4" };
 }
 
 function toChannel(channel: ResolvedGenerationChannel): GenerationChannel { return { ...channel, channelId: channel.id }; }
@@ -222,7 +235,10 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
         const items = payload.candidates?.flatMap((candidate: any) => candidate.content?.parts || []) || [];
         const media = items.map((part: any) => part.inlineData || part.inline_data).filter(Boolean);
         if (!media.length) throw new ProviderRequestError("供应商未返回图片", 200, "definitive");
-        return media.map((item: any) => ({ kind: "inline", dataUrl: `data:${item.mimeType || item.mime_type || "image/png"};base64,${item.data}` }));
+        return media.map((item: any) => {
+            const mimeType = (item.mimeType || item.mime_type || "image/png").split(";")[0].trim();
+            return { kind: "inline", dataUrl: `data:${mimeType};base64,${item.data}` };
+        });
     }
     const common = { model: channel.model, prompt, n: 1, ...(/gpt-image/.test(channel.model) && !(images.length && channel.apiFormat === "ark") ? {} : { response_format: "b64_json" }), output_format: "png", ...(quality ? { quality } : {}), ...(size ? { size } : {}), ...(input.background?.trim().toLowerCase() === "transparent" ? { background: "transparent" } : {}) };
     if (images.length && channel.apiFormat !== "ark") {

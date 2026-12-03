@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import { placeCaretAtEnd, removeActiveMention, textBeforeCaret } from "@/lib/canvas/contenteditable";
 import i18n from "@/i18n";
 import { canvasThemes } from "@/lib/canvas-theme";
+import { resolvedMediaUrl } from "@/services/workspace-media";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { NodeGenerationInput } from "./canvas-node-generation";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
@@ -270,18 +271,24 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     } else if (input.type === "image" && input.image) {
         const image = document.createElement("img");
         const { dataUrl, storageKey } = input.image;
-        if (dataUrl) image.src = dataUrl;
+        const usableDataUrl = resolvedMediaUrl(dataUrl, storageKey);
+        if (usableDataUrl && !input.materialTintHex) image.src = usableDataUrl;
+        else image.hidden = true;
         image.alt = input.title;
         image.className = "size-6 rounded object-cover";
         wrapper.className = "mx-px inline-flex size-6 items-center justify-center overflow-hidden rounded align-middle";
         wrapper.appendChild(image);
-        if (input.materialTintHex || (!dataUrl && storageKey)) {
-            void loadMaterialPreview(dataUrl, storageKey, input.materialTintHex).then((url) => { if (url) image.src = url; }).catch(() => undefined);
+        if (input.materialTintHex || (!usableDataUrl && storageKey)) {
+            void loadMaterialPreview(usableDataUrl, storageKey, input.materialTintHex).then((url) => {
+                if (!url) return;
+                image.src = url;
+                image.hidden = false;
+            }).catch(() => undefined);
         }
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (image.hasAttribute("src")) onImagePreview(image.src);
+            if (!image.hidden && Boolean(image.getAttribute("src")) && image.complete && image.naturalWidth > 0) onImagePreview(image.src);
         });
     } else {
         wrapper.title = input.type === "group" ? input.title : input.text || input.title;

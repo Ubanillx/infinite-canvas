@@ -1,4 +1,4 @@
-import { App, Button, Form, Input, Modal, Segmented, Select, Tag } from "antd";
+import { App, Button, Form, Input, Modal, Segmented, Select, Switch, Tag } from "antd";
 import { Upload, ZoomIn } from "lucide-react";
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -16,7 +16,7 @@ import { useAssetStore, type Asset, type AssetDraft, type ImageAsset } from "@/s
 
 const creatableKinds = ["material", "palette", "image", "text"] as const;
 type CreateKind = (typeof creatableKinds)[number];
-type Values = Pick<Asset, "title" | "tags" | "source" | "note"> & { content?: string };
+type Values = Pick<Asset, "title" | "tags" | "source" | "note" | "shared"> & { content?: string };
 type Props = { asset: Asset | null; initialKind: CreateKind; readOnly: boolean; onClose: () => void };
 
 export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Props) {
@@ -40,6 +40,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
         tags: asset?.tags || [],
         source: asset ? asset.source : t("assets.manual"),
         note: asset?.note,
+        shared: asset?.shared ?? false,
         content: asset?.kind === "text" ? asset.data.content : "",
     };
     const title = Form.useWatch("title", form) ?? initialValues.title;
@@ -50,12 +51,11 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
     function makeDraft(values: Values): AssetDraft | null {
         const base = {
             title: values.title.trim(), tags: values.tags || [], source: values.source?.trim(), note: values.note?.trim(),
-            coverUrl: asset?.coverUrl || "", metadata: asset?.metadata ?? { source: "manual" },
+            coverUrl: asset?.coverUrl || "", metadata: asset?.metadata ?? { source: "manual" }, shared: values.shared ?? false,
         };
         if (kind === "text") return { ...base, kind, data: { content: values.content?.trim() || "" } };
         if (kind === "palette") return { ...base, kind, data: palette };
-        if (asset?.kind === "video") return { ...base, kind: "video", data: asset.data };
-        if (!image || kind === "video") return null;
+        if (!image) return null;
         if (kind === "material") return { ...base, kind, coverUrl: image.dataUrl, data: { ...image, material } };
         const customCover = asset?.kind === "image" && asset.coverUrl !== asset.data.dataUrl && !asset.coverUrl.startsWith("blob:") && asset.coverUrl;
         return { ...base, kind, coverUrl: customCover || image.dataUrl, data: image };
@@ -65,7 +65,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
     const { previewSrc } = useAssetVisualPreview(draft);
     const canEnlarge = kind === "palette" ? palette.swatches.length > 0
         : kind === "text" ? Boolean(content.trim())
-        : kind !== "video" && Boolean(previewSrc);
+        : Boolean(previewSrc);
     const tint = material.dyeable ? material.tintColor : undefined;
     const displayTitle = title || t("assets.untitled");
     const assetNote = note?.trim();
@@ -166,6 +166,9 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                                     <Input placeholder={t("assets.fields.sourcePlaceholder")} />
                                 </Form.Item>
                             </div>
+                            <Form.Item name="shared" valuePropName="checked" label={t("assets.share")} extra={t("assets.shareHint")}>
+                                <Switch aria-label={t("assets.share")} />
+                            </Form.Item>
                             <Form.Item name="note" label={t("assets.fields.note")} className="mb-0">
                                 <Input.TextArea rows={3} placeholder={t("assets.fields.optional")} />
                             </Form.Item>
@@ -181,7 +184,6 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                             }}
                             onPointerLeave={() => setPreviewHovered(false)}>
                             {kind === "palette" ? <PaletteStrip swatches={palette.swatches} className="aspect-[4/3] w-full bg-muted" /> :
-                                kind === "video" && previewSrc ? <video src={previewSrc} poster={asset?.coverUrl || undefined} controls preload="metadata" className="aspect-[4/3] w-full bg-muted object-contain" /> :
                                 kind !== "text" && previewSrc ? <img src={previewSrc} alt="" className="aspect-[4/3] w-full object-cover" /> :
                                 <div className="flex aspect-[4/3] items-center overflow-hidden bg-muted p-4 text-sm text-muted-foreground">
                                     <p className="line-clamp-6 whitespace-pre-wrap break-words">{kind === "text" ? content || t("assets.fields.textContent") : t(kind === "material" ? "cmf.noTexture" : "assets.noCover")}</p>

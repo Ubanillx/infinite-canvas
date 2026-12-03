@@ -1,22 +1,14 @@
 import { useMemo, useState } from "react";
-import { Button, Empty, Image, Input, Modal, Pagination, Tag } from "antd";
+import { App, Button, Empty, Image, Input, Modal, Pagination, Tag } from "antd";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { assetSearchText, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
-import { assetKinds, useAssetStore, type Asset, type MaterialAsset, type PaletteAsset } from "@/stores/use-asset-store";
+import { assetSearchText, prepareAssetInsertPayload, useAssetVisualPreview, type InsertAssetPayload } from "@/lib/assets/asset-helpers";
+import { assetKinds, useVisibleAssets, type Asset } from "@/stores/use-asset-store";
+import { getActiveWorkspace } from "@/lib/workspace";
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "./nodes/palette-material-nodes";
 
-export type InsertAssetPayload = { kind: "text"; content: string; title: string } | { kind: "image"; dataUrl: string; title: string; storageKey?: string } | { kind: "video"; url: string; title: string; storageKey?: string; width?: number; height?: number }
-    | Pick<PaletteAsset, "kind" | "title" | "data"> | (Pick<MaterialAsset, "kind" | "title" | "data"> & { assetId: string });
-
-export function buildInsertPayload(asset: Asset): InsertAssetPayload {
-    if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
-    if (asset.kind === "video") return { kind: "video", url: asset.data.url, storageKey: asset.data.storageKey, title: asset.title, width: asset.data.width, height: asset.data.height };
-    if (asset.kind === "palette") return { kind: "palette", title: asset.title, data: asset.data };
-    if (asset.kind === "material") return { kind: "material", title: asset.title, data: asset.data, assetId: asset.id };
-    return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
-}
+export { buildInsertPayload, type InsertAssetPayload } from "@/lib/assets/asset-helpers";
 
 type Props = {
     open: boolean;
@@ -37,7 +29,7 @@ export function AssetPickerModal({ open, onInsert, onClose, flat = false }: Prop
 
 const PAGE_SIZE = 8;
 
-function PickerCard({ asset, onPreview, onInsert }: { asset: Asset; onPreview: () => void; onInsert: () => void }) {
+function PickerCard({ asset, onPreview, onInsert, disabled }: { asset: Asset; onPreview: () => void; onInsert: () => void; disabled: boolean }) {
     const { t } = useTranslation();
     const { coverSrc } = useAssetVisualPreview(asset);
     return (
@@ -52,10 +44,11 @@ function PickerCard({ asset, onPreview, onInsert }: { asset: Asset; onPreview: (
                     <span className="line-clamp-1 text-xs font-medium text-foreground">{asset.title}</span>
                     <Tag className="m-0 shrink-0 text-[10px]">{t(`assets.kinds.${asset.kind}`)}</Tag>
                 </div>
+                {asset.ownerWorkspaceName && <p className="truncate px-2.5 pb-2 text-[11px] text-muted-foreground">{t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}</p>}
                 {asset.kind === "material" && <div className="px-2.5 pb-2.5 text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
             </button>
             <div className="border-t border-border p-2">
-                <button type="button" onClick={onInsert} className="h-8 w-full rounded-md border border-border bg-card text-xs font-medium text-foreground transition hover:bg-muted focus-visible:bg-muted focus-visible:outline-none">{t("canvas.assetPicker.insert")}</button>
+                <button type="button" disabled={disabled} onClick={onInsert} className="h-8 w-full rounded-md border border-border bg-card text-xs font-medium text-foreground transition hover:bg-muted focus-visible:bg-muted focus-visible:outline-none disabled:opacity-50">{t("canvas.assetPicker.insert")}</button>
             </div>
         </div>
     );
@@ -63,12 +56,23 @@ function PickerCard({ asset, onPreview, onInsert }: { asset: Asset; onPreview: (
 
 function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayload) => void; flat: boolean }) {
     const { t } = useTranslation();
-    const assets = useAssetStore((state) => state.assets);
+    const { message } = App.useApp();
+    const assets = useVisibleAssets();
+    const [inserting, setInserting] = useState(false);
+    const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState("all");
     const [page, setPage] = useState(1);
     const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
-    const kindOptions = ["all", ...(flat ? ["text", "image", "video"] : assetKinds)];
+    const kindOptions = ["all", ...(flat ? ["text", "image"] : assetKinds)];
+
+    const insert = async (asset: Asset) => {
+        if (inserting) return;
+        setInserting(true);
+        try { onInsert(await prepareAssetInsertPayload(asset)); }
+        catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
+        finally { setInserting(false); }
+    };
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
@@ -83,7 +87,7 @@ function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayloa
     const hasFilters = Boolean(keyword.trim() || kindFilter !== "all");
 
     const imageAsset = previewAsset?.kind === "image" || previewAsset?.kind === "material" ? previewAsset : null;
-    const { coverSrc, previewSrc } = useAssetVisualPreview(previewAsset);
+    const { previewSrc } = useAssetVisualPreview(previewAsset);
 
     return (
         <div className="flex h-full min-h-0 flex-col gap-4">
@@ -123,7 +127,7 @@ function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayloa
                 {visible.length ? (
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                         {visible.map((asset) => (
-                            <PickerCard key={asset.id} asset={asset} onPreview={() => setPreviewAsset(asset)} onInsert={() => onInsert(buildInsertPayload(asset))} />
+                            <PickerCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} disabled={inserting || readOnly} onPreview={() => setPreviewAsset(asset)} onInsert={() => void insert(asset)} />
                         ))}
                     </div>
                 ) : (
@@ -140,7 +144,6 @@ function MyAssetsTab({ onInsert, flat }: { onInsert: (payload: InsertAssetPayloa
             )}
             {imageAsset ? <Image src={previewSrc} alt={imageAsset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: (open) => !open && setPreviewAsset(null) }} /> : null}
             <Modal title={previewAsset?.title} open={!!previewAsset && !imageAsset} onCancel={() => setPreviewAsset(null)} footer={null} width={720} centered destroyOnHidden classNames={flat ? { root: "image-workbench-overlay" } : undefined} styles={flat ? { container: { boxShadow: "none", border: "1px solid var(--border)" } } : undefined}>
-                {previewAsset?.kind === "video" ? <video src={previewSrc} poster={coverSrc || undefined} controls className="max-h-[70dvh] w-full rounded-md" /> : null}
                 {previewAsset?.kind === "text" ? <div className="thin-scrollbar max-h-[70dvh] overflow-y-auto whitespace-pre-wrap break-words text-sm leading-6">{previewAsset.data.content}</div> : null}
                 {previewAsset?.kind === "palette" ? <div className="space-y-3"><PaletteStrip swatches={previewAsset.data.swatches} className="h-20 rounded" /><PaletteDetails palette={previewAsset.data} /></div> : null}
             </Modal>

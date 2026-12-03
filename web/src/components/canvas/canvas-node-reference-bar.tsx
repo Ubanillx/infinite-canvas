@@ -7,6 +7,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { getGroupResourceNodes } from "@/lib/canvas/canvas-resource-references";
 import { getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
+import { resolvedMediaUrl } from "@/services/workspace-media";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData, type MaterialTintColor } from "@/types/canvas";
 import { MaterialDetails, PaletteDetails, PaletteStrip, useMaterialPreview } from "./nodes/palette-material-nodes";
@@ -35,9 +36,11 @@ function ReferenceItem({ node, tint, onRemove }: { node: CanvasNodeData; tint?: 
     const resource = getNodeDefinition(node.type)?.resource?.(node);
     const isMaterial = node.type === CanvasNodeType.Material;
     const palette = node.type === CanvasNodeType.Palette ? node.metadata?.palette : undefined;
-    const materialUrl = useMaterialPreview(isMaterial ? node.metadata?.content : undefined, isMaterial ? node.metadata?.storageKey : undefined, tint?.hex);
-    const content = materialUrl || node.metadata?.content || resource?.url;
-    const thumbnail = (tint ? undefined : previewUrlFor(node.metadata?.storageKey)) || content;
+    const { content: source, storageKey } = node.metadata || {};
+    const rawContent = resolvedMediaUrl(source, storageKey) || resolvedMediaUrl(resource?.url, storageKey);
+    const materialUrl = useMaterialPreview(isMaterial ? rawContent : undefined, isMaterial ? storageKey : undefined, tint?.hex);
+    const content = isMaterial ? materialUrl : rawContent;
+    const thumbnail = (tint ? undefined : previewUrlFor(storageKey)) || content;
     const Icon = isMaterial ? SwatchBook : palette ? Palette : resource?.kind === "image" || node.type === CanvasNodeType.Image ? ImageIcon : resource?.kind === "video" || node.type === CanvasNodeType.Video ? Video : resource?.kind === "audio" || node.type === CanvasNodeType.Audio ? Music2 : resource?.kind === "text" || node.type === CanvasNodeType.Text ? FileText : Puzzle;
     return (
         <Popover placement="topLeft" mouseEnterDelay={0.15} trigger={["hover", "focus", "click"]} content={<ReferencePreview node={node} content={content} tint={tint} />}>

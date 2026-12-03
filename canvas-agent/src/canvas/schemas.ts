@@ -20,7 +20,7 @@ const materialDataSchema = z.object({
 });
 const nodePlacementSchema = z.object({ title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional() });
 const imageSourceSchema = z.object({ imageUrl: z.string().optional(), storageKey: z.string().min(1).optional() });
-const assetFields = imageSourceSchema.extend({ title: z.string().trim().min(1), content: z.string().optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional(), palette: paletteDataSchema.optional() });
+const assetFields = imageSourceSchema.extend({ title: z.string().trim().min(1), content: z.string().optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional(), shared: z.boolean().optional(), palette: paletteDataSchema.optional() });
 const assetCreateSchema = workspaceTarget.merge(assetFields).extend({ kind: z.enum(["text", "image", "palette", "material"]), material: materialDataSchema.optional() });
 const templateSourceFields = z.object({ selectionNodeIds: z.array(z.string().min(1)).min(1).optional(), includeDependencies: z.boolean().optional(), inputSlots: z.record(z.object({ name: z.string().trim().min(1), description: z.string(), required: z.boolean() }).nullable()).optional() });
 const templateUseFields = z.object({ keepExamples: z.boolean().optional(), inputs: z.record(z.union([z.string(), z.object({ storageKey: z.string().min(1), naturalWidth: z.number().positive(), naturalHeight: z.number().positive(), bytes: z.number().positive(), mimeType: z.string().min(1) })])).optional(), replacements: z.record(z.string().min(1)).optional() });
@@ -200,7 +200,7 @@ export const toolInputSchemas = {
     prompts_update: workspaceTarget.extend({ id: z.string().min(1) }).merge(promptFields.partial()),
     prompts_delete: workspaceTarget.extend({ id: z.string().min(1) }),
     color_books_query: z.object({ bookId: z.string().min(1).optional(), keyword: z.string().optional(), family: z.string().optional(), matchHex: hexSchema.optional(), limit: z.number().int().min(1).max(50).optional() }),
-    assets_list: workspaceTarget.extend({ kind: z.enum(["all", "text", "image", "video", "palette", "material"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
+    assets_list: workspaceTarget.extend({ kind: z.enum(["all", "text", "image", "palette", "material"]).optional(), scope: z.enum(["all", "workspace", "shared"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
     assets_add: assetCreateSchema,
     assets_get: workspaceTarget.extend({ assetId: z.string().min(1) }),
     assets_create: assetCreateSchema,
@@ -235,7 +235,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_update_folder: "重命名或移动画布文件夹，parentId=null 移到根目录。拒绝移动到自身或子文件夹，返回已提交 revision。",
     canvas_delete_folder: "永久删除文件夹及全部子文件夹和其中的画布，不可恢复。包含当前打开画布时先返回画布库；返回实际删除的文件夹/画布 ID 与 revision。",
     canvas_get_state: "读取当前网页画布的节点、连线、选区和视口。",
-    canvas_get_tool_result: "按原 requestId 查询一次画布工具操作的回执状态。返回 pending、completed、failed、unknown 或 not_found；unknown 和 not_found 都不能证明操作未执行，需核对原目标，不要自动重做。查询不会再次执行操作。",
+    canvas_get_tool_result: "仅用画布工具返回的原 UUID requestId 查询操作回执。返回 pending、completed、failed、unknown 或 not_found。遇到 unknown 或 not_found 时先核对原目标，避免自动重做。查询不会再次执行操作。查询持久化图片、视频、文本或音频生成任务，请使用 generation_get_status 或 generation_get_result。",
     canvas_get_selection: "读取当前网页画布选中的节点。",
     canvas_export_snapshot: "导出当前画布快照，用于理解布局。",
     canvas_director_scene: "读取当前画布中已打开的 3D 导演台场景对象、目标坐标和现有镜头。nodeId 必须是已打开的导演台节点；仅在该网页画布和当前工作区有效。",
@@ -277,12 +277,12 @@ export const toolDescriptions: Record<ToolName, string> = {
     prompts_update: "按 workspaceId 和 id 部分更新自建提示词，仅修改提供的字段；coverDataUrl=null 删除封面，shared=true 显式共享。等待服务端提交后返回条目。",
     prompts_delete: "永久删除指定工作区拥有的自建提示词。拒绝其他工作区共享条目与外部来源，服务端确认后返回 committed。",
     color_books_query: "只读查询色卡簿。内置 ID：builtin-furniture-cmf（家具快速配色）、standard-pantone-tcx（纺织面料）、standard-pantone-tpg（硬质表面、PE 藤、塑料）、standard-ral-k7（金属框架、粉末喷涂）、standard-pantone-c（涂层纸印刷与包装）、standard-pantone-u（非涂层纸印刷与包装）。省略 bookId 时查询全部内置色卡和当前浏览器导入的色卡包。支持 keyword、family 过滤，提供 matchHex 时按屏幕参考色的 CIEDE2000 色差升序返回最近色号，limit 为 1–50，默认检索 20 条、匹配 10 条。各体系色号及参考色须分别使用，生产以实物样板为准。",
-    assets_list: "列出指定工作区的素材，支持 kind（all/text/image/video/palette/material）、keyword（含色号、材质编码与质感描述）和分页，返回摘要及封面。",
+    assets_list: "列出素材，默认包含本工作区及其他工作区的共享素材。支持 scope（all/workspace/shared）、kind（all/text/image/palette/material）、keyword、page、pageSize，摘要含 shared、ownerWorkspaceId、ownerWorkspaceName、editable。",
     assets_add: "与 assets_create 相同，在指定工作区新增文本、图片、配色卡或材质素材，等待服务端保存。",
-    assets_get: "按 workspaceId 和 assetId 读取素材详情，包括配色卡色块、材质数据及媒体存储引用。",
-    assets_create: "创建工作区素材。text 提供 content，palette 提供 palette.swatches，material 提供 material（含 category）。image 和 material 用 imageUrl 或当前工作区 storageKey 提供图片或纹理（二选一）。等待保存后返回 committed 和 revision。",
-    assets_update: "部分更新工作区素材。所有类型都可改 title、tags、source、note，video 仅支持这四项。text 可改 content，palette 可改 palette，material 可部分更新 material（tintColor=null 清除染色）。image 和 material 可用 imageUrl 或 storageKey 替换图片或纹理。等待保存后返回 committed 和 revision。",
-    assets_delete: "删除指定工作区的素材记录，返回服务端提交确认；不表示清除画布或模板中仍引用的媒体。",
+    assets_get: "按 workspaceId 和 assetId 读取自有或共享素材详情，含媒体引用、共享状态和 editable。共享图片与材质插入画布前须通过共享素材复制接口复制到目标工作区。",
+    assets_create: "创建工作区素材。text 提供 content，palette 提供 palette.swatches，material 提供 material（含 category）。image 和 material 用 imageUrl 或当前工作区 storageKey 提供图片或纹理（二选一）。等待保存后返回 committed 和 revision。 shared 可设为 true 以共享给所有工作区。",
+    assets_update: "部分更新本工作区自有素材，可改 title、tags、source、note、shared。text 可改 content，image 可替换 imageUrl 或 storageKey，palette 可替换 palette，material 可改材质字段或纹理。拒绝修改其他工作区的共享素材。",
+    assets_delete: "删除本工作区自有素材并返回服务端提交确认，拒绝删除其他工作区的共享素材。画布或模板中仍引用的媒体继续保留。",
     templates_list: "列出工作区模板摘要，支持 keyword、page/pageSize。模板为独立图和媒体副本，不是源画布引用。",
     templates_get: "读取工作区模板完整节点、连线、媒体引用、输入槽位和模型参数；实例化前根据节点 ID 提供 inputs/replacements。",
     templates_create: "把明确 projectId 的整张画布或 selectionNodeIds 选区保存为独立模板；includeDependencies 指定是否包含上游依赖，inputSlots 按源节点ID定义输入槽。复制媒体并保存模板后返回 committed/templateId/revision，不触发生成。",

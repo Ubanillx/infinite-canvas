@@ -2,25 +2,26 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
+import { useEffect, useMemo } from "react";
 import { localForageStorage } from "@/lib/localforage-storage";
 import { workspaceStorageKey, getActiveWorkspace } from "@/lib/workspace";
 import { loadWorkspaceData, saveWorkspaceData, type WorkspaceDataCommit } from "@/services/workspace-data";
 import { cleanupUnusedImages, ensureImagePreview, previewUrlFor, resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { cleanupUnusedMedia, resolveMediaUrl } from "@/services/file-storage";
+import { listSharedAssets } from "@/services/api/assets";
 import type { CanvasMaterialData, CanvasPaletteData } from "@/types/canvas";
 
-export type AssetKind = "text" | "image" | "video" | "material" | "palette";
+export type AssetKind = "text" | "image" | "material" | "palette";
 export type TextAsset = AssetBase<"text"> & { data: { content: string } };
 export type ImageAsset = AssetBase<"image"> & { data: { dataUrl: string; storageKey?: string; width: number; height: number; bytes: number; mimeType: string } };
-export type VideoAsset = AssetBase<"video"> & { data: { url: string; storageKey?: string; width: number; height: number; bytes: number; mimeType: string } };
 export type MaterialAsset = AssetBase<"material"> & { data: ImageAsset["data"] & { material: CanvasMaterialData } };
 export type PaletteAsset = AssetBase<"palette"> & { data: CanvasPaletteData };
-export type Asset = TextAsset | ImageAsset | VideoAsset | MaterialAsset | PaletteAsset;
+export type Asset = TextAsset | ImageAsset | MaterialAsset | PaletteAsset;
+export type SharedAsset = Asset & { shared: true; ownerWorkspaceId: string; ownerWorkspaceName: string };
 export type AssetDraft<T extends Asset = Asset> = T extends Asset ? Omit<T, "id" | "createdAt" | "updatedAt"> : never;
 export type AssetMutationResult =
     | { ok: true; ids?: string[]; count?: number; commit?: WorkspaceDataCommit }
     | { ok: false; reason: "readonly" | "conflict" | "error"; message?: string };
-export const assetKinds = ["text", "image", "video", "material", "palette"] as const satisfies readonly AssetKind[];
+export const assetKinds = ["text", "image", "material", "palette"] as const satisfies readonly AssetKind[];
 
 type AssetBase<T extends AssetKind> = {
     id: string;
@@ -33,6 +34,9 @@ type AssetBase<T extends AssetKind> = {
     createdAt: string;
     updatedAt: string;
     metadata?: Record<string, unknown>;
+    shared?: boolean;
+    readonly ownerWorkspaceId?: string;
+    readonly ownerWorkspaceName?: string;
 };
 
 type AssetPatch = Partial<Omit<Asset, "id" | "createdAt">>;
@@ -40,6 +44,8 @@ type AssetPatch = Partial<Omit<Asset, "id" | "createdAt">>;
 type AssetStore = {
     hydrated: boolean;
     assets: Asset[];
+    sharedAssets: SharedAsset[];
+    loadSharedAssets: () => Promise<void>;
     addAsset: (asset: Omit<Asset, "id" | "createdAt" | "updatedAt">) => string;
     updateAsset: (id: string, patch: Partial<Omit<Asset, "id" | "createdAt">>) => void;
     removeAsset: (id: string) => void;
@@ -52,16 +58,38 @@ type AssetStore = {
 
 // 卡片用缩略图渲染，自定义封面（远程地址或单独上传的封面）保持原样。
 export function assetCoverUrl(asset: AssetDraft) {
+    if (!isOwnAsset(asset)) return asset.coverUrl;
     if (asset.kind === "material") return previewUrlFor(asset.data.storageKey) || asset.data.dataUrl || asset.coverUrl;
     if (asset.kind === "image") return asset.coverUrl && asset.coverUrl !== asset.data.dataUrl ? asset.coverUrl : previewUrlFor(asset.data.storageKey) || asset.data.dataUrl;
     return asset.coverUrl;
+}
+
+export function isOwnAsset(asset: Pick<Asset, "ownerWorkspaceId">, workspaceId = getActiveWorkspace()?.id) {
+    return !asset.ownerWorkspaceId || asset.ownerWorkspaceId === workspaceId;
+}
+
+export function getVisibleAssets() {
+    const { assets, sharedAssets } = useAssetStore.getState();
+    return [...assets, ...sharedAssets];
+}
+
+export function useVisibleAssets() {
+    const assets = useAssetStore((state) => state.assets);
+    const sharedAssets = useAssetStore((state) => state.sharedAssets);
+    const load = useAssetStore((state) => state.loadSharedAssets);
+    useEffect(() => { void load().catch(console.error); }, [load]);
+    return useMemo(() => [...assets, ...sharedAssets], [assets, sharedAssets]);
+}
+
+function ownAssets(assets: Asset[]) {
+    return assets.filter((asset) => asset && assetKinds.includes(asset.kind) && isOwnAsset(asset)).map(({ ownerWorkspaceId: _id, ownerWorkspaceName: _name, ...asset }) => asset as Asset);
 }
 
 const ASSET_STORE_KEY = "infinite-canvas:asset_store";
 type PersistedAssets = Pick<AssetStore, "assets">;
 
 function persistAssets(name: string, value: StorageValue<PersistedAssets>, explicit = false) {
-    const assets = value.state.assets.map((asset) => asset.kind === "material" && asset.data.storageKey ? {
+    const assets = ownAssets(value.state.assets).map((asset) => asset.kind === "material" && asset.data.storageKey ? {
         ...asset, coverUrl: "", data: { ...asset.data, dataUrl: "" },
     } : asset);
     const write = saveWorkspaceData("assets", { ...value, state: { assets } }, explicit ? { retryable: false, reconcileLostResponse: true } : undefined);
@@ -71,11 +99,7 @@ function persistAssets(name: string, value: StorageValue<PersistedAssets>, expli
 
 async function resolveStoredAssets(assets: Asset[], readOnly: boolean): Promise<Asset[]> {
     return Promise.all(
-        assets.map(async (asset): Promise<Asset> => {
-            if (asset.kind === "video" && asset.data.storageKey) {
-                const url = await resolveMediaUrl(asset.data.storageKey, asset.data.url).catch(() => asset.data.url);
-                return { ...asset, data: { ...asset.data, url } };
-            }
+        ownAssets(assets).map(async (asset): Promise<Asset> => {
             if (asset.kind !== "image" && asset.kind !== "material") return asset;
             if (asset.data.storageKey) {
                 void ensureImagePreview(asset.data.storageKey);
@@ -97,6 +121,7 @@ const assetStorage: PersistStorage<PersistedAssets> = {
         const value = remote ? null : await localForageStorage.getItem(name);
         if (!remote && !value) return null;
         const parsed = remote || JSON.parse(value!) as StorageValue<PersistedAssets>;
+        parsed.state.assets = ownAssets(parsed.state.assets);
         if (!remote && !readOnly) {
             await saveWorkspaceData("assets", parsed);
             await Promise.resolve(localForageStorage.removeItem(name)).catch(() => undefined);
@@ -117,6 +142,7 @@ function withAssetImage<T extends ImageAsset | MaterialAsset>(asset: T, patch: P
 
 export const useAssetStore = create<AssetStore>()<[["zustand/persist", PersistedAssets]]>((setLocal, getState, api) => {
     let pending: Promise<unknown> = Promise.resolve();
+    let sharedLoad: { workspaceId: string; promise: Promise<void> } | undefined;
 
     // Queue commands through recovery so a later submission cannot include a rejected draft.
     // Publish to local store only after server receipt so concurrent legacy writes never pick up unconfirmed items.
@@ -156,8 +182,20 @@ export const useAssetStore = create<AssetStore>()<[["zustand/persist", Persisted
         (set, get) => ({
             hydrated: false,
             assets: [],
+            sharedAssets: [],
+            loadSharedAssets: () => {
+                const workspaceId = getActiveWorkspace()?.id;
+                if (!workspaceId) return Promise.resolve();
+                if (sharedLoad?.workspaceId === workspaceId) return sharedLoad.promise;
+                const promise = listSharedAssets().then((items) => {
+                    if (getActiveWorkspace()?.id === workspaceId) setLocal({ sharedAssets: items.filter((asset) => !isOwnAsset(asset, workspaceId)) });
+                }).finally(() => { if (sharedLoad?.promise === promise) sharedLoad = undefined; });
+                sharedLoad = { workspaceId, promise };
+                return promise;
+            },
             addAsset: (asset) => {
                 if (getActiveWorkspace()?.role === "viewer") return "";
+                if (!assetKinds.includes(asset.kind) || !isOwnAsset(asset)) return "";
                 const now = new Date().toISOString();
                 const id = nanoid();
                 void commit((assets) => [{ ...asset, id, createdAt: now, updatedAt: now } as Asset, ...assets], { ok: true, ids: [id], count: 1 });
@@ -176,10 +214,11 @@ export const useAssetStore = create<AssetStore>()<[["zustand/persist", Persisted
                     if (result.ok && getActiveWorkspace()?.id === workspaceId) get().cleanupImages();
                 });
             },
-            replaceAssets: (assets) => set({ assets }),
+            replaceAssets: (assets) => set({ assets: ownAssets(assets) }),
             addAssetsAndSave: async (drafts) => {
                 if (getActiveWorkspace()?.role === "viewer") return { ok: false, reason: "readonly" };
                 if (!drafts.length) return { ok: true, ids: [], count: 0 };
+                if (drafts.some((asset) => !assetKinds.includes(asset.kind) || !isOwnAsset(asset))) return { ok: false, reason: "error" };
                 const now = new Date().toISOString();
                 const additions = drafts.map((asset) => ({ ...asset, id: nanoid(), createdAt: now, updatedAt: now }));
                 return commit((assets) => [...additions, ...assets], { ok: true, ids: additions.map(({ id }) => id), count: additions.length });
@@ -202,7 +241,6 @@ export const useAssetStore = create<AssetStore>()<[["zustand/persist", Persisted
                     if (getActiveWorkspace()?.id !== workspaceId) return;
                     const used = { assets: get().assets, projects: useCanvasStore.getState().projects, templates: useCanvasTemplateStore.getState().templates, extra };
                     await cleanupUnusedImages(used);
-                    if (getActiveWorkspace()?.id === workspaceId) await cleanupUnusedMedia(used);
                 })().catch(console.error), 0);
             },
         }),
@@ -210,7 +248,7 @@ export const useAssetStore = create<AssetStore>()<[["zustand/persist", Persisted
             name: workspaceStorageKey(ASSET_STORE_KEY),
             storage: assetStorage,
             partialize: (state) => ({ assets: state.assets }),
-            merge: (persisted, current) => ({ ...current, assets: (persisted as PersistedAssets | undefined)?.assets ?? [], hydrated: true }),
+            merge: (persisted, current) => ({ ...current, assets: (persisted as PersistedAssets | undefined)?.assets ?? [], sharedAssets: [], hydrated: true }),
             onRehydrateStorage: () => (_state, error) => { if (error) setLocal({ hydrated: true }); },
         },
     )(setLocal, getState, api);

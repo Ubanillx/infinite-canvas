@@ -5,7 +5,7 @@ import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageI
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
-import { assetSearchText, assetSummary, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { assetSearchText, assetSummary, prepareAssetInsertPayload, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { exportCanvasNodes } from "@/lib/canvas/canvas-export";
 import { createFrameTask } from "@/lib/canvas/frame-task";
@@ -15,16 +15,15 @@ import { cn } from "@/lib/utils";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dialog";
 import { ALL_PROMPTS_OPTION, collectPromptTags, fetchSourcePrompts, fetchWorkspacePrompts, filterPrompts, type Prompt } from "@/services/api/prompts";
-import { uploadMediaFile } from "@/services/file-storage";
 import { ensureImagePreview, uploadImage } from "@/services/image-storage";
 import { useImagePreview } from "@/hooks/use-image-preview";
-import { useAssetStore, type Asset, type AssetDraft, type AssetKind } from "@/stores/use-asset-store";
+import { isOwnAsset, useAssetStore, useVisibleAssets, type Asset, type AssetDraft, type AssetKind } from "@/stores/use-asset-store";
 import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
 import { CANVAS_SIDE_PANEL_MAX_WIDTH, CANVAS_SIDE_PANEL_MIN_WIDTH, CANVAS_SIDE_PANEL_MOTION_MS, useCanvasSidePanelStore, type CanvasNodeViewMode } from "@/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
-import { buildInsertPayload, type InsertAssetPayload } from "./asset-picker-modal";
+import { type InsertAssetPayload } from "./asset-picker-modal";
 import { canNodeHoverPreview, type CanvasHoverPreviewTarget } from "./canvas-hover-preview";
 import { PaletteStrip, useMaterialPreview } from "./nodes/palette-material-nodes";
 
@@ -507,7 +506,6 @@ function CheckMark({ checked, theme }: { checked: boolean; theme: CanvasTheme })
 
 const ASSET_GROUPS: { kind: AssetKind; icon: typeof Square }[] = [
     { kind: "image", icon: ImageIcon },
-    { kind: "video", icon: Video },
     { kind: "text", icon: FileText },
     { kind: "palette", icon: Palette },
     { kind: "material", icon: SwatchBook },
@@ -524,7 +522,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
 }) {
     const { message } = App.useApp();
     const { t } = useTranslation();
-    const assets = useAssetStore((state) => state.assets);
+    const assets = useVisibleAssets();
     const hydrated = useAssetStore((state) => state.hydrated);
     const assetViewMode = useCanvasSidePanelStore((state) => state.assetViewMode);
     const setAssetViewMode = useCanvasSidePanelStore((state) => state.setAssetViewMode);
@@ -535,6 +533,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
     const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
     const [uploading, setUploading] = useState(false);
+    const [inserting, setInserting] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const allTags = useMemo(() => Array.from(new Set(assets.flatMap((asset) => asset.tags || []))).slice(0, 20), [assets]);
@@ -558,9 +557,6 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
                 if (file.type.startsWith("image/")) {
                     const image = await uploadImage(file);
                     drafts.push({ kind: "image", title: file.name || t("assets.kinds.image"), coverUrl: image.url, tags: [], data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
-                } else if (file.type.startsWith("video/")) {
-                    const media = await uploadMediaFile(file, "video");
-                    drafts.push({ kind: "video", title: file.name || t("assets.kinds.video"), coverUrl: "", tags: [], data: { url: media.url, storageKey: media.storageKey, width: media.width || 0, height: media.height || 0, bytes: media.bytes, mimeType: media.mimeType } });
                 }
             }
             if (!drafts.length) { message.warning(t("canvas.sidePanel.mediaOnly")); return; }
@@ -579,10 +575,14 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
         if (showResult(await useAssetStore.getState().removeAssetAndSave(id))) message.success(t("canvas.sidePanel.assetRemoved"));
     };
 
-    const insertAsset = useCallback((asset: Asset) => {
+    const insertAsset = useCallback(async (asset: Asset) => {
+        if (inserting) return;
         onHoverPreview(null);
-        onInsert(buildInsertPayload(asset));
-    }, [onHoverPreview, onInsert]);
+        setInserting(true);
+        try { onInsert(await prepareAssetInsertPayload(asset)); }
+        catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
+        finally { setInserting(false); }
+    }, [inserting, message, onHoverPreview, onInsert, t]);
 
     return (
         <div className="flex h-full flex-col" onMouseLeave={() => onHoverPreview(null)}>
@@ -602,7 +602,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
                             <Plus className="size-4" />
                             {t("canvas.sidePanel.add")}
                         </button>
-                        <input ref={fileInputRef} type="file" accept="image/*,video/*" multiple hidden onChange={(e) => { void handleFiles(e.target.files); e.target.value = ""; }} />
+                        <input ref={fileInputRef} type="file" accept="image/*" multiple hidden onChange={(e) => { void handleFiles(e.target.files); e.target.value = ""; }} />
                     </>
                 }
             />
@@ -645,13 +645,13 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
                                         assetViewMode === "grid" ? (
                                             <div className={cn(GRID_LAYOUT_CLASS, "pb-2 pt-1")}>
                                                 {group.items.map((asset) => (
-                                                    <AssetItem key={asset.id} asset={asset} viewMode="grid" theme={theme} readOnly={readOnly} onInsert={() => insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
+                                                    <AssetItem key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} viewMode="grid" theme={theme} readOnly={readOnly} inserting={inserting} onInsert={() => void insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
                                                 ))}
                                             </div>
                                         ) : (
                                             <div className="space-y-0.5 pb-1.5 pt-0.5">
                                                 {group.items.map((asset) => (
-                                                    <AssetItem key={asset.id} asset={asset} viewMode="list" theme={theme} readOnly={readOnly} onInsert={() => insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
+                                                    <AssetItem key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} viewMode="list" theme={theme} readOnly={readOnly} inserting={inserting} onInsert={() => void insertAsset(asset)} onRemove={() => removeAsset(asset.id)} onHoverPreview={onHoverPreview} />
                                                 ))}
                                             </div>
                                         )
@@ -674,6 +674,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
 
 function AssetItem({
     asset,
+    inserting,
     viewMode,
     theme,
     readOnly,
@@ -682,6 +683,7 @@ function AssetItem({
     onHoverPreview,
 }: {
     asset: Asset;
+    inserting: boolean;
     viewMode: CanvasNodeViewMode;
     theme: CanvasTheme;
     readOnly: boolean;
@@ -718,7 +720,7 @@ function AssetItem({
                 className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
             >
                 <div className="relative aspect-square w-full overflow-hidden rounded-md">
-                    <button type="button" onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${asset.title} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
+                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${asset.title} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
                         <AssetCover asset={asset} coverSrc={coverSrc} compact />
                     </button>
                     <div className="absolute right-1 top-1 flex items-center gap-1 opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
@@ -727,16 +729,17 @@ function AssetItem({
                                 <Eye className="size-3.5" />
                             </button>
                         ) : null}
-                        <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
+                        {isOwnAsset(asset) && <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
                             <button type="button" disabled={readOnly} className={cornerBtnClass} style={cornerBtnStyle} title={t(readOnly ? "assets.readOnly" : "canvas.sidePanel.removeAsset")} aria-label={t("canvas.sidePanel.removeAsset")}>
                                 <Trash2 className="size-3.5" />
                             </button>
-                        </Popconfirm>
+                        </Popconfirm>}
                     </div>
                 </div>
-                <button type="button" onClick={onInsert} title={asset.title} className="mt-1 block truncate text-left text-xs font-medium leading-snug">
+                <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={asset.title} className="mt-1 block truncate text-left text-xs font-medium leading-snug">
                     {asset.title || t(`assets.kinds.${asset.kind}`)}
                 </button>
+                {asset.ownerWorkspaceName && <span className="truncate text-[10px] opacity-55">{t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}</span>}
                 {previewOpen && canZoom ? <Image src={previewSrc} alt={asset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: setPreviewOpen }} /> : null}
             </div>
         );
@@ -749,13 +752,13 @@ function AssetItem({
             onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
             className="group relative flex items-center rounded-lg transition hover:bg-black/5 dark:hover:bg-white/5"
         >
-            <button type="button" onClick={onInsert} title={t("canvas.sidePanel.inserted")} className="flex min-w-0 flex-1 items-center gap-3 py-2 pl-2 pr-1 text-left">
+            <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={t("canvas.sidePanel.inserted")} className="flex min-w-0 flex-1 items-center gap-3 py-2 pl-2 pr-1 text-left">
                 <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
                     <AssetCover asset={asset} coverSrc={coverSrc} />
                 </span>
                 <span className="min-w-0 flex-1 space-y-0.5">
                     <span className="block truncate text-sm font-medium leading-snug">{asset.title || t(`assets.kinds.${asset.kind}`)}</span>
-                    <span className="block truncate text-xs leading-snug opacity-50">{subtitle}</span>
+                    <span className="block truncate text-xs leading-snug opacity-50">{asset.ownerWorkspaceName ? `${t("assets.sharedFrom", { name: asset.ownerWorkspaceName })} · ${subtitle}` : subtitle}</span>
                 </span>
             </button>
             <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
@@ -766,7 +769,7 @@ function AssetItem({
                 ) : null}
                 <button
                     type="button"
-                    onClick={onInsert}
+                    disabled={readOnly || inserting} onClick={onInsert}
                     className={ROW_ACTION_CLASS}
                     style={{ color: theme.toolbar.activeText }}
                     aria-label={t("canvas.sidePanel.inserted")}
@@ -774,7 +777,7 @@ function AssetItem({
                 >
                     <Plus className="size-4" />
                 </button>
-                <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
+                {isOwnAsset(asset) && <Popconfirm disabled={readOnly} title={t("canvas.sidePanel.removeAssetTitle")} okText={t("canvas.sidePanel.remove")} cancelText={t("common.cancel")} okButtonProps={{ danger: true }} onOpenChange={(open) => { if (open) onHoverPreview(null); }} onConfirm={onRemove}>
                     <button
                         type="button"
                         className={ROW_ACTION_CLASS}
@@ -784,7 +787,7 @@ function AssetItem({
                     >
                         <Trash2 className="size-4" />
                     </button>
-                </Popconfirm>
+                </Popconfirm>}
             </div>
             {previewOpen && canZoom ? <Image src={previewSrc} alt={asset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: setPreviewOpen }} /> : null}
         </div>
@@ -796,10 +799,6 @@ function AssetCover({ asset, coverSrc, compact }: { asset: Asset; coverSrc: stri
     if (asset.kind === "text") {
         if (compact) return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2 text-left text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
         return <FileText className="size-5 opacity-60" aria-hidden="true" />;
-    }
-    if (asset.kind === "video") {
-        if (coverSrc) return <img src={coverSrc} alt="" className="size-full object-cover" />;
-        return <video src={`${asset.data.url}#t=0.1`} muted playsInline preload="metadata" className="size-full object-cover" />;
     }
     if (coverSrc) return <img src={coverSrc} alt="" className="size-full object-cover" />;
     return asset.kind === "material" ? <SwatchBook className="size-5 opacity-60" aria-hidden="true" /> : <ImageIcon className="size-5 opacity-60" aria-hidden="true" />;

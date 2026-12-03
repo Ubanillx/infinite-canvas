@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { taskReferencesToWorkbench } from "../src/pages/generation-task-references";
+import { resolvedMediaUrl } from "../src/services/workspace-media";
 
 describe("durable workbench references", () => {
+    test("filters raw video and audio reference keys from resolved URLs", () => {
+        expect(resolvedMediaUrl("video-reference:clip_123-a")).toBeUndefined();
+        expect(resolvedMediaUrl("audio-reference:track_456-b", "audio:other")).toBeUndefined();
+        const url = "/api/media/blob/video-reference%3Aclip_123-a";
+        expect(resolvedMediaUrl(url)).toBe(url);
+    });
+
     test("restores ordered image, video and audio descriptors without temporary URLs", () => {
         const refs = taskReferencesToWorkbench("workspace-a", [
             { kind: "image", storageKey: "image:one", name: "one.png", mimeType: "image/png" },

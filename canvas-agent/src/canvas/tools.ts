@@ -13,7 +13,10 @@ export function isToolName(name: unknown): name is ToolName {
 /** 按工具名称校验并解析调用参数。 */
 export function parseToolInput(name: ToolName, input: unknown) {
     const result = toolInputSchemas[name].safeParse(input ?? {});
-    if (!result.success) throw new Error(`工具 ${name} 参数错误：${result.error.issues.map(formatToolInputIssue).join("；")}`);
+    if (!result.success) {
+        const hint = name === "canvas_get_tool_result" ? "。请使用画布工具返回的原 UUID；查询持久化生成任务请调用 generation_get_status" : "";
+        throw new Error(`工具 ${name} 参数错误：${result.error.issues.map(formatToolInputIssue).join("；")}${hint}`);
+    }
     if (name === "workbench_image_generate" || name === "workbench_video_generate") {
         const { run, requestId } = result.data as { run?: boolean; requestId?: string };
         if (run !== false && !requestId?.trim()) throw new Error(`工具 ${name} 参数错误：requestId 为必填项，${requestIdHint}`);

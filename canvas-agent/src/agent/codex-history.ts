@@ -557,7 +557,10 @@ function toolHistorySummary(tool: string, item: unknown, input: unknown) {
     if (tool === "assets_add") return "已加入我的素材";
     if (tool === "generation_get_status") {
         const summary = field(result, "summary");
-        return `共 ${numberValue(field(result, "total"))} 个任务，排队 ${numberValue(field(summary, "queued"))}，运行中 ${numberValue(field(summary, "running"))}，成功 ${numberValue(field(summary, "succeeded"))}，失败 ${numberValue(field(summary, "failed"))}`;
+        const running = numberValue(field(summary, "running")) + numberValue(field(summary, "submitting")) + numberValue(field(summary, "archiving"));
+        const partial = numberValue(field(summary, "partial"));
+        const attention = numberValue(field(summary, "needs_attention"));
+        return `共 ${numberValue(field(result, "total"))} 个任务，排队 ${numberValue(field(summary, "queued"))}，运行中 ${running}，成功 ${numberValue(field(summary, "succeeded"))}${partial > 0 ? `，部分完成 ${partial}` : ""}，失败 ${numberValue(field(summary, "failed"))}${attention > 0 ? `，待核对 ${attention}` : ""}`;
     }
     if (tool === "workbench_image_generate" || tool === "workbench_video_generate") return String(field(result, "note") || "已在工作台执行");
     if (tool === "workbench_image_get_config" || tool === "workbench_video_get_config") return "已读取工作台配置";

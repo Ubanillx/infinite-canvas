@@ -540,15 +540,28 @@ function formatAttachmentSize(bytes: number) {
 }
 
 function toolCardState(title: string, text: string, detail?: unknown) {
-    const raw = `${title} ${text} ${normalizeText(objectField(detail, "error"))}`;
-    const lower = raw.toLowerCase();
-    const status = String(objectField(detail, "status") || "").toLowerCase();
-    if (status === "noop" || /未生效|无需|没有找到|没有.*可|已存在/.test(raw)) return { label: tr("noEffect"), color: "#d97706", icon: <CircleAlert className="size-4" />, isError: false };
-    if (["declined", "rejected", "cancelled", "canceled"].includes(status) || /拒绝|取消/.test(raw)) return { label: tr("canceled"), color: "#dc2626", icon: <XCircle className="size-4" />, isError: true };
-    if (["failed", "error"].includes(status) || /失败|错误/.test(raw) || lower.includes("failed") || lower.includes("error")) return { label: tr("failed"), color: "#dc2626", icon: <XCircle className="size-4" />, isError: true };
-    if (["inprogress", "in_progress", "running", "started", "pending"].includes(status)) return { label: tr("running"), color: "#d97706", icon: <LoaderCircle className="size-4 animate-spin" />, isError: false };
-    if (["completed", "succeeded", "success"].includes(status) || /完成|成功/.test(raw)) return { label: tr("completed"), color: "#16a34a", icon: <CheckCircle2 className="size-4" />, isError: false };
-    return { label: tr("recorded"), color: "#2563eb", icon: <Wrench className="size-4" />, isError: false };
+    const kind = resolveToolCardStateKind(title, text, detail);
+    if (kind === "noEffect") return { label: tr(kind), color: "#d97706", icon: <CircleAlert className="size-4" />, isError: false };
+    if (kind === "failed" || kind === "canceled") return { label: tr(kind), color: "#dc2626", icon: <XCircle className="size-4" />, isError: true };
+    if (kind === "running") return { label: tr(kind), color: "#d97706", icon: <LoaderCircle className="size-4 animate-spin" />, isError: false };
+    if (kind === "completed") return { label: tr(kind), color: "#16a34a", icon: <CheckCircle2 className="size-4" />, isError: false };
+    return { label: tr(kind), color: "#2563eb", icon: <Wrench className="size-4" />, isError: false };
+}
+
+export function resolveToolCardStateKind(title: string, text: string, detail?: unknown) {
+    const error = objectField(detail, "error");
+    const status = String(objectField(detail, "status") || "").trim().toLowerCase();
+    if (["failed", "error"].includes(status) || (typeof error === "string" ? error.trim() : error)) return "failed";
+    if (["declined", "rejected", "cancelled", "canceled"].includes(status)) return "canceled";
+    if (status === "noop") return "noEffect";
+    if (["inprogress", "in_progress", "running", "started", "pending"].includes(status)) return "running";
+    if (["completed", "succeeded", "success"].includes(status)) return "completed";
+    const raw = `${title} ${text}`;
+    if (/未生效|无需|没有找到|没有.*可|已存在/.test(raw)) return "noEffect";
+    if (/拒绝|取消/.test(raw)) return "canceled";
+    if (/失败|错误|failed|error/i.test(raw)) return "failed";
+    if (/完成|成功/.test(raw)) return "completed";
+    return "recorded";
 }
 
 function toolIcon(kind: string | undefined, fallback: ReactNode) {
@@ -607,13 +620,6 @@ function userDetail(value: unknown): UserDetail | null {
     const output = typeof detail.output === "string" ? detail.output.trim() : typeof error === "string" ? error : "";
     if (!rows.length && !files.length && !output) return null;
     return { kind: typeof detail.kind === "string" ? detail.kind : undefined, status: typeof detail.status === "string" ? detail.status : undefined, rows, files, output };
-}
-
-function normalizeText(value: unknown) {
-    if (typeof value === "string") return value.trim();
-    if (value instanceof Error) return value.message;
-    if (value == null) return "";
-    return String(objectField(value, "message") || "");
 }
 
 function objectField(value: unknown, key: string) {

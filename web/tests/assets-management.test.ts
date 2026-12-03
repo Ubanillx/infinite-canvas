@@ -2,14 +2,14 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import enUS from "../src/i18n/locales/en-US";
 import zhCN from "../src/i18n/locales/zh-CN";
-import type { Asset, AssetDraft, MaterialAsset, PaletteAsset } from "../src/stores/use-asset-store";
+import type { Asset, AssetDraft, MaterialAsset, PaletteAsset, SharedAsset } from "../src/stores/use-asset-store";
 import { workspaceStorageKey } from "../src/lib/workspace";
 import { createZip } from "../src/lib/zip";
 
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 if (!originalStorage) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
-const { assetSearchText, assetSummary, formatPaletteCopyText } = await import("../src/lib/assets/asset-helpers");
-const { useAssetStore } = await import("../src/stores/use-asset-store");
+const { assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, prepareAssetInsertPayload } = await import("../src/lib/assets/asset-helpers");
+const { assetCoverUrl, assetKinds, getVisibleAssets, useAssetStore } = await import("../src/stores/use-asset-store");
 const { getWorkspaceDataError, waitForWorkspaceDataSave } = await import("../src/services/workspace-data");
 const { readAssetPackage } = await import("../src/pages/assets/asset-transfer");
 if (!originalStorage) Reflect.deleteProperty(globalThis, "localStorage");
@@ -52,6 +52,11 @@ test("asset locale keys are in parity", () => {
     expect(Object.keys(enUS.assets).sort()).toEqual(Object.keys(zhCN.assets).sort());
     expect(Object.keys(enUS.assets.fields).sort()).toEqual(Object.keys(zhCN.assets.fields).sort());
     expect(Object.keys(enUS.assets.kinds).sort()).toEqual(Object.keys(zhCN.assets.kinds).sort());
+    expect(Object.keys(enUS.assets.scopes).sort()).toEqual(Object.keys(zhCN.assets.scopes).sort());
+    expect(zhCN.assets.kinds).not.toHaveProperty("video");
+    expect(enUS.assets.kinds).not.toHaveProperty("video");
+    expect(zhCN.canvas.nodeTypes.video).toBe("视频");
+    expect(enUS.canvas.nodeTypes.video).toBe("Video");
 });
 
 let originalWindow: PropertyDescriptor | undefined;
@@ -63,20 +68,28 @@ let remote: Asset[];
 let requests: string[];
 let load: () => Response;
 let save: (submitted: Asset[]) => Response | Promise<Response>;
+let shared: SharedAsset[];
+let copy: () => Response | Promise<Response>;
+let workspaceId: string;
+
+const sharedMaterial = (): SharedAsset => ({ ...material, shared: true, ownerWorkspaceId: "source", ownerWorkspaceName: "Source", coverUrl: "/api/assets/shared/media/source/image%3Atexture", data: { ...material.data, dataUrl: "/api/assets/shared/media/source/image%3Atexture", storageKey: "image:texture", material: { ...material.data.material, sourceAssetId: "foreign" } } });
 
 beforeEach(async () => {
     originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
     originalFetch = globalThis.fetch;
     const id = `assets-management-${++sequence}`;
+    workspaceId = id;
     role = "editor";
     revision = 0;
     remote = [];
     requests = [];
+    shared = [];
+    copy = () => Response.json({ storageKey: "image:copied", url: `/api/media/blob/image%3Acopied?workspaceId=${id}` });
     load = () => Response.json({ payload: { version: 0, state: { assets: remote } }, revision });
     save = (submitted) => { remote = submitted; return Response.json({ revision: ++revision }); };
     Object.defineProperty(globalThis, "window", { configurable: true, value: {
         localStorage: {
-            getItem: (key: string) => key === "infinite-canvas:active-workspace" ? JSON.stringify({ id, name: "Test", role }) : null,
+            getItem: (key: string) => key === "infinite-canvas:active-workspace" ? JSON.stringify({ id: workspaceId, name: "Test", role }) : null,
             removeItem: () => undefined,
         },
         dispatchEvent: () => true,
@@ -84,6 +97,13 @@ beforeEach(async () => {
     } });
     globalThis.fetch = async (_url, init) => {
         const method = init?.method || "GET";
+        if (String(_url) === "/api/assets/shared") { requests.push("SHARED"); return Response.json({ items: shared }); }
+        if (String(_url) === "/api/assets/shared/media/copy") {
+            requests.push("COPY");
+            expect(JSON.parse(String(init?.body))).toEqual({ sourceWorkspaceId: "source", storageKey: "image:texture" });
+            expect(new Headers(init?.headers).get("x-infinite-canvas-workspace")).toBe(id);
+            return copy();
+        }
         requests.push(method);
         if (method === "GET") return load();
         const body = JSON.parse(String(init?.body));
@@ -214,14 +234,13 @@ test("offline reload after 409 conflict keeps conflict mode instead of overwriti
     expect(getWorkspaceDataError()?.mode).toBe("conflict");
 });
 
-test("video metadata updates and deletes preserve their own server receipts", async () => {
+test("own sharing toggles and deletes preserve their own server receipts", async () => {
     const { addAssetsAndSave, updateAssetAndSave, removeAssetAndSave } = useAssetStore.getState();
-    const data = { url: "/video.mp4", width: 640, height: 360, bytes: 1024, mimeType: "video/mp4" };
-    const result = await addAssetsAndSave([{ kind: "video", title: "Video", coverUrl: "", tags: [], data }]);
+    const result = await addAssetsAndSave([text("Own")]);
     if (!result.ok) throw new Error("Expected a successful insert");
     const id = result.ids![0];
-    expect(await updateAssetAndSave(id, { title: "Edited", tags: ["demo"] })).toMatchObject({ ok: true, commit: { domain: "assets", revision: 2 } });
-    expect(remote[0]).toMatchObject({ title: "Edited", kind: "video", tags: ["demo"], data });
+    expect(await updateAssetAndSave(id, { shared: true, title: "Edited" })).toMatchObject({ ok: true, commit: { domain: "assets", revision: 2 } });
+    expect(remote[0]).toMatchObject({ title: "Edited", kind: "text", shared: true });
     expect(await removeAssetAndSave(id)).toMatchObject({ ok: true, commit: { domain: "assets", revision: 3 } });
     expect(remote).toEqual([]);
     expect(requests).toEqual(["PUT", "PUT", "PUT"]);
@@ -252,10 +271,10 @@ test("concurrent Agent material edits merge into the latest committed asset with
     expect((remote[0] as MaterialAsset).data.material.tintColor).toBeUndefined();
 });
 
-test("an imported video can be previewed immediately with its local object URL", async () => {
+test("video packages are rejected before any media upload", async () => {
     const oldUrl = "blob:https://example.com/expired";
     const storageKey = "video:zip-test";
-    const asset: Asset = { ...timestamps, id: "video", kind: "video", title: "Clip", tags: [], coverUrl: "",
+    const asset = { ...timestamps, id: "video", kind: "video", title: "Clip", tags: [], coverUrl: "",
         data: { url: oldUrl, storageKey, width: 640, height: 360, bytes: 4, mimeType: "video/mp4" },
     };
     const path = "files/test.mp4";
@@ -263,17 +282,83 @@ test("an imported video can be previewed immediately with its local object URL",
         { name: "assets.json", data: JSON.stringify({ app: "infinite-canvas", version: 1, assets: [asset], files: [{ storageKey, path, mimeType: "video/mp4", bytes: 4 }] }) },
         { name: path, data: new Uint8Array([1, 2, 3, 4]) },
     ]);
-    globalThis.fetch = async (url, options) => {
-        expect(url).toBe(`/api/media/blob/${encodeURIComponent(storageKey)}`);
-        expect(options?.method).toBe("PUT");
-        return Response.json({});
-    };
-    const [imported] = await readAssetPackage(new File([zip], "assets.zip"));
-    if (imported.kind !== "video") throw new Error("Expected a video asset");
-    expect(imported.data.storageKey).toBe(storageKey);
-    expect(imported.data.url).toStartWith("blob:");
-    expect(imported.data.url).not.toBe(oldUrl);
-    URL.revokeObjectURL(imported.data.url);
+    await expect(readAssetPackage(new File([zip], "assets.zip"))).rejects.toThrow("Unsupported asset kind");
+    expect(requests).toEqual([]);
+});
+
+test("asset kinds and loaded records exclude video", async () => {
+    expect(assetKinds).toEqual(["text", "image", "material", "palette"]);
+    remote = [{ ...text("Retained"), ...timestamps, id: "text" }, { kind: "video", id: "old" } as unknown as Asset];
+    await useAssetStore.persist.rehydrate();
+    expect(useAssetStore.getState().assets.map(({ id }) => id)).toEqual(["text"]);
+    expect(await useAssetStore.getState().addAssetsAndSave([{ kind: "video" } as unknown as AssetDraft])).toMatchObject({ ok: false });
+});
+
+test("shared loading stays in memory and never enters an own persistence payload", async () => {
+    shared = [sharedMaterial()];
+    await useAssetStore.getState().loadSharedAssets();
+    expect(requests).toEqual(["SHARED"]);
+    expect(getVisibleAssets()).toEqual(shared);
+    expect(useAssetStore.getState().assets).toEqual([]);
+    await useAssetStore.getState().addAssetsAndSave([{ ...text("Own"), ownerWorkspaceId: workspaceId, ownerWorkspaceName: "Test" }]);
+    expect(remote).toHaveLength(1);
+    expect(remote[0].title).toBe("Own");
+    expect(remote[0]).not.toHaveProperty("ownerWorkspaceId");
+    expect(remote[0]).not.toHaveProperty("ownerWorkspaceName");
+    expect(useAssetStore.getState().sharedAssets).toHaveLength(1);
+    expect(await useAssetStore.getState().updateAssetAndSave("mat", { title: "Forbidden" })).toMatchObject({ ok: false });
+    expect(await useAssetStore.getState().removeAssetAndSave("mat")).toMatchObject({ ok: false });
+    expect(requests).toEqual(["SHARED", "PUT"]);
+});
+
+test("shared material previews use the source URL and insertion copies media to the active workspace", async () => {
+    const asset = sharedMaterial();
+    expect(assetCoverUrl(asset)).toBe(asset.coverUrl);
+    const payload = await prepareAssetInsertPayload(asset);
+    expect(payload).toMatchObject({ kind: "material", data: { storageKey: "image:copied", dataUrl: expect.stringContaining(workspaceId), material: { tintColor: material.data.material.tintColor } } });
+    if (payload.kind !== "material") throw new Error("Expected material");
+    expect(payload.assetId).toBeUndefined();
+    expect(payload.data.material.sourceAssetId).toBeUndefined();
+    expect(asset.data.storageKey).toBe("image:texture");
+    expect(requests).toEqual(["COPY"]);
+    expect(remote).toEqual([]);
+});
+
+test("shared image insertion copies media and stale shared-list responses stay isolated", async () => {
+    const image = { ...sharedMaterial(), kind: "image" } as SharedAsset;
+    expect(await prepareAssetInsertPayload(image)).toMatchObject({ kind: "image", storageKey: "image:copied", dataUrl: expect.stringContaining(workspaceId) });
+    const pending = Promise.withResolvers<Response>();
+    globalThis.fetch = () => pending.promise;
+    const loading = useAssetStore.getState().loadSharedAssets();
+    workspaceId = "switched";
+    pending.resolve(Response.json({ items: [image] }));
+    await expect(loading).rejects.toThrow("工作区已切换");
+    expect(useAssetStore.getState().sharedAssets).toEqual([]);
+    expect(remote).toEqual([]);
+});
+
+test("saving a shared copy strips ownership and starts private with a new identity", async () => {
+    const draft = await copyAssetToWorkspace(sharedMaterial());
+    expect(draft.shared).toBe(false);
+    for (const key of ["id", "createdAt", "updatedAt", "ownerWorkspaceId", "ownerWorkspaceName"]) expect(draft).not.toHaveProperty(key);
+    expect(await useAssetStore.getState().addAssetsAndSave([draft])).toMatchObject({ ok: true });
+    expect(remote[0].id).not.toBe("mat");
+    expect(remote[0]).toMatchObject({ shared: false, data: { storageKey: "image:copied" } });
+});
+
+test("own images and shared text or palettes insert without media copying", async () => {
+    for (const asset of [material, { ...palette, shared: true, ownerWorkspaceId: "source" }, { ...text("Shared text"), ...timestamps, id: "text", shared: true, ownerWorkspaceId: "source" }] as Asset[]) {
+        expect((await prepareAssetInsertPayload(asset)).kind).toBe(asset.kind);
+    }
+    expect(requests).toEqual([]);
+});
+
+test("revoked shared media and workspace changes reject insertion without own writes", async () => {
+    copy = () => Response.json({ error: "素材未共享" }, { status: 403 });
+    await expect(prepareAssetInsertPayload(sharedMaterial())).rejects.toThrow("未共享");
+    copy = () => { workspaceId = "switched"; return Response.json({ storageKey: "image:copied", url: "/copied" }); };
+    await expect(prepareAssetInsertPayload(sharedMaterial())).rejects.toThrow("工作区已切换");
+    expect(remote).toEqual([]);
 });
 
 test("viewer workspaces reject all asset commands before touching store or network", async () => {
@@ -283,6 +368,9 @@ test("viewer workspaces reject all asset commands before touching store or netwo
     expect(await before.addAssetsAndSave([text("Blocked")])).toEqual(readonly);
     expect(await before.updateAssetAndSave("any", { title: "Blocked" })).toEqual(readonly);
     expect(await before.removeAssetAndSave("any")).toEqual(readonly);
+    await expect(prepareAssetInsertPayload(sharedMaterial())).rejects.toThrow("只读");
+    await expect(prepareAssetInsertPayload(palette)).rejects.toThrow("只读");
+    await expect(copyAssetToWorkspace(sharedMaterial())).rejects.toThrow("只读");
     expect(useAssetStore.getState()).toBe(before);
     expect(requests).toEqual([]);
 });

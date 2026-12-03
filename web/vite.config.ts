@@ -48,7 +48,7 @@ const maxServerConfigBytes = 1024 * 1024;
 const aiProxyPath = "/api/ai";
 const maxAiRequestBytes = GENERATION_REQUEST_LIMIT_BYTES;
 const maxMediaBytes = GENERATION_MEDIA_LIMIT_BYTES;
-const protectedApiPaths = ["/api/auth", "/api/config", "/api/preferences", "/api/workspaces", "/api/admin", "/api/data", "/api/prompts", "/api/media", "/api/generation-tasks", "/api/model-statistics", "/api/prompt-source", "/api/remote-media", aiProxyPath, "/api/image-proxy", canvasAgentProxyPath];
+const protectedApiPaths = ["/api/auth", "/api/config", "/api/preferences", "/api/workspaces", "/api/admin", "/api/data", "/api/prompts", "/api/assets", "/api/media", "/api/generation-tasks", "/api/model-statistics", "/api/prompt-source", "/api/remote-media", aiProxyPath, "/api/image-proxy", canvasAgentProxyPath];
 const allowedNetworks = (process.env.INFINITE_CANVAS_ALLOWED_NETWORKS || "127.0.0.1,::1,192.168.0.0/22,172.16.0.0/12")
     .split(",")
     .map((value) => value.trim())
@@ -833,6 +833,85 @@ function workspacePromptsAccess(): Plugin {
         }
     };
     return { name: "workspace-prompts", configureServer: (server) => { server.middlewares.use(middleware); }, configurePreviewServer: (server) => { server.middlewares.use(middleware); } };
+}
+
+function sharedAssetsFromPayload(payload: string) {
+    const assets = asRecord(asRecord(JSON.parse(payload))?.state)?.assets;
+    return Array.isArray(assets) ? assets.filter((asset) => asset?.shared === true && ["text", "image", "material", "palette"].includes(asset.kind)) : [];
+}
+
+function workspaceAssetsSharing(): Plugin {
+    const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        const requestUrl = new URL(req.url || "/", "http://localhost");
+        const pathname = requestUrl.pathname;
+        if (pathname !== "/api/assets/shared" && !pathname.startsWith("/api/assets/shared/")) return next();
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        try {
+            if (!(req as AuthenticatedRequest).infiniteCanvasUser) return sendJson(res, 401, { error: "请先登录" });
+            const db = await getPool();
+            if (pathname === "/api/assets/shared") {
+                if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" });
+                const context = await workspaceContext(req, requestUrl);
+                if (!context) return sendJson(res, 403, { error: "工作区不存在或无权访问" });
+                const rows = await queryMany<{ workspace_id: string; workspace_name: string; payload: string }>(db, "SELECT wd.workspace_id, w.name AS workspace_name, wd.payload FROM workspace_data wd JOIN workspaces w ON w.id = wd.workspace_id WHERE wd.domain = 'assets' AND wd.workspace_id <> $1 ORDER BY wd.updated_at DESC", context.id);
+                const items = rows.flatMap((row) => sharedAssetsFromPayload(row.payload).map((asset) => {
+                    const key = (asset.kind === "image" || asset.kind === "material") && asset.data?.storageKey;
+                    const url = key ? `/api/assets/shared/media/${encodeURIComponent(row.workspace_id)}/${encodeURIComponent(key)}` : undefined;
+                    return { ...asset, shared: true, ownerWorkspaceId: row.workspace_id, ownerWorkspaceName: row.workspace_name,
+                        ...(url ? { coverUrl: url, data: { ...asset.data, dataUrl: url } } : {}),
+                    };
+                }));
+                return sendJson(res, 200, { items });
+            }
+            const copying = pathname === "/api/assets/shared/media/copy";
+            const match = /^\/api\/assets\/shared\/media\/([^/]+)\/([^/]+)$/.exec(pathname);
+            if (!copying && !match) return sendJson(res, 404, { error: "接口不存在" });
+            if (copying ? req.method !== "POST" : req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "Method not allowed" });
+            const context = copying ? await workspaceContext(req, requestUrl) : null;
+            if (copying && (!context || !canWriteWorkspace(context))) return sendJson(res, 403, { error: "当前工作区无写入权限" });
+            const body = copying ? await readJsonBody(req) : null;
+            let sourceWorkspaceId: unknown;
+            let key: unknown;
+            try {
+                sourceWorkspaceId = copying ? body?.sourceWorkspaceId : decodeURIComponent(match![1]);
+                key = copying ? body?.storageKey : decodeURIComponent(match![2]);
+            } catch { return sendJson(res, 400, { error: "素材媒体标识无效" }); }
+            if (typeof sourceWorkspaceId !== "string" || !sourceWorkspaceId || typeof key !== "string" || !/^[a-z][a-z0-9-]*:[A-Za-z0-9_-]+$/.test(key)) return sendJson(res, 400, { error: "素材媒体标识无效" });
+            const data = await queryOne<{ payload: string }>(db, "SELECT payload FROM workspace_data WHERE workspace_id = $1 AND domain = 'assets'", sourceWorkspaceId);
+            if (!data || !sharedAssetsFromPayload(data.payload).some((asset) => (asset.kind === "image" || asset.kind === "material") && asset.data?.storageKey === key)) return sendJson(res, 403, { error: "素材未共享或已被删除" });
+            const file = await queryOne<{ mime_type: string; bytes: number; object_version: string; content_sha256: string }>(db, "SELECT mime_type, bytes, object_version, content_sha256 FROM media_files WHERE workspace_id = $1 AND storage_key = $2", sourceWorkspaceId, key);
+            if (!file) return sendJson(res, 404, { error: "媒体不存在" });
+            const sourceObjectKey = mediaObjectKey(sourceWorkspaceId, key, file.object_version);
+            if (copying) {
+                const storageKey = `${key.split(":")[0]}:${randomUUID()}`;
+                const objectVersion = randomUUID();
+                const targetObjectKey = mediaObjectKey(context!.id, storageKey, objectVersion);
+                const now = isoNow();
+                await withMediaIntent(context!, storageKey, { operation: "copy", sourceKey: key, expectedBytes: Number(file.bytes), objectKey: targetObjectKey },
+                    () => copyMediaObject(sourceObjectKey, targetObjectKey),
+                    (tx) => execute(tx, "INSERT INTO media_files (workspace_id, storage_key, remote_path, mime_type, bytes, object_version, content_sha256, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", context!.id, storageKey, "", file.mime_type, file.bytes, objectVersion, file.content_sha256, now, now));
+                return sendJson(res, 200, { storageKey, url: `/api/media/blob/${encodeURIComponent(storageKey)}?workspaceId=${encodeURIComponent(context!.id)}` });
+            }
+            if (req.method === "HEAD") {
+                const details = await headMediaObject(sourceObjectKey);
+                res.setHeader("Content-Length", details.contentLength ?? Number(file.bytes));
+                res.setHeader("Content-Type", file.mime_type);
+                return res.end();
+            }
+            const object = await getMediaObject(sourceObjectKey);
+            res.setHeader("Content-Length", object.contentLength ?? Number(file.bytes));
+            res.setHeader("Content-Type", file.mime_type);
+            object.body.on("error", (error) => res.destroy(error));
+            object.body.pipe(res);
+        } catch (error) {
+            if (error instanceof RequestBodyError) return sendJson(res, error.status, { error: error.message });
+            if (isMissingObject(error)) return sendJson(res, 404, { error: "媒体不存在" });
+            console.error("Shared assets request failed", error);
+            return sendJson(res, 500, { error: "共享素材服务暂时不可用" });
+        }
+    };
+    return { name: "workspace-assets-sharing", configureServer: (server) => { server.middlewares.use(middleware); }, configurePreviewServer: (server) => { server.middlewares.use(middleware); } };
 }
 
 function workspaceMediaStorage(): Plugin {
@@ -1816,7 +1895,7 @@ function localPluginsManifest(): Plugin {
 export default defineConfig({
     base: process.env.VITE_BASE || "/",
     optimizeDeps: { include: ["file-type"] },
-    plugins: [react(), directorStudioDocument(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), generationTaskAccess(), serverConfigStorage(), modelStatisticsAccess(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
+    plugins: [react(), directorStudioDocument(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), workspaceAssetsSharing(), generationTaskAccess(), serverConfigStorage(), modelStatisticsAccess(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
     preview: { allowedHosts: (process.env.INFINITE_CANVAS_ALLOWED_HOSTS || "ubuntu-server").split(",").map((host) => host.trim()).filter(Boolean) },
     resolve: {
         alias: {

@@ -54,6 +54,21 @@ test("CMF schemas validate swatches, tint colors, and material enums", () => {
     assert.ok(!toolInputSchemas.color_books_query.safeParse({ matchHex: "#abcd", limit: 51 }).success);
 });
 
+test("asset schemas support sharing scopes and exclude video while canvas media retains video", () => {
+    const target = { workspaceId: "workspace" };
+    for (const scope of ["all", "workspace", "shared"]) assert.ok(toolInputSchemas.assets_list.safeParse({ ...target, scope }).success);
+    assert.ok(!toolInputSchemas.assets_list.safeParse({ ...target, scope: "foreign" }).success);
+    assert.ok(!toolInputSchemas.assets_list.safeParse({ ...target, kind: "video" }).success);
+    assert.ok(!toolInputSchemas.assets_create.safeParse({ ...target, kind: "video", title: "Clip" }).success);
+    for (const shared of [true, false]) {
+        assert.equal(parseToolInput("assets_create", { ...target, kind: "text", title: "Text", content: "Body", shared }).shared, shared);
+        assert.equal(parseToolInput("assets_update", { ...target, assetId: "own", shared }).shared, shared);
+    }
+    assert.ok(!toolInputSchemas.assets_update.safeParse({ ...target, assetId: "own", shared: "true" }).success);
+    assert.ok(toolInputSchemas.canvas_create_node.safeParse({ nodeType: "video" }).success);
+    assert.ok(toolInputSchemas.media_import.safeParse({ ...target, kind: "video", dataUrl: "data:video/mp4;base64,AA==" }).success);
+});
+
 test("canvas generation forwards the original request ID for receipt reconciliation", () => {
     assert.deepEqual(opsOf("canvas_run_generation", { nodeId: "canvas-node", mode: "image", prompt: "one attempt", requestId: "original-request" }), [
         { type: "run_generation", nodeId: "canvas-node", mode: "image", prompt: "one attempt", requestId: "original-request" },

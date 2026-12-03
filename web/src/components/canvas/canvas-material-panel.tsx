@@ -6,8 +6,10 @@ import { useTranslation } from "react-i18next";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
 import { normalizeHex } from "@/lib/color/color-math";
+import { getActiveWorkspace } from "@/lib/workspace";
 import { uploadImage } from "@/services/image-storage";
-import { useAssetStore } from "@/stores/use-asset-store";
+import { useVisibleAssets, type Asset } from "@/stores/use-asset-store";
+import { prepareAssetInsertPayload } from "@/lib/assets/asset-helpers";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasMaterialData, CanvasNodeMetadata, MaterialTintColor } from "@/types/canvas";
 import { ColorBookPicker } from "./canvas-palette-panel";
@@ -23,28 +25,38 @@ type TextureChange = (patch: CanvasNodeMetadata, sourceAssetId?: string, materia
 export function MaterialTextureActions({ hasTexture, onChange }: { hasTexture?: boolean; onChange: TextureChange }) {
     const { t } = useTranslation();
     const { message } = App.useApp();
-    const assets = useAssetStore((state) => state.assets);
+    const assets = useVisibleAssets();
+    const readOnly = getActiveWorkspace()?.role === "viewer";
     const input = useRef<HTMLInputElement>(null);
     const [choosing, setChoosing] = useState(false);
     const [busy, setBusy] = useState(false);
     const upload = async (file?: File) => {
-        if (!file) return;
+        if (!file || readOnly) return;
         setBusy(true);
         try { onChange(imageMetadata(await uploadImage(file))); }
         catch { message.error(t("common.mediaSaveFailed")); }
         finally { setBusy(false); }
     };
+    const chooseMaterial = async (asset: Asset) => {
+        if (busy) return;
+        setBusy(true);
+        try {
+            const payload = await prepareAssetInsertPayload(asset);
+            if (payload.kind !== "material") return;
+            const { dataUrl, width, height, storageKey, bytes, mimeType, material } = payload.data;
+            onChange({ content: dataUrl, naturalWidth: width, naturalHeight: height, storageKey, bytes, mimeType, status: "success" }, payload.assetId, material);
+            setChoosing(false);
+        } catch (error) { message.error(error instanceof Error ? error.message : t("common.mediaSaveFailed")); }
+        finally { setBusy(false); }
+    };
     return <div className="flex flex-wrap items-center gap-2">
-        <Button size="small" loading={busy} icon={<Upload className="size-3.5" />} onClick={() => input.current?.click()}>{t(hasTexture ? "cmf.replaceTexture" : "cmf.uploadTexture")}</Button>
-        <Button size="small" disabled={busy} icon={<Library className="size-3.5" />} onClick={() => setChoosing(true)}>{t("cmf.chooseMaterial")}</Button>
+        <Button size="small" disabled={readOnly} loading={busy} icon={<Upload className="size-3.5" />} onClick={() => input.current?.click()}>{t(hasTexture ? "cmf.replaceTexture" : "cmf.uploadTexture")}</Button>
+        <Button size="small" disabled={busy || readOnly} icon={<Library className="size-3.5" />} onClick={() => setChoosing(true)}>{t("cmf.chooseMaterial")}</Button>
         <input ref={input} type="file" accept="image/*" hidden onChange={(event) => { void upload(event.target.files?.[0]); event.target.value = ""; }} />
         <Modal title={t("cmf.chooseMaterial")} open={choosing} onCancel={() => setChoosing(false)} footer={null} destroyOnHidden modalRender={(modal) => <div data-canvas-shortcuts-ignore data-canvas-no-zoom>{modal}</div>}>
-            <Select aria-label={t("cmf.chooseMaterial")} placeholder={t("cmf.chooseMaterial")} className="w-full" options={assets.flatMap((asset) => asset.kind === "material" ? [{ value: asset.id, label: asset.title }] : [])} onChange={(id) => {
-                const asset = assets.find((entry) => entry.kind === "material" && entry.id === id);
-                if (asset?.kind !== "material") return;
-                const { dataUrl, width, height, storageKey, bytes, mimeType, material } = asset.data;
-                onChange({ content: dataUrl, naturalWidth: width, naturalHeight: height, storageKey, bytes, mimeType, status: "success" }, id, material);
-                setChoosing(false);
+            <Select aria-label={t("cmf.chooseMaterial")} placeholder={t("cmf.chooseMaterial")} className="w-full" disabled={busy || readOnly} loading={busy} options={assets.flatMap((asset) => asset.kind === "material" ? [{ value: `${asset.ownerWorkspaceId || "own"}:${asset.id}`, label: asset.ownerWorkspaceName ? `${asset.title} · ${t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}` : asset.title }] : [])} onChange={(id) => {
+                const asset = assets.find((entry) => `${entry.ownerWorkspaceId || "own"}:${entry.id}` === id);
+                if (asset) void chooseMaterial(asset);
             }} />
         </Modal>
     </div>;

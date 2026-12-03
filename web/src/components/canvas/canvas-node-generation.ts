@@ -4,12 +4,12 @@ import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
-import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type PaletteSwatch } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasGenerationMode, type CanvasNodeData, type PaletteSwatch } from "@/types/canvas";
 import { getGenerationResourceNodes, getGroupResourceNodes, resolveEffectiveMaterialTint } from "@/lib/canvas/canvas-resource-references";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
-import { formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
+import { formatCmfCompositionDirective, formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
 import { renderPaletteReferenceImage, tintMaterialImage } from "@/lib/color/swatch-render";
-import { mediaCacheKey } from "@/services/workspace-media";
+import { mediaCacheKey, resolvedMediaUrl } from "@/services/workspace-media";
 
 export type NodeGenerationContext = {
     prompt: string;
@@ -46,27 +46,40 @@ type NodeGenerationGroupInput = {
 
 export type NodeGenerationInput = NodeGenerationResourceInput | NodeGenerationGroupInput;
 
-export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, imageLabelOffset = 0): NodeGenerationContext {
+export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string, imageLabelOffset = 0, mode: CanvasGenerationMode = "image"): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
     if (sourceNode?.type === CanvasNodeType.Config && Boolean(sourceNode.metadata?.composerContent?.trim())) {
-        return buildComposerGenerationContext(inputs, prompt);
+        return buildComposerGenerationContext(inputs, prompt, mode);
     }
 
-    return buildDirectGenerationContext(flattenGenerationInputs(inputs), prompt, imageLabelOffset);
+    return buildDirectGenerationContext(flattenGenerationInputs(inputs), prompt, imageLabelOffset, mode);
 }
 
-function buildDirectGenerationContext(resourceInputs: NodeGenerationResourceInput[], prompt: string, imageLabelOffset = 0): NodeGenerationContext {
+function normalizeCompanionLabels(value: string) {
+    return value.replace(/(?:图片|图|文本)\d+|(?:Image|Text)\s+\d+/g, "#REF#");
+}
+
+function hasCompanionBlock(prompt: string, block: string) {
+    return prompt.includes(block) || normalizeCompanionLabels(prompt).includes(normalizeCompanionLabels(block));
+}
+
+function buildDirectGenerationContext(resourceInputs: NodeGenerationResourceInput[], prompt: string, imageLabelOffset: number, mode: CanvasGenerationMode): NodeGenerationContext {
     let textIndex = 0;
-    const upstreamText = resourceInputs.flatMap((input) => (input.text ? [textBlock(generationLabel("text", textIndex++), input.text)] : [])).join("\n\n");
+    const upstreamText = resourceInputs.flatMap((input) => {
+        if (!input.text) return [];
+        const block = textBlock(generationLabel("text", textIndex++), input.text);
+        return input.companionText && hasCompanionBlock(prompt, block) ? [] : [block];
+    }).join("\n\n");
     const referenceImages = resourceInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const companionTextBlocks = resourceInputs.filter((input) => input.image).flatMap((input, index) =>
         input.companionText ? [input.companionText(generationLabel("image", index + imageLabelOffset))] : []);
+    if (mode === "image" && resourceInputs.some((input) => input.companionText)) companionTextBlocks.push(formatCmfCompositionDirective());
     const referenceVideos = resourceInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = resourceInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
 
     return {
-        prompt: [prompt, upstreamText, ...companionTextBlocks].filter(Boolean).join("\n\n"),
+        prompt: [prompt, upstreamText, ...companionTextBlocks.filter((block) => !hasCompanionBlock(prompt, block))].filter(Boolean).join("\n\n"),
         referenceImages,
         materialTints: collectMaterialTints(resourceInputs),
         paletteImageIds: collectPaletteImages(resourceInputs),
@@ -79,12 +92,13 @@ function buildDirectGenerationContext(resourceInputs: NodeGenerationResourceInpu
     };
 }
 
-function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string): NodeGenerationContext {
+function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: string, mode: CanvasGenerationMode): NodeGenerationContext {
     const inputByNodeId = new Map(inputs.map((input) => [input.nodeId, input]));
     const selectedInputs: NodeGenerationResourceInput[] = [];
     const labelByNodeId = new Map<string, string>();
     const textBlocks: string[] = [];
     const counts = { image: 0, video: 0, audio: 0, text: 0 };
+    let hasCmfCompanion = false;
     let lastIndex = 0;
     let nextPrompt = "";
 
@@ -98,11 +112,10 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
                 if (!label) {
                     label = generationLabel(resource.type, counts[resource.type]++);
                     labelByNodeId.set(resource.nodeId, label);
-                    if (resource.type === "text") textBlocks.push(textBlock(label, resource.text || ""));
-                    else {
-                        selectedInputs.push(resource);
-                        if (resource.companionText) textBlocks.push(resource.companionText(label));
-                    }
+                    if (resource.companionText) hasCmfCompanion = true;
+                    if (resource.type !== "text") selectedInputs.push(resource);
+                    const block = resource.type === "text" ? textBlock(label, resource.text || "") : resource.companionText?.(label);
+                    if (block && (!resource.companionText || !hasCompanionBlock(prompt, block))) textBlocks.push(block);
                 }
                 return resource.type === "text" ? `【${label}】` : label;
             });
@@ -112,8 +125,12 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
     }
 
     // A plain prompt still uses connected CMF cards. Explicit mentions select and order resources.
-    if (!lastIndex) return buildDirectGenerationContext(flattenGenerationInputs(inputs).filter((input) => input.companionText), prompt);
+    if (!lastIndex) return buildDirectGenerationContext(flattenGenerationInputs(inputs).filter((input) => input.companionText), prompt, 0, mode);
     nextPrompt += prompt.slice(lastIndex);
+    if (mode === "image" && hasCmfCompanion) {
+        const directive = formatCmfCompositionDirective();
+        if (!prompt.includes(directive)) textBlocks.push(directive);
+    }
     if (textBlocks.length) nextPrompt = `${nextPrompt.trim()}\n\n${textBlocks.join("\n\n")}`;
     const referenceImages = selectedInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = selectedInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
@@ -175,7 +192,7 @@ function readNodeGenerationResource(node: CanvasNodeData, nodes: CanvasNodeData[
             return [{ ...base, type: "text", text, companionText: () => text }];
         }
         return [{ ...base, type: "image", materialTintHex: tint?.hex,
-            image: { id: node.id, name: `${node.title || node.id}.png`, type: metadata.mimeType || "image/png", dataUrl: metadata.content || "", storageKey: metadata.storageKey },
+            image: { id: node.id, name: `${node.title || node.id}.png`, type: metadata.mimeType || "image/png", dataUrl: resolvedMediaUrl(metadata.content, metadata.storageKey) || "", storageKey: metadata.storageKey },
             companionText: (label) => formatMaterialPromptBlock(label, node.title, material, tint),
         }];
     }
@@ -186,7 +203,7 @@ function readNodeGenerationResource(node: CanvasNodeData, nodes: CanvasNodeData[
     const audio = readReferenceAudio(node);
     if (audio) return [{ nodeId: node.id, type: "audio", title: node.title, audio }];
     const resource = getNodeDefinition(node.type)?.resource?.(node);
-    if (resource?.kind === "image" && resource.url) return [{ nodeId: node.id, type: "image", title: node.title, image: { id: node.id, name: `${node.title || node.id}.png`, type: node.metadata?.mimeType || "image/png", dataUrl: resource.url, storageKey: node.metadata?.storageKey } }];
+    if (resource?.kind === "image" && resource.url) return [{ nodeId: node.id, type: "image", title: node.title, image: { id: node.id, name: `${node.title || node.id}.png`, type: node.metadata?.mimeType || "image/png", dataUrl: resolvedMediaUrl(resource.url, node.metadata?.storageKey) || "", storageKey: node.metadata?.storageKey } }];
     if (resource?.kind === "video" && resource.url) return [{ nodeId: node.id, type: "video", title: node.title, video: { id: node.id, name: `${node.title || node.id}.mp4`, type: node.metadata?.mimeType || "video/mp4", url: resource.url, storageKey: node.metadata?.storageKey } }];
     if (resource?.kind === "audio" && resource.url) return [{ nodeId: node.id, type: "audio", title: node.title, audio: { id: node.id, name: `${node.title || node.id}.mp3`, type: node.metadata?.mimeType || "audio/mpeg", url: resource.url, storageKey: node.metadata?.storageKey } }];
     if (resource?.kind === "text" && resource.text) return [{ nodeId: node.id, type: "text", title: node.title, text: resource.text }];
@@ -241,7 +258,7 @@ function readReferenceImage(node: CanvasNodeData): ReferenceImage | null {
         id: node.id,
         name: `${node.title || node.id}.png`,
         type: node.metadata.mimeType || "image/png",
-        dataUrl: node.metadata.content,
+        dataUrl: resolvedMediaUrl(node.metadata.content, node.metadata.storageKey) || "",
         storageKey: node.metadata.storageKey,
     };
 }

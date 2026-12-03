@@ -1,4 +1,4 @@
-import { App, Button, Drawer, Empty, Image, Input, Modal, Pagination, Select, Spin, Tag } from "antd";
+import { App, Button, Drawer, Empty, Image, Input, Modal, Pagination, Select, Spin, Switch, Tag } from "antd";
 import { Copy, Download, FileUp, PencilLine, Plus, Search, Trash2 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -6,9 +6,9 @@ import { useTranslation } from "react-i18next";
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "@/components/canvas/nodes/palette-material-nodes";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { useMediaDownload } from "@/hooks/use-media-download";
-import { assetSearchText, assetSummary, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
 import { getActiveWorkspace } from "@/lib/workspace";
-import { assetKinds, useAssetStore, type Asset, type AssetKind } from "@/stores/use-asset-store";
+import { assetKinds, isOwnAsset, useAssetStore, useVisibleAssets, type Asset, type AssetKind } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 import { AssetEditorModal } from "./components/asset-editor-modal";
 
@@ -21,11 +21,13 @@ export default function AssetsPage() {
     const { t } = useTranslation();
     const showResult = useAssetMutationFeedback();
     const assetInput = useRef<HTMLInputElement>(null);
-    const assets = useAssetStore((state) => state.assets);
+    const workspaceAssets = useAssetStore((state) => state.assets);
+    const assets = useVisibleAssets();
     const hydrated = useAssetStore((state) => state.hydrated);
     const readOnly = getActiveWorkspace()?.role === "viewer";
     const [keyword, setKeyword] = useState("");
     const [kindFilter, setKindFilter] = useState<AssetKind | "all">("all");
+    const [scope, setScope] = useState<"all" | "workspace" | "shared">("all");
     const [tagFilter, setTagFilter] = useState<string>();
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(10);
@@ -36,25 +38,27 @@ export default function AssetsPage() {
     const [importing, setImporting] = useState(false);
 
     const { counts, tags, searchable } = useMemo(() => {
-        const counts = { all: assets.length, text: 0, image: 0, video: 0, material: 0, palette: 0 };
+        const scoped = assets.filter((asset) => scope === "all" || (scope === "workspace" ? isOwnAsset(asset) : Boolean(asset.shared)));
+        const counts = { all: scoped.length, text: 0, image: 0, material: 0, palette: 0 };
         const tags = new Set<string>();
-        const searchable = assets.map((asset) => {
+        const searchable = scoped.map((asset) => {
             counts[asset.kind] += 1;
             asset.tags?.forEach((tag) => tags.add(tag));
             return { asset, text: assetSearchText(asset) };
         });
         return { counts, tags: [...tags].sort(), searchable };
-    }, [assets]);
+    }, [assets, scope]);
     const query = keyword.trim().toLowerCase();
-    const hasFilters = Boolean(query || tagFilter || kindFilter !== "all");
+    const hasFilters = Boolean(query || tagFilter || kindFilter !== "all" || scope !== "all");
     const filtered = searchable.filter(({ asset, text }) => (kindFilter === "all" || asset.kind === kindFilter) && (!tagFilter || asset.tags?.includes(tagFilter)) && (!query || text.includes(query)));
     const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
     const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-    const previewAsset = assets.find((asset) => asset.id === previewId) ?? (deletingAsset?.id === previewId ? deletingAsset : null);
-    const initialKind = kindFilter === "all" || kindFilter === "video" ? "text" : kindFilter;
+    const previewAsset = assets.find((asset) => `${asset.ownerWorkspaceId || "own"}:${asset.id}` === previewId) ?? (deletingAsset && `${deletingAsset.ownerWorkspaceId || "own"}:${deletingAsset.id}` === previewId ? deletingAsset : null);
+    const initialKind = kindFilter === "all" ? "text" : kindFilter;
     const readOnlyTitle = readOnly ? t("assets.readOnly") : undefined;
 
     const clearFilters = () => {
+        setScope("all");
         setKeyword("");
         setKindFilter("all");
         setTagFilter(undefined);
@@ -77,7 +81,7 @@ export default function AssetsPage() {
     };
 
     const exportLibrary = async () => {
-        try { await exportAssets(assets, t("assets.packageName")); }
+        try { await exportAssets(workspaceAssets, t("assets.packageName")); }
         catch { message.error(t("cmf.exportFailed")); }
     };
 
@@ -86,7 +90,7 @@ export default function AssetsPage() {
         setDeleting(true);
         try {
             if (!showResult(await useAssetStore.getState().removeAssetAndSave(deletingAsset.id))) return;
-            setPreviewId((id) => id === deletingAsset.id ? undefined : id);
+            setPreviewId((id) => id === `own:${deletingAsset.id}` ? undefined : id);
             setDeletingAsset(null);
             message.success(t("assets.deleted"));
         } finally {
@@ -105,7 +109,7 @@ export default function AssetsPage() {
                         </div>
                         <div className="flex flex-wrap gap-2">
                             <Button icon={<FileUp className="size-4" />} loading={importing} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => assetInput.current?.click()}>{t("assets.import")}</Button>
-                            <Button icon={<Download className="size-4" />} disabled={!assets.length} onClick={() => void exportLibrary()}>{t("assets.export")}</Button>
+                            <Button icon={<Download className="size-4" />} disabled={!workspaceAssets.length} onClick={() => void exportLibrary()}>{t("assets.export")}</Button>
                             <Button type="primary" icon={<Plus className="size-4" />} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => setEditor({ asset: null })}>{t("assets.add")}</Button>
                         </div>
                     </header>
@@ -118,6 +122,7 @@ export default function AssetsPage() {
                             </button>)}
                         </div>
                         <div className="flex w-full flex-wrap items-center gap-3 md:w-auto md:flex-nowrap">
+                            <Select className="w-36 shrink-0" aria-label={t("assets.scope")} value={scope} options={(["all", "workspace", "shared"] as const).map((value) => ({ value, label: t(`assets.scopes.${value}`) }))} onChange={(value) => { setScope(value); setPage(1); }} />
                             <Input className="app-search-input min-w-0 !w-full md:!w-72" aria-label={t("assets.search")} prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
                             {(tags.length > 0 || tagFilter) && <Select className="w-36 shrink-0" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")} allowClear value={tagFilter} options={tags.map((tag) => ({ label: tag, value: tag }))} onChange={(tag) => { setPage(1); setTagFilter(tag); }} />}
                             {hasFilters && <Button className="shrink-0" onClick={clearFilters}>{t("assets.clearFilters")}</Button>}
@@ -125,7 +130,7 @@ export default function AssetsPage() {
                     </div>
                     {!hydrated ? <div className="py-16 text-center"><Spin /></div> : visible.length ? (
                         <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-                            {visible.map(({ asset }) => <AssetCard key={asset.id} asset={asset} readOnly={readOnly} onOpen={() => setPreviewId(asset.id)} onEdit={() => setEditor({ asset })} onDelete={() => setDeletingAsset(asset)} />)}
+                            {visible.map(({ asset }) => <AssetCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} readOnly={readOnly} onOpen={() => setPreviewId(`${asset.ownerWorkspaceId || "own"}:${asset.id}`)} onEdit={() => setEditor({ asset })} onDelete={() => setDeletingAsset(asset)} />)}
                         </div>
                     ) : (
                         <Empty className="py-12" image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(assets.length ? "assets.noMatch" : "assets.empty")}>
@@ -154,7 +159,7 @@ export default function AssetsPage() {
 
 function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: () => void }) {
     const { t } = useTranslation();
-    const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
+    const { coverSrc } = useAssetVisualPreview(asset);
     const summary = asset.kind === "text" && !asset.note?.trim() ? "" : assetSummary(asset);
     return (
         <article className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
@@ -163,14 +168,13 @@ function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: 
                     <span className="flex aspect-[4/3] w-full items-center bg-muted/50 p-4 text-sm leading-6 text-muted-foreground">
                         <span className="line-clamp-5 whitespace-pre-wrap break-words">{asset.data.content}</span>
                     </span>
-                ) : coverSrc ? <img src={coverSrc} alt="" loading="lazy" className="aspect-[4/3] w-full bg-muted object-cover" /> : asset.kind === "video" && previewSrc ? (
-                    <video src={`${previewSrc}#t=0.1`} muted playsInline preload="metadata" className="aspect-[4/3] w-full bg-muted object-cover" />
-                ) : <span className="grid aspect-[4/3] w-full place-items-center bg-muted text-sm text-muted-foreground">{t("assets.noCover")}</span>}
+                ) : coverSrc ? <img src={coverSrc} alt="" loading="lazy" className="aspect-[4/3] w-full bg-muted object-cover" /> : <span className="grid aspect-[4/3] w-full place-items-center bg-muted text-sm text-muted-foreground">{t("assets.noCover")}</span>}
                 <div className="w-full space-y-2 p-3">
                     <div className="flex min-w-0 items-start justify-between gap-2">
                         <h2 className="line-clamp-2 break-words text-sm font-semibold" title={asset.title}>{asset.title}</h2>
                         <Tag className="m-0 shrink-0 text-[11px]">{t(`assets.kinds.${asset.kind}`)}</Tag>
                     </div>
+                    {asset.shared && <p className="truncate text-xs text-muted-foreground">{asset.ownerWorkspaceName ? t("assets.sharedFrom", { name: asset.ownerWorkspaceName }) : t("assets.shared")}</p>}
                     {(asset.source || summary) && <p className="line-clamp-2 break-words text-xs text-muted-foreground">{[asset.source, summary].filter(Boolean).join(" · ")}</p>}
                     {asset.kind === "material" && <div className="text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
                     {Boolean(asset.tags?.length) && <div className="flex flex-wrap gap-1">{asset.tags.slice(0, 3).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate text-[11px]" title={tag}>{tag}</Tag>)}</div>}
@@ -185,7 +189,7 @@ function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: 
 
 function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: Asset | null; readOnly: boolean; onClose: () => void; onEdit: (asset: Asset) => void; onDelete: (asset: Asset) => void }) {
     const { t } = useTranslation();
-    const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
+    const { previewSrc } = useAssetVisualPreview(asset);
     return (
         <Drawer title={t("assets.details")} open={Boolean(asset)} size="large" onClose={onClose}
             footer={asset && <div className="flex flex-wrap gap-2"><AssetActions asset={asset} readOnly={readOnly} onEdit={() => onEdit(asset)} onDelete={() => onDelete(asset)} /></div>}>
@@ -194,6 +198,7 @@ function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: As
                     <h2 className="break-words text-lg font-semibold">{asset.title}</h2>
                     <div className="flex flex-wrap gap-1">
                         <Tag className="m-0">{t(`assets.kinds.${asset.kind}`)}</Tag>
+                        {asset.shared && <Tag className="m-0">{asset.ownerWorkspaceName ? t("assets.sharedFrom", { name: asset.ownerWorkspaceName }) : t("assets.shared")}</Tag>}
                         {(asset.tags || []).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate" title={tag}>{tag}</Tag>)}
                     </div>
                     {asset.source && <p className="break-words text-sm text-muted-foreground">{t("assets.fields.source")} · {asset.source}</p>}
@@ -204,8 +209,7 @@ function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: As
                 </> : asset.kind === "text" ? (
                     <p className="whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 p-4 text-sm leading-6">{asset.data.content}</p>
                 ) : <>
-                    {asset.kind === "video" && previewSrc ? <video src={previewSrc} poster={coverSrc || undefined} controls preload="metadata" className="max-h-[60dvh] w-full rounded-lg bg-muted object-contain" /> :
-                        previewSrc ? <Image src={previewSrc} preview={{ src: previewSrc }} alt={asset.title} className="max-h-[60dvh] rounded-lg object-contain" /> :
+                    {previewSrc ? <Image src={previewSrc} preview={{ src: previewSrc }} alt={asset.title} className="max-h-[60dvh] rounded-lg object-contain" /> :
                         <p className="rounded-lg bg-muted p-4 text-sm text-muted-foreground">{t("assets.noCover")}</p>}
                     <p className="text-xs tabular-nums text-muted-foreground">{assetSummary(asset)}</p>
                     {asset.kind === "material" && <div className="space-y-2 rounded-lg border border-border p-3">
@@ -228,21 +232,40 @@ function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: As
     const download = useMediaDownload();
     const canCopy = asset.kind === "text" || asset.kind === "palette";
     const copyLabel = asset.kind === "palette" ? "assets.copyPalette" : "assets.copyText";
-    const mediaLabel = asset.kind === "video" ? "assets.downloadVideo" : "assets.downloadImage";
+    const mediaLabel = "assets.downloadImage";
+    const own = isOwnAsset(asset);
+    const showResult = useAssetMutationFeedback();
+    const { message } = App.useApp();
+    const [saving, setSaving] = useState(false);
     const readOnlyTitle = readOnly ? t("assets.readOnly") : undefined;
     const buttonProps = compact ? { size: "small" as const } : {};
     const copyOrDownload = () => {
         if (asset.kind === "text") return copyText(asset.data.content, t("assets.textCopied"));
         if (asset.kind === "palette") return copyText(formatPaletteCopyText(asset, i18n.language), t("assets.paletteCopied"));
-        const video = asset.kind === "video";
-        const ext = asset.data.mimeType?.split("/")[1]?.split(/[;+]/)[0] || (video ? "mp4" : "png");
-        void download({ url: asset.kind === "video" ? asset.data.url : asset.data.dataUrl || asset.coverUrl, storageKey: asset.data.storageKey, kind: video ? "video" : "image" }, `${asset.title || "asset"}.${ext}`);
+        const ext = asset.data.mimeType?.split("/")[1]?.split(/[;+]/)[0] || "png";
+        void download({ url: asset.data.dataUrl || asset.coverUrl, storageKey: own ? asset.data.storageKey : undefined, kind: "image" }, `${asset.title || "asset"}.${ext}`);
+    };
+    const saveCopy = async () => {
+        if (saving || readOnly) return;
+        setSaving(true);
+        try {
+            const draft = await copyAssetToWorkspace(asset);
+            if (showResult(await useAssetStore.getState().addAssetsAndSave([draft]))) message.success(t("assets.saved"));
+        } catch (error) { message.error(error instanceof Error ? error.message : t("assets.saveFailed")); }
+        finally { setSaving(false); }
+    };
+    const toggleShared = async (shared: boolean) => {
+        if (saving || readOnly || !own) return;
+        setSaving(true);
+        try { showResult(await useAssetStore.getState().updateAssetAndSave(asset.id, { shared })); }
+        finally { setSaving(false); }
     };
     return <>
-        <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} icon={<PencilLine className="size-3.5" />} onClick={onEdit}>{t("common.edit")}</Button>
+        {own && <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} icon={<PencilLine className="size-3.5" />} onClick={onEdit}>{t("common.edit")}</Button>}
         <Button {...buttonProps} title={t(canCopy ? copyLabel : mediaLabel)} icon={canCopy ? <Copy className="size-3.5" /> : <Download className="size-3.5" />} onClick={copyOrDownload}>
             {t(canCopy ? (compact ? "common.copy" : copyLabel) : (compact ? "common.download" : mediaLabel))}
         </Button>
-        <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>{t("common.delete")}</Button>
+        {own && <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>{t("common.delete")}</Button>}
+        {!compact && (own ? <label className="flex items-center gap-2 text-sm"><Switch size="small" aria-label={t("assets.share")} checked={asset.shared === true} disabled={readOnly} loading={saving} onChange={(shared) => void toggleShared(shared)} />{t("assets.share")}</label> : <Button disabled={readOnly} loading={saving} icon={<Copy className="size-3.5" />} onClick={() => void saveCopy()}>{t("assets.saveCopy")}</Button>)}
     </>;
 }

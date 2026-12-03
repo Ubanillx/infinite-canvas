@@ -1,11 +1,11 @@
 import { uploadImage } from "@/services/image-storage";
 import { readAgentMedia } from "@/services/api/agent-media";
 import { flushCanvasSave, useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
-import { assetKinds, useAssetStore, type Asset, type AssetDraft, type AssetMutationResult, type ImageAsset } from "@/stores/use-asset-store";
+import { assetKinds, getVisibleAssets, isOwnAsset, useAssetStore, type Asset, type AssetDraft, type AssetMutationResult, type ImageAsset } from "@/stores/use-asset-store";
 import { assetSearchText } from "@/lib/assets/asset-helpers";
 import { mergeAgentMaterial, normalizeAgentPalette, readAgentMaterial, readAgentMaterialPatch } from "@/lib/agent/agent-cmf-data";
 import { assertAgentWorkspace, requireAgentWorkspace } from "@/lib/agent/agent-tool-context";
-import { workspaceStorageKey } from "@/lib/workspace";
+import { getActiveWorkspace, workspaceStorageKey } from "@/lib/workspace";
 
 export const RESOURCE_TOOL_NAMES = [
     "canvas_list_projects", "canvas_get_project", "canvas_create_project", "canvas_update_project", "canvas_delete_project",
@@ -74,9 +74,11 @@ function folder(id: string) {
     return found;
 }
 
-function asset(id: string) {
-    const found = assets().assets.find((item) => item.id === id);
+function asset(id: string, write = false) {
+    assets();
+    const found = getVisibleAssets().find((item) => item.id === id && assetKinds.includes(item.kind));
     if (!found) throw new Error("素材不存在");
+    if (write && !isOwnAsset(found)) throw new Error("共享素材属于其他工作区，不能修改或删除");
     return found;
 }
 
@@ -102,6 +104,8 @@ function projectSummary(item: ReturnType<typeof project>) {
 function assetSummary(item: Asset) {
     return {
         id: item.id, kind: item.kind, title: item.title, tags: item.tags, source: item.source, note: item.note, createdAt: item.createdAt, updatedAt: item.updatedAt, coverUrl: item.coverUrl || undefined,
+        shared: item.shared === true, ownerWorkspaceId: item.ownerWorkspaceId || getActiveWorkspace()?.id, ownerWorkspaceName: item.ownerWorkspaceName || getActiveWorkspace()?.name,
+        editable: isOwnAsset(item) && getActiveWorkspace()?.role !== "viewer",
         content: item.kind === "text" ? item.data.content : undefined,
         ...(item.kind === "palette" ? { palette: { swatchCount: item.data.swatches.length, note: item.data.note, swatches: item.data.swatches } } : {}),
         ...(item.kind === "material" ? { material: { ...item.data.material, storageKey: item.data.storageKey } } : {}),
@@ -147,13 +151,21 @@ function validateAssetFields(kind: Asset["kind"], input: Input) {
     if ((input.content !== undefined && kind !== "text")
         || ((input.imageUrl !== undefined || input.storageKey !== undefined) && kind !== "image" && kind !== "material")
         || (input.palette !== undefined && kind !== "palette")
-        || (input.material !== undefined && kind !== "material")
-        || (kind === "video" && Object.keys(input).some((key) => !["workspaceId", "assetId", "title", "tags", "source", "note"].includes(key)))) throw new Error("素材类型与内容不匹配");
+        || (input.material !== undefined && kind !== "material")) throw new Error("素材类型与内容不匹配");
+}
+
+function sharedField(input: Input) {
+    if (input.shared !== undefined && typeof input.shared !== "boolean") throw new Error("shared 必须是布尔值");
+    return input.shared as boolean | undefined;
 }
 
 export async function runResourceTool(name: ResourceToolName, input: Input): Promise<unknown> {
     const write = ["canvas_create_project", "canvas_update_project", "canvas_delete_project", "canvas_create_folder", "canvas_update_folder", "canvas_delete_folder", "assets_create", "assets_update", "assets_delete"].includes(name);
     const { id: workspaceId } = requireAgentWorkspace(input, write);
+    if (["assets_list", "assets_get", "assets_update", "assets_delete"].includes(name)) {
+        await assets().loadSharedAssets();
+        requireAgentWorkspace(input, write);
+    }
 
     switch (name) {
         case "canvas_list_projects": {
@@ -238,18 +250,23 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
             const kind = optionalText(input, "kind") || "all";
             if (kind !== "all" && !assetKinds.some((value) => value === kind)) throw new Error("素材类型无效");
             const keyword = optionalText(input, "keyword")?.toLowerCase() || "";
-            const matches = assets().assets.filter((item) => (kind === "all" || item.kind === kind) && (!keyword || assetSearchText(item).includes(keyword)));
+            const scope = optionalText(input, "scope") || "all";
+            if (!["all", "workspace", "shared"].includes(scope)) throw new Error("素材范围无效");
+            const matches = getVisibleAssets().filter((item) => assetKinds.includes(item.kind) && (scope === "all" || (scope === "workspace" ? isOwnAsset(item) : item.shared === true)) && (kind === "all" || item.kind === kind) && (!keyword || assetSearchText(item).includes(keyword)));
             const { page: current, pageSize, start } = page(input, matches.length);
             return { workspaceId, total: matches.length, page: current, pageSize, items: matches.slice(start, start + pageSize).map(assetSummary) };
         }
-        case "assets_get": return { workspaceId, asset: asset(required(input, "assetId")) };
+        case "assets_get": {
+            const item = asset(required(input, "assetId"));
+            return { workspaceId, asset: { ...item, ...assetSummary(item) } };
+        }
         case "assets_create": {
             assets();
             const kind = required(input, "kind");
             if (kind !== "text" && kind !== "image" && kind !== "palette" && kind !== "material") throw new Error("新增素材仅支持文本、图片、配色卡和材质");
             validateAssetFields(kind, input);
             const title = required(input, "title");
-            const base = { title, tags: tags(input) || [], source: optionalText(input, "source") || "Agent", note: optionalText(input, "note"), metadata: { source: "agent" } };
+            const base = { title, tags: tags(input) || [], source: optionalText(input, "source") || "Agent", note: optionalText(input, "note"), shared: sharedField(input) ?? false, metadata: { source: "agent" } };
             let draft: AssetDraft;
             if (kind === "text") {
                 draft = { ...base, kind, coverUrl: "", data: { content: required(input, "content") } };
@@ -267,19 +284,20 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
         }
         case "assets_update": {
             const id = required(input, "assetId");
-            const current = asset(id);
+            const current = asset(id, true);
             validateAssetFields(current.kind, input);
             const title = optionalText(input, "title");
             const nextTags = tags(input);
             const source = optionalText(input, "source");
             const note = optionalText(input, "note");
+            const shared = sharedField(input);
             const content = optionalText(input, "content");
             const replaceImage = input.imageUrl !== undefined || input.storageKey !== undefined;
             const palette = input.palette === undefined ? undefined : normalizeAgentPalette(input.palette);
             const material = input.material === undefined ? undefined : readAgentMaterialPatch(input.material);
             if (title !== undefined && !title) throw new Error("请提供 title");
             if (content !== undefined && !content) throw new Error("请提供 content");
-            const patch: Partial<Asset> = { ...(title !== undefined ? { title } : {}), ...(nextTags !== undefined ? { tags: nextTags } : {}), ...(source !== undefined ? { source } : {}), ...(note !== undefined ? { note } : {}) };
+            const patch: Partial<Asset> = { ...(title !== undefined ? { title } : {}), ...(nextTags !== undefined ? { tags: nextTags } : {}), ...(source !== undefined ? { source } : {}), ...(note !== undefined ? { note } : {}), ...(shared !== undefined ? { shared } : {}) };
             if (content !== undefined) patch.data = { content };
             if (palette) patch.data = palette;
             if (!Object.keys(patch).length && !replaceImage && (!material || !Object.keys(material).length)) throw new Error("请提供素材修改内容");
@@ -296,7 +314,7 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
         }
         case "assets_delete": {
             const id = required(input, "assetId");
-            asset(id);
+            asset(id, true);
             return committedAssets(await assets().removeAssetAndSave(id), id, { deletedAssetIds: [id] });
         }
     }

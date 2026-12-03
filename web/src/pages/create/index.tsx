@@ -581,16 +581,15 @@ export default function CreatePage() {
         },
     });
 
-    async function saveAsset(output: GenerationTask["outputs"][number], kind: "image" | "video", title: string) {
+    async function saveAsset(output: GenerationTask["outputs"][number], title: string) {
         try {
             assertWritable();
-            const url = kind === "image" ? await resolveImageUrl(output.storageKey) : await resolveMediaUrl(output.storageKey);
+            const url = await resolveImageUrl(output.storageKey);
             assertWritable();
             if (!url) throw new Error("无法读取生成结果");
             const metadata = { source: "create-page", prompt: title };
             const common = { title: title.slice(0, 30), tags: [], source: "创作", metadata };
-            if (kind === "image") addAsset({ ...common, kind, coverUrl: url, data: { dataUrl: url, storageKey: output.storageKey, width: output.width || 0, height: output.height || 0, bytes: output.bytes, mimeType: output.mimeType } });
-            else addAsset({ ...common, kind, coverUrl: "", data: { url, storageKey: output.storageKey, width: output.width || 0, height: output.height || 0, bytes: output.bytes, mimeType: output.mimeType } });
+            addAsset({ ...common, kind: "image", coverUrl: url, data: { dataUrl: url, storageKey: output.storageKey, width: output.width || 0, height: output.height || 0, bytes: output.bytes, mimeType: output.mimeType } });
             message.success("已加入资产");
         } catch (error) { message.error(error instanceof Error ? error.message : "保存资产失败"); }
     }
@@ -705,8 +704,8 @@ export default function CreatePage() {
                                     const resultActions = [
                                         ...(visualKind ? [
                                             { key: "reference", label: "作为参考", icon: <ImagePlus size={15} />, disabled: readOnly, onClick: () => void useResultAsReference(output, visualKind) },
-                                            { key: "asset", label: "加入资产", icon: <FolderPlus size={15} />, disabled: readOnly, onClick: () => void saveAsset(output, visualKind, entry.text) },
                                         ] : []),
+                                        ...(kind === "image" ? [{ key: "asset", label: "加入资产", icon: <FolderPlus size={15} />, disabled: readOnly, onClick: () => void saveAsset(output, entry.text) }] : []),
                                         { key: "download", label: "下载", icon: <Download size={15} />, onClick: () => void download({ url: "", storageKey: output.storageKey, kind }, entry.text.slice(0, 24) || "创作结果") },
                                     ];
                                     return <div key={output.id} className={`grid min-w-0 items-center gap-2.5 rounded-xl border border-border bg-card p-2.5 ${kind === "image" ? "grid-cols-[4rem_minmax(0,1fr)_auto] sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
