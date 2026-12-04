@@ -41,7 +41,8 @@
 - UI 图标优先使用 `lucide-react` 或项目已经使用的 Ant Design 图标。
 - 页面文案保持中文。
 - 资源页与创作工作台的主题、布局和交互遵循 `docs/content/docs/development/theme-system.zh-CN.mdx`；用语义化主题变量，窄屏不遮挡操作，保留可辨识的键盘焦点。
-- 全站搜索输入框复用 `app-search-input` 样式，以轻微底色表达悬停和聚焦，不显示明显描边或阴影。
+- 全站搜索输入框复用 `app-search-input` 样式：卡片底色加 `--input` 细边框保证静止态可辨识，悬停和聚焦只加深边框，不加外扩阴影或高对比描边。
+- 侧栏、抽屉里的记录列表用分割线分隔的扁平行，不要每条再包一层圆角边框卡片；列表顶部操作按钮用 `type="text"` 扁平样式。
 - 生图/视频工作台的提示词输入框复用 `app-prompt-input` 样式（无边框状态由全局 token 提供，自身只叠加微弱底色递进）；同类多页复用的输入外观用全局类，不要再在页面里写一长串 `!border-border hover:!bg-… focus:!shadow-none`。
 - 页面提示词编辑器等普通表单里的 Input/TextArea 不要再写行内边框覆盖，直接用全局 token 的三态；只有工作台这类整块浅底色需求才用 `app-prompt-input`。
 - 全站按钮点击反馈由根层 ConfigProvider 和全局按下态统一控制：关闭 Ant Design wave，按下时只保留轻微明度变化，不加外扩阴影；保留键盘焦点和危险操作语义色。

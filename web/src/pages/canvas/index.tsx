@@ -219,7 +219,7 @@ export default function CanvasPage() {
                         </span>
                     ))}
                 </nav>
-                <Input className="app-search-input w-full sm:!w-[min(26rem,100%)]" prefix={<Search className="size-4 text-muted-foreground" />} value={keyword} allowClear placeholder={t("canvas.search")} onChange={(event) => setKeyword(event.target.value)} />
+                <Input className="app-search-input w-full sm:!w-72" prefix={<Search className="size-4 text-muted-foreground" />} value={keyword} allowClear placeholder={t("canvas.search")} onChange={(event) => setKeyword(event.target.value)} />
                 </div>
 
                 {!hydrated ? (

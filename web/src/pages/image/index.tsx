@@ -695,7 +695,7 @@ export default function ImagePage() {
                         event.target.value = "";
                     }}
                 />
-                <Drawer title={t("workbench.logs")} extra={!historyLoading && !historyFailed ? <span className="text-sm text-muted-foreground">{logs.length}</span> : null} placement="right" size="min(420px, 100vw)" mask={false} open={logsOpen} onClose={() => setLogsOpen(false)} classNames={{ body: "thin-scrollbar [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
+                <Drawer title={t("workbench.logs")} closable={{ placement: "end" }} extra={!historyLoading && !historyFailed ? <span className="text-sm text-muted-foreground">{logs.length}</span> : null} placement="right" size="min(420px, 100vw)" mask={false} open={logsOpen} onClose={() => setLogsOpen(false)} classNames={{ body: "thin-scrollbar !p-0 [&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
                     <LogPanel
                         logs={logs}
                         historyLoading={historyLoading}
@@ -709,7 +709,7 @@ export default function ImagePage() {
                         onPreviewLog={previewGenerationLog}
                     />
                 </Drawer>
-                <Drawer title={t("imageWorkbench.generationSettings")} placement="right" size="min(420px, 100vw)" mask={false} open={settingsOpen} onClose={() => setSettingsOpen(false)} classNames={{ body: "[&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
+                <Drawer title={t("imageWorkbench.generationSettings")} closable={{ placement: "end" }} placement="right" size="min(420px, 100vw)" mask={false} open={settingsOpen} onClose={() => setSettingsOpen(false)} classNames={{ body: "[&_.ant-btn]:!shadow-none" }} styles={{ wrapper: { boxShadow: "none" }, section: { borderLeft: "1px solid var(--border)" } }}>
                     <GenerationSettings config={effectiveConfig} model={model} updateConfig={updateConfig} openConfigDialog={openConfigDialog} onClose={() => setSettingsOpen(false)} />
                 </Drawer>
                 <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} flat />
@@ -767,19 +767,19 @@ function LogPanel({
 
     return (
         <>
-            <div className="mb-4 flex flex-wrap gap-2">
-                <Button className="!h-9 !rounded-lg !border-border !px-3 hover:!bg-muted/40" icon={<Plus className="size-4" />} onClick={onCreateSession}>
+            <div className="sticky top-0 z-10 flex items-center gap-1 border-b border-border bg-[var(--ant-color-bg-elevated)] px-4 py-2">
+                <Button type="text" className="!h-8 !px-2" icon={<Plus className="size-4" />} onClick={onCreateSession}>
                     {t("workbench.new")}
                 </Button>
-                <Button className="!h-9 !rounded-lg !border-border !px-3 hover:!bg-muted/40" icon={<CheckSquare className="size-4" />} disabled={!logs.length} onClick={toggleAll}>
+                <Button type="text" className="!h-8 !px-2" icon={<CheckSquare className="size-4" />} disabled={!logs.length} onClick={toggleAll}>
                     {allSelected ? t("common.cancel") : t("workbench.selectAll")}
                 </Button>
-                <Button className="!h-9 !rounded-lg !px-3" danger icon={<Trash2 className="size-4" />} disabled={!selectedLogIds.length} onClick={onDeleteSelected}>
-                    {t("common.delete")}
+                <Button type="text" className="!ml-auto !h-8 !px-2" danger icon={<Trash2 className="size-4" />} disabled={!selectedLogIds.length} onClick={onDeleteSelected}>
+                    {selectedLogIds.length ? `${t("common.delete")} (${selectedLogIds.length})` : t("common.delete")}
                 </Button>
             </div>
-            <div className="space-y-2">
-                {historyFailed ? <HistoryLoadError onRetry={onRetryHistory} /> : null}
+            <div className="divide-y divide-border">
+                {historyFailed ? <div className="px-6"><HistoryLoadError onRetry={onRetryHistory} /></div> : null}
                 {logs.map((log) => (
                     <LogCard
                         key={log.id}
@@ -791,7 +791,7 @@ function LogPanel({
                     />
                 ))}
                 {historyLoading ? <HistorySkeleton count={logs.length ? 1 : 2} vertical /> : null}
-                {!logs.length && !historyLoading && !historyFailed ? <div className="flex min-h-48 items-center justify-center rounded-lg border border-border bg-card text-center text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
+                {!logs.length && !historyLoading && !historyFailed ? <div className="flex min-h-48 items-center justify-center px-6 text-center text-sm text-muted-foreground">{t("workbench.noLogs")}</div> : null}
             </div>
         </>
     );
@@ -802,9 +802,9 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
     const thumbnails = log.images.slice(0, 4);
 
     return (
-        <div className={`flex items-start gap-3 rounded-lg border border-border p-3 transition-colors ${active ? "bg-muted/60" : "bg-card hover:bg-muted/30"}`}>
+        <div className={`flex items-start gap-3 px-6 py-3 transition-colors ${active ? "bg-muted" : "hover:bg-muted/50"}`}>
             <Checkbox className="mt-0.5" checked={selected} onChange={(event) => onSelectedChange(event.target.checked)} />
-            <button type="button" className="min-w-0 flex-1 text-left focus-visible:rounded-md focus-visible:bg-muted/40 focus-visible:outline-none" onClick={onClick}>
+            <button type="button" className="min-w-0 flex-1 cursor-pointer text-left focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring" onClick={onClick}>
                 <span className="block truncate text-sm font-medium">{log.title}</span>
                 {thumbnails.length ? (
                     <span className="mt-2 flex gap-1 overflow-hidden">
@@ -813,11 +813,11 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
                         ))}
                     </span>
                 ) : null}
-                <span className="mt-2 flex flex-wrap gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <span className="mt-2 flex flex-wrap gap-x-2 gap-y-1 text-xs tabular-nums text-muted-foreground">
                     <span>{log.time}</span>
                     <span>{t("workbench.itemCount", { count: log.imageCount })}</span>
                     <span>{t("workbench.successCount", { count: log.successCount ?? log.imageCount })}</span>
-                    {log.failCount ? <span>{t("workbench.failCount", { count: log.failCount })}</span> : null}
+                    {log.failCount > 0 ? <span className="text-destructive/80">{t("workbench.failCount", { count: log.failCount })}</span> : null}
                     <span>{formatDuration(log.durationMs)}</span>
                 </span>
             </button>
@@ -828,11 +828,11 @@ function LogCard({ log, selected, active, onSelectedChange, onClick }: { log: Ge
 function HistorySkeleton({ count, vertical = false }: { count: number; vertical?: boolean }) {
     const { t } = useTranslation();
     return (
-        <div role="status" className={vertical ? "grid gap-2" : "flex shrink-0 gap-2.5"}>
+        <div role="status" className={vertical ? "divide-y divide-border" : "flex shrink-0 gap-2.5"}>
             <span className="sr-only">{t("imageWorkbench.loadingLogs")}</span>
             {Array.from({ length: count }, (_, index) => (
-                <div key={index} aria-hidden="true" className={`flex h-16 items-center gap-2.5 rounded-lg border border-border bg-card p-2 motion-safe:animate-pulse ${vertical ? "w-full" : "w-56"}`}>
-                    <div className="h-full w-16 shrink-0 rounded-md bg-muted" />
+                <div key={index} aria-hidden="true" className={vertical ? "flex items-start gap-3 px-6 py-3 motion-safe:animate-pulse" : "flex h-16 w-56 items-center gap-2.5 rounded-lg border border-border bg-card p-2 motion-safe:animate-pulse"}>
+                    <div className={vertical ? "mt-0.5 size-4 shrink-0 rounded-sm bg-muted" : "h-full w-16 shrink-0 rounded-md bg-muted"} />
                     <div className="flex min-w-0 flex-1 flex-col gap-2">
                         <div className="h-3 w-4/5 rounded bg-muted" />
                         <div className="h-2.5 w-3/5 rounded bg-muted/70" />

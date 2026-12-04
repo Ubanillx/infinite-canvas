@@ -748,8 +748,8 @@ function AssetItem({
                     </div>
                 </div>
                 <Tooltip title={displayTitle} mouseEnterDelay={0.2}>
-                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} aria-label={displayTitle} className="mt-1 block w-full min-w-0 truncate text-left text-xs font-medium leading-snug">
-                        {displayTitle}
+                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} aria-label={displayTitle} className="mt-1 block w-full min-w-0 text-left text-xs font-medium leading-snug">
+                        <span className="block w-full min-w-0 truncate">{displayTitle}</span>
                     </button>
                 </Tooltip>
                 {sharedLabel && (

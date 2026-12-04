@@ -125,7 +125,7 @@ export default function PromptsPage() {
                             {promptCategoryOptions.length > 1 ? <PromptFilter label={t("prompts.category")} options={promptCategoryOptions} selected={selectedCategory} onChange={setSelectedCategory} /> : null}
                             {promptTags.length ? <PromptFilter label={t("prompts.tags")} options={promptTags} selected={selectedTags} onChange={toggleTag} onClear={() => setSelectedTags([])} /> : null}
                         </div>
-                        <Input className="app-search-input w-full shrink-0 sm:!w-[min(22rem,100%)]" prefix={<Search className="size-4 text-muted-foreground" />} value={titleKeyword} allowClear placeholder={t("prompts.search")} onChange={(event) => setTitleKeyword(event.target.value)} />
+                        <Input className="app-search-input w-full shrink-0 sm:!w-72" prefix={<Search className="size-4 text-muted-foreground" />} value={titleKeyword} allowClear placeholder={t("prompts.search")} onChange={(event) => setTitleKeyword(event.target.value)} />
                     </div>
                     <section className="min-w-0">
                         <p className="mb-3 text-sm text-muted-foreground">{t("prompts.total", { count: totalPrompts })}</p>

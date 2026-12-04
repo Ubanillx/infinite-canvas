@@ -260,23 +260,29 @@
     }
 
     .app-search-input.ant-input-affix-wrapper {
-        border-color: transparent !important;
-        background: color-mix(in srgb, var(--card) 70%, var(--muted)) !important;
+        border-color: var(--input) !important;
+        background: var(--card) !important;
         box-shadow: none !important;
+        outline: none;
     }
 
     .app-search-input.ant-input-affix-wrapper:hover {
-        border-color: transparent !important;
-        background: color-mix(in srgb, var(--card) 45%, var(--muted)) !important;
+        border-color: color-mix(in srgb, var(--foreground) 20%, var(--input)) !important;
+        background: var(--card) !important;
         box-shadow: none !important;
     }
 
     .app-search-input.ant-input-affix-wrapper:focus-within,
     .app-search-input.ant-input-affix-wrapper-focused {
-        border-color: transparent !important;
-        background: var(--muted) !important;
+        border-color: color-mix(in srgb, var(--foreground) 34%, var(--input)) !important;
+        background: var(--card) !important;
         box-shadow: none !important;
         outline: none;
+    }
+
+    .app-search-input .ant-input::placeholder {
+        color: var(--muted-foreground) !important;
+        opacity: 1;
     }
 
     .app-prompt-input.ant-input {
