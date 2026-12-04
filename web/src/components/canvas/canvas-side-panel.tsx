@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { App, Image, Input, Popconfirm, Select, Spin } from "antd";
+import { App, Image, Input, Popconfirm, Select, Spin, Tooltip } from "antd";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
-import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
+import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, MessageSquarePlus, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
+import { useAgentStore } from "@/stores/use-agent-store";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 
@@ -318,29 +319,34 @@ const CanvasNodesTab = memo(function CanvasNodesTab({
                 const isImage = node.type === CanvasNodeType.Image && Boolean(node.metadata?.content || node.metadata?.storageKey);
                 const isChecked = checked.has(node.id);
                 const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
+                const displayTitle = node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled");
                 return (
-                    <button
+                    <div
                         key={node.id}
-                        type="button"
                         data-side-panel-preview-item
-                        onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))}
                         onMouseEnter={() => onHoverPreview({ kind: "node", nodeId: node.id })}
                         onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
-                        className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
+                        className="group relative flex min-w-0 flex-col overflow-hidden rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
                         style={active ? { background: theme.toolbar.activeBg } : undefined}
-                        title={selectMode ? undefined : t("canvas.sidePanel.focusNode")}
                     >
-                        <span className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-md">
-                            {node.metadata?.palette?.swatches.length ? <PaletteStrip swatches={node.metadata.palette.swatches} className="size-full rounded-md" /> : node.type === CanvasNodeType.Material && (node.metadata?.content || node.metadata?.storageKey) ? <MaterialNodeThumbnail node={node} nodes={listNodes} connections={connections} /> : isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-6 opacity-60" />}
-                            {selectMode ? (
-                                <span className="absolute left-1 top-1">
-                                    <CheckMark checked={isChecked} theme={theme} />
-                                </span>
-                            ) : null}
-                            {node.metadata?.status && node.metadata.status !== "idle" ? <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
-                        </span>
-                        <span className="mt-1 block truncate text-xs font-medium leading-snug">{node.title || getNodeDefinition(node.type)?.title || t("canvas.node.untitled")}</span>
-                    </button>
+                        <button type="button" className="w-full min-w-0 text-left" onClick={() => (selectMode ? toggleChecked(node.id) : activateNode(node))} aria-label={selectMode ? displayTitle : `${displayTitle} · ${t("canvas.sidePanel.focusNode")}`}>
+                            <span className="relative grid aspect-square w-full place-items-center overflow-hidden rounded-md">
+                                {node.metadata?.palette?.swatches.length ? <PaletteStrip swatches={node.metadata.palette.swatches} className="size-full rounded-md" /> : node.type === CanvasNodeType.Material && (node.metadata?.content || node.metadata?.storageKey) ? <MaterialNodeThumbnail node={node} nodes={listNodes} connections={connections} /> : isImage ? <NodeThumbnail storageKey={node.metadata?.storageKey} content={node.metadata?.content} title={node.title} /> : <Icon className="size-6 opacity-60" />}
+                                {selectMode ? (
+                                    <span className="absolute left-1 top-1">
+                                        <CheckMark checked={isChecked} theme={theme} />
+                                    </span>
+                                ) : null}
+                                {node.metadata?.status && node.metadata.status !== "idle" ? <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
+                            </span>
+                            <Tooltip title={displayTitle} mouseEnterDelay={0.2}>
+                                <span className="mt-1 block w-full min-w-0 truncate text-xs font-medium leading-snug">{displayTitle}</span>
+                            </Tooltip>
+                        </button>
+                        {!selectMode ? <div className="absolute left-1.5 top-1.5 transition-opacity [@media(hover:hover)]:opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
+                            <AddNodeToChatButton nodeId={node.id} onBeforeAdd={() => onHoverPreview(null)} />
+                        </div> : null}
+                    </div>
                 );
             })}
         </div>
@@ -377,9 +383,10 @@ const CanvasNodesTab = memo(function CanvasNodesTab({
                             </span>
                             {node.metadata?.status && node.metadata.status !== "idle" ? <span className="size-1.5 shrink-0 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
                         </button>
-                        {selectMode || !isImage ? null : (
+                        {selectMode ? null : (
                             <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
-                                <button
+                                <AddNodeToChatButton nodeId={node.id} onBeforeAdd={() => onHoverPreview(null)} />
+                                {isImage ? <button
                                     type="button"
                                     onClick={() => { onHoverPreview(null); onPreviewNode(node.id); }}
                                     className={ROW_ACTION_CLASS}
@@ -387,7 +394,7 @@ const CanvasNodesTab = memo(function CanvasNodesTab({
                                     title={t("canvas.sidePanel.preview")}
                                 >
                                     <Eye className="size-4" />
-                                </button>
+                                </button> : null}
                             </div>
                         )}
                     </div>
@@ -477,6 +484,15 @@ const CanvasNodesTab = memo(function CanvasNodesTab({
         </div>
     ), [nodes.length, onHoverPreview, theme, t, selectMode, exitSelect, keyword, typeFilter, nodeViewMode, setNodeViewMode, filtered.length, nodeItems, toggleAll, allChecked, checked.size, exporting, handleExport]);
 });
+
+function AddNodeToChatButton({ nodeId, onBeforeAdd }: { nodeId: string; onBeforeAdd: () => void }) {
+    const { t } = useTranslation();
+    const label = t("agent.composer.mentions.addToChat");
+    return <Tooltip title={label}><button type="button" className={ROW_ACTION_CLASS} aria-label={label} onClick={() => {
+        onBeforeAdd();
+        useAgentStore.getState().addCanvasNodeReferences([nodeId]);
+    }}><MessageSquarePlus className="size-4" /></button></Tooltip>;
+}
 
 const NodeThumbnail = memo(function NodeThumbnail({ storageKey, content, title }: { storageKey?: string; content?: string; title: string }) {
     const previewUrl = useImagePreview(storageKey);
@@ -705,15 +721,17 @@ function AssetItem({
     if (viewMode === "grid") {
         const cornerBtnStyle = { background: `color-mix(in srgb, ${theme.toolbar.panel} 88%, transparent)`, borderColor: theme.toolbar.border, color: theme.node.text };
         const cornerBtnClass = "grid size-6 place-items-center rounded-md border backdrop-blur-xs transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-40";
+        const displayTitle = asset.title || t(`assets.kinds.${asset.kind}`);
+        const sharedLabel = asset.ownerWorkspaceName ? t("assets.sharedFrom", { name: asset.ownerWorkspaceName }) : "";
         return (
             <div
                 data-side-panel-preview-item
                 onMouseEnter={() => onHoverPreview({ kind: "asset", asset })}
                 onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
-                className="group relative flex min-w-0 flex-col rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
+                className="group relative flex min-w-0 flex-col overflow-hidden rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
             >
                 <div className="relative aspect-square w-full overflow-hidden rounded-md">
-                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${asset.title} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
+                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${displayTitle} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
                         <AssetCover asset={asset} coverSrc={coverSrc} compact />
                     </button>
                     <div className="absolute right-1 top-1 flex items-center gap-1 opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100">
@@ -729,10 +747,16 @@ function AssetItem({
                         </Popconfirm>}
                     </div>
                 </div>
-                <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={asset.title} className="mt-1 block truncate text-left text-xs font-medium leading-snug">
-                    {asset.title || t(`assets.kinds.${asset.kind}`)}
-                </button>
-                {asset.ownerWorkspaceName && <span className="truncate text-[10px] opacity-55">{t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}</span>}
+                <Tooltip title={displayTitle} mouseEnterDelay={0.2}>
+                    <button type="button" disabled={readOnly || inserting} onClick={onInsert} aria-label={displayTitle} className="mt-1 block w-full min-w-0 truncate text-left text-xs font-medium leading-snug">
+                        {displayTitle}
+                    </button>
+                </Tooltip>
+                {sharedLabel && (
+                    <Tooltip title={sharedLabel} mouseEnterDelay={0.2}>
+                        <span className="block w-full min-w-0 truncate text-[10px] opacity-55">{sharedLabel}</span>
+                    </Tooltip>
+                )}
                 {previewOpen && canZoom ? <Image src={previewSrc} alt={asset.title} style={{ display: "none" }} preview={{ open: true, src: previewSrc, onOpenChange: setPreviewOpen }} /> : null}
             </div>
         );

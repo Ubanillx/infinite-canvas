@@ -1,22 +1,22 @@
-import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type Ref } from "react";
 import { Popover } from "antd";
 import { Check, LayoutGrid, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { buildCanvasResourceReferences, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildAgentCanvasReferences, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { isImeComposing, isPlainEnterKey } from "@/lib/keyboard-event";
 import type { AgentSkillSummary } from "@/services/api/canvas-agent";
 import { useAgentSkillStore } from "@/stores/use-agent-skill-store";
 import { useAgentStore, type AgentCanvasReference, type AgentSkillReference } from "@/stores/use-agent-store";
-import { AgentCanvasReferencePreview, canvasReferenceIcon, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
-import { agentInlineTokenClass, agentInlineTokenMediaClass, agentReferenceMarker, agentSkillMarker, parseAgentInlineTokens } from "./agent-chat-inline-tokens";
+import { AgentCanvasReferencePreview, canvasReferenceIconKey, canvasReferenceIcons, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
+import { agentInlineTokenClass, agentMentionClass, agentMentionIconClass, agentMentionLabelClass, agentMentionMediaClass, agentMentionStyle, agentReferenceMarker, agentSkillMarker, parseAgentInlineTokens } from "./agent-chat-inline-tokens";
 
 type ComposerCommand = { type: "skill" | "resource"; query: string; length: number };
-type ComposerCandidate = { type: "skill"; skill: AgentSkillSummary } | { type: "resource"; reference: CanvasResourceReference };
-type ReferenceHover = { reference: AgentCanvasReference; left: number; top: number; width: number; height: number };
+type ComposerCandidate = { type: "skill"; skill: AgentSkillSummary } | { type: "resource"; reference: CanvasResourceReference; selected: boolean };
+type ReferenceHover = { reference: CanvasResourceReference; left: number; top: number; width: number; height: number };
 
-export type AgentChatPromptInputRef = { focus: () => void; openSkills: () => void };
+export type AgentChatPromptInputRef = { focus: () => void; openSkills: () => void; openResources: () => void };
 
 export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme, onChange, onSubmit, onAddFiles }: {
     ref?: Ref<AgentChatPromptInputRef>;
@@ -34,14 +34,21 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
     const editorRef = useRef<HTMLDivElement>(null);
     const composingRef = useRef(false);
     const lastEmittedRef = useRef(value);
+    const handledFocusRef = useRef(0);
+    const previewCloseRef = useRef<number | undefined>(undefined);
     const skills = useAgentSkillStore((state) => state.skills);
     const skillsLoading = useAgentSkillStore((state) => state.loading);
     const selectedSkill = useAgentSkillStore((state) => state.selectedSkill);
     const canvasReferences = useAgentStore((state) => state.canvasReferences);
+    const composerFocusNonce = useAgentStore((state) => state.composerFocusNonce);
     const [command, setCommand] = useState<ComposerCommand | null>(null);
     const [activeIndex, setActiveIndex] = useState(0);
-    const [resourceCandidates, setResourceCandidates] = useState<CanvasResourceReference[]>([]);
     const [referenceHover, setReferenceHover] = useState<ReferenceHover | null>(null);
+    const pickingResources = command?.type === "resource";
+    const nodes = useAgentStore((state) => pickingResources ? state.canvasContext?.snapshot.nodes : undefined);
+    const connections = useAgentStore((state) => pickingResources ? state.canvasContext?.snapshot.connections : undefined);
+    const selectedNodeIds = useAgentStore((state) => pickingResources ? state.canvasContext?.snapshot.selectedNodeIds : undefined);
+    const resourceCandidates = useMemo(() => buildAgentCanvasReferences(nodes || [], connections, canvasReferences), [nodes, connections, canvasReferences, t]);
 
     const messageSkill = useMemo<AgentSkillReference | undefined>(() => selectedSkill ? {
         name: selectedSkill.name,
@@ -58,33 +65,43 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
                 .filter((skill) => skill.enabled && (!query || [skill.name, skill.description, skill.interface?.displayName, skill.interface?.shortDescription, skill.shortDescription].some((item) => item?.toLowerCase().includes(query))))
                 .map((skill) => ({ type: "skill", skill }));
         }
+        const selectedIds = new Set(selectedNodeIds);
         return resourceCandidates
-            .filter((reference) => !selectedReferenceIds.has(reference.nodeId) && (!query || `${reference.label} ${reference.title} ${reference.kind} ${reference.text || ""}`.toLowerCase().includes(query)))
-            .map((reference) => ({ type: "resource", reference }));
-    }, [command, resourceCandidates, selectedReferenceIds, skills]);
+            .filter((reference) => !selectedReferenceIds.has(reference.nodeId) && (!query || [reference.label, reference.title, reference.kind, reference.nodeType, canvasReferenceKindLabel(reference), reference.text].some((value) => value?.toLowerCase().includes(query))))
+            .map((reference) => ({ type: "resource" as const, reference, selected: selectedIds.has(reference.nodeId) }))
+            .sort((left, right) => Number(right.selected) - Number(left.selected));
+    }, [command, resourceCandidates, selectedNodeIds, selectedReferenceIds, skills]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const editor = editorRef.current;
-        if (!editor || document.activeElement === editor && value === lastEmittedRef.current) return;
+        const focusRequested = composerFocusNonce > handledFocusRef.current;
+        if (!editor || !focusRequested && document.activeElement === editor && value === lastEmittedRef.current) return;
         editor.replaceChildren(...tokens.map((token) => {
             if (token.type === "text") return document.createTextNode(token.value);
             return token.type === "skill"
                 ? createSkillToken(token.skill, theme, t("agent.composer.mentions.removeSkill"), disabled)
-                : createReferenceToken(token.reference, theme);
+                : createReferenceToken(token.reference, theme, menuId, t("agent.composer.mentions.removeReference", { title: token.reference.title }));
         }));
-        if (document.activeElement === editor) {
-            const range = document.createRange();
-            range.selectNodeContents(editor);
-            range.collapse(false);
-            window.getSelection()?.removeAllRanges();
-            window.getSelection()?.addRange(range);
+        if (focusRequested) {
+            handledFocusRef.current = composerFocusNonce;
+            setCommand(null);
+            setActiveIndex(0);
+            setReferenceHover(null);
+            editor.focus();
         }
+        if (document.activeElement === editor) moveCaretToEnd(editor);
         lastEmittedRef.current = value;
-    }, [disabled, t, theme, tokens, value]);
+    }, [composerFocusNonce, disabled, menuId, t, theme, tokens, value]);
+
+    useLayoutEffect(() => {
+        editorRef.current?.querySelectorAll<HTMLElement>("[data-agent-token-kind='resource']").forEach((token) => styleReferenceToken(token, theme));
+    }, [theme]);
 
     useEffect(() => {
         editorRef.current?.querySelectorAll<HTMLButtonElement>("[data-agent-remove-skill]").forEach((button) => { button.disabled = Boolean(disabled); });
     }, [disabled]);
+
+    useEffect(() => () => window.clearTimeout(previewCloseRef.current), []);
 
     const emit = (next: string) => {
         lastEmittedRef.current = next;
@@ -101,6 +118,7 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
         const match = /(^|\s)([/@])([^\s/@]*)$/.exec(text);
         if (!match) return closeCommand();
         const type = match[2] === "/" ? "skill" : "resource";
+        if (type === "skill" && disabled) return closeCommand();
         setCommand({ type, query: match[3] || "", length: (match[3] || "").length + 1 });
         setActiveIndex(0);
         if (type === "skill") {
@@ -109,10 +127,6 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
             if (agent.connected && !skillState.loaded && !skillState.loading) void skillState.loadSkills(agent.url.trim().replace(/\/$/, ""), agent.token);
             return;
         }
-        const snapshot = useAgentStore.getState().canvasContext?.snapshot;
-        const references = buildCanvasResourceReferences(snapshot?.nodes || [], snapshot?.connections);
-        const selectedIds = new Set(snapshot?.selectedNodeIds || []);
-        setResourceCandidates([...references.filter((item) => selectedIds.has(item.nodeId)), ...references.filter((item) => !selectedIds.has(item.nodeId))]);
     };
 
     const syncFromEditor = () => {
@@ -146,7 +160,7 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
         } else {
             const current = useAgentStore.getState().canvasReferences;
             if (!current.some((item) => item.nodeId === candidate.reference.nodeId)) useAgentStore.getState().setAgentState({ canvasReferences: [...current, candidate.reference] });
-            insertTokenAtCaret(editor, createReferenceToken(candidate.reference, theme));
+            insertTokenAtCaret(editor, createReferenceToken(candidate.reference, theme, menuId, t("agent.composer.mentions.removeReference", { title: candidate.reference.title })));
             emit(serializeEditor(editor));
         }
         closeCommand();
@@ -158,16 +172,21 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
             const editor = editorRef.current;
             if (!editor || disabled) return;
             editor.focus();
-            const range = document.createRange();
-            range.selectNodeContents(editor);
-            range.collapse(false);
-            window.getSelection()?.removeAllRanges();
-            window.getSelection()?.addRange(range);
+            moveCaretToEnd(editor);
             setCommand({ type: "skill", query: "", length: 0 });
             setActiveIndex(0);
             const agent = useAgentStore.getState();
             const skillState = useAgentSkillStore.getState();
             if (agent.connected && !skillState.loaded && !skillState.loading) void skillState.loadSkills(agent.url.trim().replace(/\/$/, ""), agent.token);
+        },
+        openResources: () => {
+            const editor = editorRef.current;
+            if (!editor) return;
+            editor.focus();
+            const currentSelection = window.getSelection();
+            if (!currentSelection?.isCollapsed || !editor.contains(currentSelection.anchorNode)) moveCaretToEnd(editor);
+            setCommand({ type: "resource", query: "", length: 0 });
+            setActiveIndex(0);
         },
     }));
 
@@ -192,6 +211,7 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
     };
 
     const showReferencePreview = (event: MouseEvent<HTMLDivElement>) => {
+        window.clearTimeout(previewCloseRef.current);
         const token = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-agent-token-kind='resource']") : null;
         const container = containerRef.current;
         if (!token || !container?.contains(token)) return setReferenceHover(null);
@@ -202,8 +222,16 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
         setReferenceHover({ reference, left: tokenRect.left - containerRect.left, top: tokenRect.top - containerRect.top, width: tokenRect.width, height: tokenRect.height });
     };
 
+    const closeReferencePreview = () => {
+        window.clearTimeout(previewCloseRef.current);
+        previewCloseRef.current = window.setTimeout(() => setReferenceHover(null), 120);
+    };
+
     return (
         <div ref={containerRef} className="relative">
+            <svg aria-hidden className="absolute size-0 overflow-hidden">
+                <defs>{Object.entries(canvasReferenceIcons).map(([kind, Icon]) => <symbol key={kind} id={`${menuId}-mention-${kind}`} viewBox="0 0 24 24"><Icon /></symbol>)}</defs>
+            </svg>
             {selectedSkill && !tokens.some((token) => token.type === "skill") ? (
                 <div className="mb-2 inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-1 text-xs" style={{ background: theme.toolbar.activeBg, color: theme.node.text }}>
                     <LayoutGrid className="size-3.5 shrink-0" strokeWidth={1.6} />
@@ -215,17 +243,16 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
                 {!value.trim() ? <div className="pointer-events-none absolute left-1 top-1 text-sm leading-6" style={{ color: theme.node.placeholder }}>{placeholder}</div> : null}
                 <div
                     ref={editorRef}
-                    contentEditable={!disabled}
+                    contentEditable
                     suppressContentEditableWarning
                     role="textbox"
                     aria-multiline="true"
                     aria-label={placeholder}
-                    aria-disabled={disabled}
                     aria-autocomplete="list"
                     aria-controls={command ? menuId : undefined}
                     aria-activedescendant={command && candidates.length ? `${menuId}-${Math.min(activeIndex, candidates.length - 1)}` : undefined}
                     className="thin-scrollbar max-h-[min(12rem,30dvh)] min-h-24 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 py-1 text-sm leading-7 outline-none"
-                    style={{ color: theme.node.text, cursor: disabled ? "default" : "text" }}
+                    style={{ color: theme.node.text }}
                     onInput={() => {
                         if (!composingRef.current) syncFromEditor();
                     }}
@@ -236,7 +263,7 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
                     }}
                     onPaste={(event) => {
                         const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"));
-                        if (images.length && onAddFiles) {
+                        if (images.length && onAddFiles && !disabled) {
                             event.preventDefault();
                             void onAddFiles(images);
                             return;
@@ -265,18 +292,19 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
                         if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) syncCommand();
                     }}
                     onClick={(event) => {
-                        const removeButton = event.target instanceof Element ? event.target.closest("[data-agent-remove-skill]") : null;
+                        const removeButton = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("[data-agent-remove-skill], [data-agent-remove-reference]") : null;
                         if (!removeButton) return syncCommand();
-                        if (disabled) return;
-                        const token = removeButton.closest("[data-agent-token-kind='skill']");
+                        if (removeButton.disabled) return;
+                        const token = removeButton.closest("[data-agent-token-kind]");
                         const caret = document.createTextNode("");
                         token?.replaceWith(caret);
                         editorRef.current?.focus();
                         placeCaretAfter(caret);
+                        setReferenceHover(null);
                         syncFromEditor();
                     }}
                     onMouseOver={showReferencePreview}
-                    onMouseLeave={() => setReferenceHover(null)}
+                    onMouseLeave={closeReferencePreview}
                     onBlur={(event) => {
                         if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
                         if (event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest("[data-agent-command-menu]")) return;
@@ -288,7 +316,9 @@ export function AgentChatPromptInput({ ref, value, disabled, placeholder, theme,
                 <Popover
                     open
                     placement="top"
-                    content={<AgentCanvasReferencePreview reference={referenceHover.reference} previewUrl={referenceHover.reference.previewUrl} previewText={referenceHover.reference.text} theme={theme} />}
+                    content={<div onMouseEnter={() => window.clearTimeout(previewCloseRef.current)} onMouseLeave={closeReferencePreview}>
+                        <AgentCanvasReferencePreview reference={referenceHover.reference} previewUrl={referenceHover.reference.previewUrl} previewText={referenceHover.reference.text || referenceHover.reference.companionText} theme={theme} />
+                    </div>}
                 >
                     <span
                         aria-hidden
@@ -317,11 +347,12 @@ function AgentCommandMenu({ id, command, candidates, activeIndex, loading, theme
                     const skill = candidate.type === "skill" ? candidate.skill : null;
                     const reference = candidate.type === "resource" ? candidate.reference : null;
                     const title = skill ? skill.interface?.displayName || skill.name : reference?.title || "";
-                    const description = skill ? skill.interface?.shortDescription || skill.shortDescription || skill.description : reference ? `${agentReferenceMarker(reference)} · ${canvasReferenceKindLabel(reference.kind)}` : "";
+                    const description = skill ? skill.interface?.shortDescription || skill.shortDescription || skill.description : reference ? `${agentReferenceMarker(reference)} · ${canvasReferenceKindLabel(reference)}` : "";
                     return (
                         <button key={skill ? `${skill.name}:${skill.path}` : reference?.nodeId} id={`${id}-${index}`} role="option" aria-selected={index === activeIndex} ref={index === activeIndex ? activeItemRef : undefined} type="button" className="flex w-full min-w-0 items-center gap-2.5 rounded-md px-2.5 py-2.5 text-left transition hover:bg-black/5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-[-1px] dark:hover:bg-white/10" style={{ background: index === activeIndex ? theme.toolbar.activeBg : undefined, color: index === activeIndex ? theme.toolbar.activeText : theme.node.text }} onPointerDown={(event) => { event.preventDefault(); onSelect(candidate); }} onClick={(event) => { if (event.detail === 0) onSelect(candidate); }}>
                             {skill ? <LayoutGrid className="size-4 shrink-0" strokeWidth={1.6} /> : reference ? <ReferencePreview reference={reference} /> : null}
                             <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium">{title}</span><span className="mt-0.5 line-clamp-2 text-xs leading-5" style={{ color: theme.node.muted }}>{description}</span></span>
+                            {candidate.type === "resource" && candidate.selected ? <span className="shrink-0 rounded border px-1 text-[10px]" style={{ borderColor: theme.mention.border, color: theme.mention.text }}>{t("agent.composer.mentions.selected")}</span> : null}
                             {index === activeIndex ? <Check className="size-3.5 shrink-0" strokeWidth={1.6} /> : null}
                         </button>
                     );
@@ -333,7 +364,7 @@ function AgentCommandMenu({ id, command, candidates, activeIndex, loading, theme
 
 function ReferencePreview({ reference }: { reference: CanvasResourceReference }) {
     if (reference.kind === "image" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="size-9 rounded-md object-cover" />;
-    const Icon = canvasReferenceIcon(reference.kind);
+    const Icon = canvasReferenceIcons[canvasReferenceIconKey(reference)];
     return <span className="grid size-9 shrink-0 place-items-center"><Icon className="size-4" /></span>;
 }
 
@@ -357,19 +388,47 @@ function createSkillToken(skill: AgentSkillReference, theme: (typeof canvasTheme
     return token;
 }
 
-function createReferenceToken(reference: AgentCanvasReference, theme: (typeof canvasThemes)[keyof typeof canvasThemes]) {
+function createReferenceToken(reference: AgentCanvasReference, theme: (typeof canvasThemes)[keyof typeof canvasThemes], menuId: string, removeLabel: string) {
     const token = createToken("resource", agentReferenceMarker(reference), theme);
     token.dataset.nodeId = reference.nodeId;
-    token.title = reference.title;
+    token.className = agentMentionClass;
+    styleReferenceToken(token, theme);
     if (reference.kind === "image" && reference.previewUrl) {
         const image = document.createElement("img");
         image.src = reference.previewUrl;
         image.alt = "";
-        image.className = agentInlineTokenMediaClass;
+        image.className = agentMentionMediaClass;
         token.append(image);
+    } else {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const use = document.createElementNS(svg.namespaceURI, "use");
+        svg.setAttribute("class", agentMentionIconClass);
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        use.setAttribute("href", `#${menuId}-mention-${canvasReferenceIconKey(reference)}`);
+        svg.append(use);
+        token.append(svg);
     }
-    token.append(document.createTextNode(agentReferenceMarker(reference)));
+    const label = document.createElement("span");
+    label.className = agentMentionLabelClass;
+    const at = document.createElement("span");
+    at.className = "text-[var(--mention-at)]";
+    at.textContent = "@";
+    label.append(at, reference.label);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.dataset.agentRemoveReference = "";
+    remove.className = "grid size-4 shrink-0 place-items-center rounded leading-none opacity-65 hover:opacity-100 focus-visible:outline focus-visible:outline-1";
+    remove.setAttribute("aria-label", removeLabel);
+    remove.textContent = "×";
+    token.append(label, remove);
     return token;
+}
+
+function styleReferenceToken(token: HTMLElement, theme: (typeof canvasThemes)[keyof typeof canvasThemes]) {
+    const { borderColor, ...variables } = agentMentionStyle(theme.mention);
+    token.style.borderColor = borderColor;
+    for (const [name, value] of Object.entries(variables)) token.style.setProperty(name, value);
 }
 
 function createToken(kind: "skill" | "resource", marker: string, theme: (typeof canvasThemes)[keyof typeof canvasThemes]) {
@@ -378,7 +437,7 @@ function createToken(kind: "skill" | "resource", marker: string, theme: (typeof 
     token.dataset.agentToken = marker;
     token.dataset.agentTokenKind = kind;
     token.className = agentInlineTokenClass;
-    Object.assign(token.style, { background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text } as CSSProperties);
+    if (kind === "skill") Object.assign(token.style, { borderColor: theme.node.stroke, color: theme.node.text });
     return token;
 }
 
@@ -404,7 +463,10 @@ function insertTextAtCaret(text: string) {
     range.deleteContents();
     const node = document.createTextNode(text);
     range.insertNode(node);
-    placeCaretAfter(node);
+    range.setStart(node, node.length);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
 }
 
 function placeCaretAfter(node: Node) {
@@ -416,7 +478,17 @@ function placeCaretAfter(node: Node) {
     selection?.addRange(range);
 }
 
+function moveCaretToEnd(editor: HTMLElement) {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+}
+
 function removeTextBeforeCaret(length: number) {
+    if (!length) return;
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
     const range = selection.getRangeAt(0);
@@ -450,17 +522,20 @@ function adjacentToken(range: Range, previous: boolean) {
     const offset = range.startOffset;
     if (container.nodeType === Node.TEXT_NODE) {
         const text = container.textContent || "";
-        if (previous ? offset > 0 : offset < text.length) return null;
+        if ((previous ? text.slice(0, offset) : text.slice(offset)).trim()) return null;
         return tokenSibling(container, previous);
     }
     const children = Array.from(container.childNodes);
-    const node = children[previous ? offset - 1 : offset];
-    return node instanceof HTMLElement && node.dataset.agentToken ? node : tokenSibling(node || container, previous);
+    return findAdjacentToken(children[previous ? offset - 1 : offset], previous);
 }
 
 function tokenSibling(node: Node, previous: boolean) {
-    let current: Node | null = previous ? node.previousSibling : node.nextSibling;
-    while (current?.nodeType === Node.TEXT_NODE && !(current.textContent || "").trim()) current = previous ? current.previousSibling : current.nextSibling;
+    return findAdjacentToken(previous ? node.previousSibling : node.nextSibling, previous);
+}
+
+function findAdjacentToken(node: Node | null | undefined, previous: boolean) {
+    let current = node;
+    while (current?.nodeType === Node.TEXT_NODE && !current.textContent?.trim()) current = previous ? current.previousSibling : current.nextSibling;
     return current instanceof HTMLElement && current.dataset.agentToken ? current : null;
 }
 

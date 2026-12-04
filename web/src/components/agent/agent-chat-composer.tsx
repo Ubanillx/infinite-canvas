@@ -1,6 +1,6 @@
 import { useImperativeHandle, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { Button, Dropdown, Tooltip } from "antd";
-import { ArrowUp, Check, Cpu, FileText, FolderUp, Gauge, Hand, ImagePlus, LayoutGrid, LoaderCircle, RefreshCw, ShieldAlert, ShieldCheck, ShieldOff, Square, Star, X, Zap } from "lucide-react";
+import { ArrowUp, AtSign, Check, Cpu, FileText, FolderUp, Gauge, Hand, ImagePlus, LayoutGrid, LoaderCircle, RefreshCw, ShieldAlert, ShieldCheck, ShieldOff, Square, Star, X, Zap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -71,8 +71,10 @@ export function AgentChatComposer({
     const imageInputRef = useRef<HTMLInputElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const inputRef = useRef<AgentChatPromptInputRef>(null);
-    useImperativeHandle(ref, () => ({ focus: () => inputRef.current?.focus(), openSkills: () => inputRef.current?.openSkills() }), []);
+    useImperativeHandle(ref, () => ({ focus: () => inputRef.current?.focus(), openSkills: () => inputRef.current?.openSkills(), openResources: () => inputRef.current?.openResources() }), []);
     const canvasReferences = useAgentStore((state) => state.canvasReferences);
+    const hasCanvas = useAgentStore((state) => Boolean(state.canvasContext));
+    const selectedCount = useAgentStore((state) => state.canvasContext?.snapshot.selectedNodeIds.length || 0);
     const uploading = attachments.some((item) => item.uploadState === "uploading" || item.uploadState === "failed");
     const canSubmit = !disabled && !uploading && Boolean(prompt.trim() || attachments.length || canvasReferences.length) && (!sending || Boolean(queueable));
     const sendLabel = sending && queueable ? t("agent.composer.queue") : t("agent.composer.send");
@@ -117,6 +119,15 @@ export function AgentChatComposer({
                                     <span className="text-xs">{t("agent.panel.skills")}</span>
                                 </Button>
                             </Tooltip>
+                            {hasCanvas ? <Tooltip title={t("agent.composer.mentions.resourceShortcut")}>
+                                <Button type="text" className="!h-8 !gap-1.5 !px-2" style={{ color: theme.node.muted }} icon={<AtSign className="size-4" strokeWidth={1.6} />} onClick={() => inputRef.current?.openResources()}>
+                                    <span className="text-xs">{t("agent.composer.mentions.selectResource")}</span>
+                                </Button>
+                            </Tooltip> : null}
+                            {selectedCount > 0 ? <Button type="text" className="!h-8 !px-2" style={{ color: theme.node.muted }} onClick={() => {
+                                const state = useAgentStore.getState();
+                                state.addCanvasNodeReferences(state.canvasContext?.snapshot.selectedNodeIds || []);
+                            }}><span className="text-xs">{t("agent.composer.mentions.referenceSelected", { count: selectedCount })}</span></Button> : null}
                             {onAddFiles ? (
                                 <>
                                     <input ref={imageInputRef} hidden type="file" accept="image/*" multiple onChange={(event) => {

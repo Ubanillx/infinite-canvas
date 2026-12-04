@@ -1,9 +1,10 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
-import { BetweenHorizontalStart, GalleryHorizontalEnd, GalleryHorizontal, Group, Plus, Trash2, Ungroup } from "lucide-react";
+import { BetweenHorizontalStart, GalleryHorizontalEnd, GalleryHorizontal, Group, MessageSquarePlus, Plus, Trash2, Ungroup } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
+import { useAgentStore } from "@/stores/use-agent-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { ContextMenuState } from "@/types/canvas";
 import type { VideoFramePosition } from "@/lib/canvas/canvas-video-frame";
@@ -28,6 +29,12 @@ export function CanvasNodeContextMenu({ menu, canCaptureVideoFrame, canGroup, ca
             style={{ left: menu.x, top: menu.y, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()}
         >
+            {menu.type === "node" ? <MenuButton icon={<MessageSquarePlus className="size-4" />} label={t("agent.composer.mentions.addToChat")} onClick={() => {
+                const state = useAgentStore.getState();
+                const selectedIds = state.canvasContext?.snapshot.selectedNodeIds || [];
+                state.addCanvasNodeReferences(selectedIds.length > 1 && selectedIds.includes(menu.nodeId) ? selectedIds : [menu.nodeId]);
+                onClose();
+            }} /> : null}
             {canCaptureVideoFrame ? (
                 <>
                     <MenuButton icon={<BetweenHorizontalStart className="size-4" />} label={t("canvas.videoFrames.first")} onClick={() => onCaptureVideoFrame("first")} />

@@ -301,7 +301,9 @@ function normalizeCanvasReference(value: unknown, allowAsset: boolean): AgentCan
     if (!nodeId || !label || !title || !["image", "video", "audio", "text"].includes(kind)) return undefined;
     const previewUrl = kind === "image" ? imagePreview(item.previewUrl, allowAsset) : remotePreview(item.previewUrl);
     const referenceText = text(item.text, MAX_TEXT_LENGTH);
-    return { nodeId, label, title, kind: kind as AgentCanvasReference["kind"], ...(previewUrl ? { previewUrl } : {}), ...(referenceText ? { text: referenceText } : {}) };
+    const nodeType = text(item.nodeType, 200);
+    const summary = text(item.summary, MAX_TEXT_LENGTH);
+    return { nodeId, label, title, kind: kind as AgentCanvasReference["kind"], ...(previewUrl ? { previewUrl } : {}), ...(referenceText ? { text: referenceText } : {}), ...(nodeType ? { nodeType } : {}), ...(summary ? { summary } : {}) };
 }
 
 function normalizeSkill(value: unknown): AgentSkillReference | undefined {

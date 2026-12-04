@@ -573,10 +573,14 @@ export function promptWithAttachments(text: string, attachments: AgentAttachment
 
 export function promptWithCanvasReferences(text: string, references: CanvasResourceReference[]) {
     if (!references.length) return text;
-    const task = text || tr("canvasReferenceTask");
-    const list = references.map((item, index) => `${index + 1}. mention=${JSON.stringify(`@${item.label}`)}, nodeId=${JSON.stringify(item.nodeId)}, title=${JSON.stringify(item.title)}, type=${item.kind}`).join("\n");
-    const imageHint = references.some((item) => item.kind === "image") ? tr("canvasReferenceImageHint") : "";
-    return [tr("canvasReferencePrompt", { task, list, imageHint }), ...references.flatMap(({ companionText }) => companionText ? [companionText] : [])].join("\n\n");
+    const task = text || i18n.t("agent.runtime.canvasReferenceTask");
+    const list = references.map((item, index) => {
+        const nodeType = item.nodeType && item.nodeType !== item.kind ? `, nodeType=${JSON.stringify(item.nodeType)}` : "";
+        const summary = compactText(item.summary || (!item.companionText ? item.text : "") || "", 400);
+        return `${index + 1}. mention=${JSON.stringify(`@${item.label}`)}, nodeId=${JSON.stringify(item.nodeId)}, title=${JSON.stringify(item.title)}, type=${item.kind}${nodeType}${summary ? `, summary=${JSON.stringify(summary)}` : ""}`;
+    }).join("\n");
+    const imageHint = references.some((item) => item.kind === "image" && item.attachImage !== false) ? i18n.t("agent.runtime.canvasReferenceImageHint") : "";
+    return [i18n.t("agent.runtime.canvasReferencePrompt", { task, list, imageHint }), ...references.flatMap(({ companionText }) => companionText ? [companionText] : [])].join("\n\n");
 }
 
 export function attachmentPayloadBytes(attachments: AgentAttachment[]) {

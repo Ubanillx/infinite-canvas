@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
-import { Group, LayoutDashboard, ScanText, Ungroup } from "lucide-react";
+import { Group, LayoutDashboard, MessageSquarePlus, ScanText, Ungroup } from "lucide-react";
+import { useAgentStore } from "@/stores/use-agent-store";
 import { Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -72,6 +73,7 @@ export function CanvasSelectionToolbar({
                 >
                     <SelectionAction title={t("canvas.layout.selectionHint")} label={t("canvas.layout.selection")} icon={<LayoutDashboard className="size-4" />} onClick={onAutoLayout} />
                     {imageCount > 1 ? <SelectionAction title={t("canvas.reversePrompt.selectionTitle", { count: imageCount })} label={t("canvas.reversePrompt.selectionAction")} description={t("canvas.reversePrompt.selectionSummary", { count: imageCount })} icon={<ScanText className="size-4" />} onClick={onReversePrompt} /> : null}
+                    <SelectionAction title={t("agent.composer.mentions.addToChat")} label={t("agent.composer.mentions.addToChat")} icon={<MessageSquarePlus className="size-4" />} onClick={() => useAgentStore.getState().addCanvasNodeReferences(nodes.map((node) => node.id))} />
                     {canGroup ? <SelectionAction title={t("canvas.nodeToolbar.groupTitle")} label={t("canvas.nodeToolbar.group")} icon={<Group className="size-4" />} onClick={onGroup} /> : null}
                     {canUngroup ? <SelectionAction title={t("canvas.nodeToolbar.ungroupTitle")} label={t("canvas.nodeToolbar.ungroup")} icon={<Ungroup className="size-4" />} onClick={onUngroup} /> : null}
                 </div>

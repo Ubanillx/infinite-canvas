@@ -29,6 +29,14 @@ function read(source: unknown, path: string) {
     return path.split(".").reduce<unknown>((value, part) => (value as Record<string, unknown>)?.[part], source);
 }
 
+test("canvas reference controls and summaries have both locale variants", () => {
+    const keys = ["selectResource", "resourceShortcut", "referenceSelected", "selected", "addToChat", "removeReference", "emptyMedia", "generating", "generationFailed", "emptyPalette", "emptyText", "promptSummary", "defaultModel", "modelSummary", "sizeSummary", "upstreamSummary", "groupSummary"];
+    for (const key of keys) {
+        expect(read(zhCN.agent.composer.mentions, key)).toEqual(expect.any(String));
+        expect(read(enUS.agent.composer.mentions, key)).toEqual(expect.any(String));
+    }
+});
+
 test("CMF tool labels and query summaries are available in both locales", () => {
     for (const key of ["siteTools.colorBooksQuery", "eventExtra.tools.createPalette", "eventExtra.tools.createMaterial", "eventMore.colorMatches"]) {
         expect(read(zhCN.agent, key)).toEqual(expect.any(String));

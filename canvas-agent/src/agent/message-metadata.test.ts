@@ -17,6 +17,7 @@ test("message metadata survives Agent restarts", async (context) => {
     assert.equal(message.clientMessageId, "message-1");
     assert.equal(message.attachments?.[0].name, "image.png");
     assert.equal(message.canvasReferences?.[0].nodeId, "node-1");
+    assert.deepEqual(message.canvasReferences?.[1], { nodeId: "node-2", label: "Scene", title: "Scene", kind: "text", nodeType: "config", summary: "Model: test-model" });
     assert.equal(message.skill?.name, "product-grid");
 });
 
@@ -147,7 +148,10 @@ async function createFixture(context: TestContext, initialize = true) {
 function sampleMetadata() {
     return {
         attachments: [{ id: "image-1", name: "image.png", url: "data:image/png;base64,YQ==" }],
-        canvasReferences: [{ nodeId: "node-1", label: "Image 1", title: "Product image", kind: "image", previewUrl: "data:image/png;base64,YQ==" }],
+        canvasReferences: [
+            { nodeId: "node-1", label: "Image 1", title: "Product image", kind: "image", previewUrl: "data:image/png;base64,YQ==" },
+            { nodeId: "node-2", label: "Scene", title: "Scene", kind: "text", nodeType: "config", summary: "Model: test-model" },
+        ],
         skill: { name: "product-grid", path: "D:\\skills\\product-grid\\SKILL.md", displayName: "Product grid" },
     };
 }

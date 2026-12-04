@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { App, Modal, Segmented, Tooltip } from "antd";
-import { BookPlus, Download, Ellipsis, FolderPlus, Image as ImageIcon, Info, MessageSquare, Minus, Music2, Plus, RefreshCw, Settings2, Trash2, Ungroup, Upload, Video } from "lucide-react";
+import { BookPlus, Download, Ellipsis, FolderPlus, Image as ImageIcon, Info, MessageSquare, MessageSquarePlus, Minus, Music2, Plus, RefreshCw, Settings2, Trash2, Ungroup, Upload, Video } from "lucide-react";
+import { useAgentStore } from "@/stores/use-agent-store";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
@@ -200,6 +201,7 @@ export function CanvasNodeHoverToolbar({
                 onMouseDown={(event) => event.stopPropagation()}
                 onPointerDown={(event) => event.stopPropagation()}
             >
+                <ToolbarAction id="addToAgentChat" title={t("agent.composer.mentions.addToChat")} label="" icon={<MessageSquarePlus className="size-4" />} onClick={() => useAgentStore.getState().addCanvasNodeReferences([node.id])} showLabel={false} theme={theme} />
                 {toolbarTools.map((tool) => (
                     <ToolbarAction key={tool.id} {...tool} showLabel={isImage ? showImageToolLabels : true} theme={theme} />
                 ))}

@@ -7,10 +7,12 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { canvasThemes } from "@/lib/canvas-theme";
+import { getCanvasNodeIndex } from "@/lib/canvas/canvas-graph-index";
+import { resolvedMediaUrl } from "@/services/workspace-media";
 import { useAgentStore, type AgentCanvasReference, type AgentPendingApproval, type AgentSkillReference } from "@/stores/use-agent-store";
 import { resolveAgentMessageAssetUrl, revealAgentLocalFile } from "@/services/api/canvas-agent";
-import { AgentCanvasReferencePreview, canvasReferenceIcon, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
-import { agentInlineTokenClass, agentInlineTokenIconClass, agentInlineTokenMediaClass, agentReferenceMarker, parseAgentInlineTokens } from "./agent-chat-inline-tokens";
+import { AgentCanvasReferencePreview, canvasReferenceIconKey, canvasReferenceIcons, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
+import { agentInlineTokenClass, agentMentionClass, agentMentionIconClass, agentMentionLabelClass, agentMentionMediaClass, agentMentionStyle, parseAgentInlineTokens } from "./agent-chat-inline-tokens";
 
 const streamdownProps = () => ({
     className: "agent-streamdown [&_p]:!my-2 [&_ul]:!list-disc [&_ul]:!pl-5 [&_ol]:!list-decimal [&_ol]:!pl-5 [&_li]:!my-1.5",
@@ -157,12 +159,13 @@ function AgentSkillMention({ skill, theme }: { skill: AgentSkillReference; theme
 }
 
 function AgentCanvasMention({ reference, theme }: { reference: AgentCanvasReference; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
-    const node = useAgentStore((state) => state.canvasContext?.snapshot.nodes.find((item) => item.id === reference.nodeId));
+    const node = useAgentStore((state) => state.canvasContext ? getCanvasNodeIndex(state.canvasContext.snapshot.nodes).byId.get(reference.nodeId) : undefined);
     const endpoint = useAgentStore((state) => state.url);
     const token = useAgentStore((state) => state.token);
-    const previewUrl = resolveAgentMessageAssetUrl(endpoint, token, reference.previewUrl || node?.metadata?.content || "");
-    const previewText = reference.text || node?.metadata?.content || node?.metadata?.prompt;
-    const Icon = canvasReferenceIcon(reference.kind);
+    const liveContent = reference.kind === "text" ? undefined : resolvedMediaUrl(node?.metadata?.content, node?.metadata?.storageKey);
+    const previewUrl = resolveAgentMessageAssetUrl(endpoint, token, reference.previewUrl || (!reference.summary || reference.kind !== "image" ? liveContent : undefined) || "");
+    const previewText = reference.text || reference.summary || (reference.kind === "text" ? node?.metadata?.content || node?.metadata?.prompt : undefined);
+    const Icon = canvasReferenceIcons[canvasReferenceIconKey(reference)];
     return (
         <Popover
             trigger={["hover", "focus"]}
@@ -172,14 +175,14 @@ function AgentCanvasMention({ reference, theme }: { reference: AgentCanvasRefere
         >
             <span
                 tabIndex={0}
-                className={`${agentInlineTokenClass} max-w-56 cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black/10 dark:focus-visible:ring-white/15`}
-                style={{ background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text }}
-                aria-label={i18n.t("agent.composer.mentions.referenceLabel", { kind: canvasReferenceKindLabel(reference.kind), title: reference.title })}
+                className={`${agentMentionClass} cursor-default focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-2`}
+                style={agentMentionStyle(theme.mention)}
+                aria-label={i18n.t("agent.composer.mentions.referenceLabel", { kind: canvasReferenceKindLabel(reference), title: reference.title })}
             >
                 {reference.kind === "image" && previewUrl
-                    ? <img src={previewUrl} alt="" className={agentInlineTokenMediaClass} />
-                    : <Icon className={agentInlineTokenIconClass} />}
-                <span>{agentReferenceMarker(reference)}</span>
+                    ? <img src={previewUrl} alt="" className={agentMentionMediaClass} />
+                    : <Icon className={agentMentionIconClass} />}
+                <span className={agentMentionLabelClass}><span className="text-[var(--mention-at)]">@</span>{reference.label}</span>
             </span>
         </Popover>
     );

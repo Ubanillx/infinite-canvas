@@ -1,8 +1,17 @@
 import type { AgentCanvasReference, AgentSkillReference } from "@/stores/use-agent-store";
 
 export const agentInlineTokenClass = "mx-0.5 inline-block max-w-full whitespace-nowrap rounded-md border px-1.5 align-baseline text-xs leading-6";
-export const agentInlineTokenMediaClass = "mr-1 inline-block size-5 rounded object-cover align-middle";
-export const agentInlineTokenIconClass = "mr-1 inline-block size-4 align-middle opacity-65";
+export const agentMentionClass = "mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border bg-[var(--mention-bg)] px-1.5 py-0.5 align-middle text-xs font-medium leading-5 text-[var(--mention-text)] hover:bg-[var(--mention-hover-bg)]";
+export const agentMentionMediaClass = "size-4 shrink-0 rounded object-cover";
+export const agentMentionIconClass = "size-3.5 shrink-0";
+export const agentMentionLabelClass = "max-w-[11rem] min-w-0 truncate";
+
+export function agentMentionStyle(mention: import("@/lib/canvas-theme").CanvasTheme["mention"]) {
+    return {
+        "--mention-bg": mention.bg, "--mention-hover-bg": mention.hoverBg,
+        "--mention-text": mention.text, "--mention-at": mention.atText, borderColor: mention.border,
+    };
+}
 
 export type AgentInlineToken =
     | { type: "text"; value: string }
@@ -30,7 +39,10 @@ export function parseAgentInlineTokens(text: string, references: AgentCanvasRefe
         let nextIndex = -1;
         let nextMarker: (typeof markers)[number] | undefined;
         markers.forEach((item) => {
-            const index = text.indexOf(item.marker, cursor);
+            let index = text.indexOf(item.marker, cursor);
+            while (item.token.type === "reference" && index >= 0 && /^(?:[\p{L}\p{N}_]| #\d)/u.test(text.slice(index + item.marker.length))) {
+                index = text.indexOf(item.marker, index + item.marker.length);
+            }
             if (index >= 0 && (nextIndex < 0 || index < nextIndex)) {
                 nextIndex = index;
                 nextMarker = item;

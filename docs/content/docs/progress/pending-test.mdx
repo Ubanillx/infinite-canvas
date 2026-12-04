@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Canvas node references in AI chat
+
+- In the canvas and asset sidebar grids, check that long titles fit on one line and hovering displays the full title. Add a node to chat from each of the canvas sidebar views.
+- Add nodes from the hover toolbar, selection toolbar, and context menu. Verify that AI chat opens with focus at the end of the draft. Open the node picker with `@` and the Reference nodes button, confirm that selected nodes appear first, and add them in one action. Check duplicate clicks, the remove button, and Backspace/Delete.
+- In both themes, inspect image, video, audio, text, configuration, group, palette, material, and plugin references. Check that empty images stay in the prompt as text context and that the sent message uses the draft labels and the latest available node information.
+- On port 3000, ego-lite verified the canvas grid title tooltip, sidebar and canvas shortcuts, selected-first picker, duplicate and removal behavior, and light and dark previews. The assets sidebar was empty in the test workspace. The live sending path still needs manual verification.
+
 ## Workbench asset picker
 
 - In Image Studio, Video Studio, and the Create composer, switch among All, Text, Image, Material and Palette. Combine keyword and tag filters, change the asset type, then clear the filters. Check all four previews, including a tinted texture, in light and dark themes at a narrow viewport width. Verify that Video Studio's prompt toolbar wraps with its asset picker, settings, and generation controls still clickable.

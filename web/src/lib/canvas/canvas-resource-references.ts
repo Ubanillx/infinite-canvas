@@ -3,9 +3,11 @@ import i18n from "@/i18n";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getNodeDefinition, getNodePluginId } from "@/lib/canvas/node-registry";
 import { getCanvasConnectionIndex, getCanvasNodeIndex } from "@/lib/canvas/canvas-graph-index";
+import { canvasTaskMediaUrl } from "@/lib/canvas/canvas-generation-tasks";
+import { getActiveWorkspace } from "@/lib/workspace";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { imageToDataUrl, previewUrlFor } from "@/services/image-storage";
-import { mediaCacheKey } from "@/services/workspace-media";
+import { mediaCacheKey, resolvedMediaUrl } from "@/services/workspace-media";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type MaterialTintColor } from "@/types/canvas";
 import { normalizeHex } from "@/lib/color/color-math";
 import { formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
@@ -31,6 +33,9 @@ export type CanvasResourceReference = {
     id: string;
     nodeId: string;
     kind: CanvasResourceKind;
+    nodeType?: CanvasNodeData["type"];
+    attachImage?: boolean;
+    summary?: string;
     label: string;
     title: string;
     previewUrl?: string;
@@ -47,6 +52,126 @@ export function buildCanvasResourceReferences(nodes: CanvasNodeData[], connectio
     return labelResourceNodes(nodes, nodes, connections);
 }
 
+export function agentCanvasNodeTypeLabel(type: CanvasNodeData["type"]) {
+    return BUILTIN_RESOURCE_TYPES.has(type) ? i18n.t(`canvas.nodeTypes.${type}`) : getNodeDefinition(type)?.title || type;
+}
+
+export function buildAgentCanvasReferences(nodes: CanvasNodeData[], connections?: CanvasConnection[], existingReferences?: CanvasResourceReference[]) {
+    return buildAgentCanvasReferencesForNodes(nodes, nodes, connections, existingReferences);
+}
+
+export function buildAgentCanvasReferencesForNodes(targetNodes: CanvasNodeData[], allNodes: CanvasNodeData[], connections: CanvasConnection[] = [], existingReferences: CanvasResourceReference[] = []): CanvasResourceReference[] {
+    const existingLabels = new Map(existingReferences.map(({ nodeId, label }) => [nodeId, label]));
+    const usedLabels = new Set(existingLabels.values());
+    const targets = [...new Map(targetNodes.map((node) => [node.id, node])).values()];
+    for (const node of targetNodes === allNodes ? allNodes : [...allNodes, ...targets]) {
+        if (existingLabels.has(node.id)) continue;
+        const customTitle = node.title.replace(/@/g, "").replace(/\s+/g, " ").trim();
+        const typeLabel = agentCanvasNodeTypeLabel(node.type);
+        const base = shortReferenceText(customTitle || typeLabel, 18);
+        const numbered = !customTitle || customTitle === typeLabel;
+        let label = numbered ? `${base}1` : base;
+        for (let number = 2; usedLabels.has(label); number += 1) label = numbered ? `${base}${number}` : `${base} #${number}`;
+        usedLabels.add(label);
+        existingLabels.set(node.id, label);
+    }
+    return targets.map((node) => describeAgentNode(node, existingLabels.get(node.id)!, allNodes, connections));
+}
+
+function shortReferenceText(value: string, limit: number) {
+    const chars = Array.from(value.replace(/\s+/g, " ").trim());
+    return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : chars.join("");
+}
+
+const mentionKey = "agent.composer.mentions";
+
+function describeAgentNode(node: CanvasNodeData, label: string, allNodes: CanvasNodeData[], connections: CanvasConnection[]): CanvasResourceReference {
+    const { id, type, metadata } = node;
+    const definition = getNodeDefinition(type);
+    const title = node.title.trim() || agentCanvasNodeTypeLabel(type);
+    const content = metadata?.content;
+    const storageKey = metadata?.storageKey;
+    const prompt = metadata?.prompt || metadata?.composerContent;
+    const rawUrl = resolvedMediaUrl(content, storageKey);
+    const workspace = storageKey && !rawUrl ? getActiveWorkspace() : null;
+    const source = rawUrl || (workspace && storageKey ? canvasTaskMediaUrl(workspace.id, storageKey) : undefined);
+    const loading = metadata?.status === "loading";
+    const missingMedia = () => i18n.t(`${mentionKey}.${loading ? "generating" : metadata?.status === "error" ? "generationFailed" : "emptyMedia"}`);
+    const promptSummary = prompt ? i18n.t(`${mentionKey}.promptSummary`, { prompt: shortReferenceText(prompt, 180) }) : undefined;
+    let kind: CanvasResourceKind = "text";
+    let attachImage = false;
+    let previewUrl: string | undefined;
+    let text: string | undefined;
+    let summary: string | undefined;
+
+    switch (type) {
+        case CanvasNodeType.Image:
+            kind = "image";
+            attachImage = !loading && Boolean(source || storageKey);
+            previewUrl = attachImage ? previewUrlFor(storageKey) || source : undefined;
+            summary = attachImage ? promptSummary : [missingMedia(), promptSummary].filter(Boolean).join(" · ");
+            break;
+        case CanvasNodeType.Video:
+        case CanvasNodeType.Audio:
+            kind = type;
+            previewUrl = source;
+            summary = source || storageKey ? promptSummary : [missingMedia(), promptSummary].filter(Boolean).join(" · ");
+            break;
+        case CanvasNodeType.Palette: {
+            const swatches = metadata?.palette?.swatches;
+            if (!swatches?.length) {
+                summary = i18n.t(`${mentionKey}.emptyPalette`);
+                break;
+            }
+            kind = "image";
+            attachImage = true;
+            previewUrl = typeof document === "undefined" ? undefined : renderPaletteReferenceImage(swatches);
+            break;
+        }
+        case CanvasNodeType.Material:
+            attachImage = Boolean(source || storageKey);
+            kind = attachImage ? "image" : "text";
+            previewUrl = previewUrlFor(storageKey) || source;
+            break;
+        case CanvasNodeType.Text:
+            text = content || prompt;
+            if (!text?.trim()) summary = i18n.t(`${mentionKey}.emptyText`);
+            break;
+        case CanvasNodeType.Config: {
+            const upstream = getCanvasConnectionIndex(connections).incoming.get(id) || [];
+            const size = [metadata?.size, metadata?.generationMode === "video" ? metadata.vquality : undefined].filter(Boolean).join(" / ");
+            summary = [
+                i18n.t(`${mentionKey}.modelSummary`, { model: metadata?.model || i18n.t(`${mentionKey}.defaultModel`) }),
+                size && i18n.t(`${mentionKey}.sizeSummary`, { size }),
+                promptSummary,
+                i18n.t(`${mentionKey}.upstreamSummary`, { count: new Set(upstream.map(({ fromNodeId }) => fromNodeId)).size }),
+            ].filter(Boolean).join(" · ");
+            text = summary;
+            break;
+        }
+        case CanvasNodeType.Group: {
+            const members = getCanvasNodeIndex(allNodes).byGroup.get(id) || [];
+            const count = i18n.t(`${mentionKey}.groupSummary`, { count: members.length });
+            const list = members.map((member) => `${shortReferenceText(member.title || agentCanvasNodeTypeLabel(member.type), 40)} (${member.id})`);
+            text = [count, ...list].join("\n");
+            summary = shortReferenceText([count, ...list].join(" · "), 400);
+            break;
+        }
+        default: {
+            const resource = definition?.resource?.(node);
+            kind = resource?.kind || "text";
+            previewUrl = resolvedMediaUrl(resource?.url, storageKey);
+            attachImage = kind === "image" && !loading && Boolean(previewUrl || storageKey);
+            text = resource?.text;
+            if (!resource) summary = [agentCanvasNodeTypeLabel(type), promptSummary].filter(Boolean).join(" · ");
+        }
+    }
+
+    const companionText = formatNodeCompanionText(node, label, kind, allNodes, connections);
+    if (type === CanvasNodeType.Material) text = companionText;
+    return { id, nodeId: id, kind, nodeType: type, label, title, attachImage, previewUrl, text, summary, companionText, active: true };
+}
+
 export function resolveEffectiveMaterialTint(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[]): MaterialTintColor | undefined {
     const material = node.metadata?.material;
     if (!material?.dyeable) return;
@@ -59,15 +184,15 @@ export function resolveEffectiveMaterialTint(node: CanvasNodeData, nodes: Canvas
 
 export async function resolveCanvasReferenceImages(references: CanvasResourceReference[], nodes: CanvasNodeData[], connections: CanvasConnection[] = []) {
     const nodesById = getCanvasNodeIndex(nodes).byId;
-    return Promise.all(references.filter((reference) => reference.kind === "image").map(async (reference) => {
+    return Promise.all(references.filter((reference) => reference.kind === "image" && reference.attachImage !== false).map(async (reference) => {
         const node = nodesById.get(reference.nodeId);
         if (!node) throw new Error(i18n.t("agent.composer.mentions.resourceMissing", { title: reference.title }));
         const metadata = node.metadata;
         const tint = node.type === CanvasNodeType.Material ? resolveEffectiveMaterialTint(node, nodes, connections) : undefined;
         const cacheKey = metadata?.storageKey ? mediaCacheKey(metadata.storageKey) : undefined;
         const palette = node.type === CanvasNodeType.Palette ? metadata?.palette : undefined;
-        const materialSource = node.type === CanvasNodeType.Material ? metadata?.content : reference.previewUrl;
-        const raw = palette ? renderPaletteReferenceImage(palette.swatches) : await imageToDataUrl({ storageKey: metadata?.storageKey, url: tint && metadata?.storageKey ? undefined : materialSource });
+        const imageSource = node.type === CanvasNodeType.Material ? metadata?.content : reference.nodeType === CanvasNodeType.Image ? resolvedMediaUrl(metadata?.content, metadata?.storageKey) || reference.previewUrl : reference.previewUrl;
+        const raw = palette ? renderPaletteReferenceImage(palette.swatches) : await imageToDataUrl({ storageKey: metadata?.storageKey, url: tint && metadata?.storageKey ? undefined : imageSource });
         const dataUrl = tint ? await tintMaterialImage(raw, tint.hex, cacheKey) : raw;
         if (!dataUrl.startsWith("data:image/")) throw new Error(i18n.t("agent.composer.mentions.imageReadFailed", { title: reference.title }));
         const meta = !tint && !palette && metadata?.naturalWidth && metadata.naturalHeight

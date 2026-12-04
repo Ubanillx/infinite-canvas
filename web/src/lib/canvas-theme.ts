@@ -23,6 +23,7 @@ export const canvasThemes = {
             muted: lightPalette.mutedText,
             faint: lightPalette.faintText,
         },
+        mention: { bg: "#eaf3ff", hoverBg: "#dcecff", border: "#b7d3f7", text: "#18467c", atText: "#245da4" },
         toolbar: {
             panel: "rgba(255, 255, 255, .96)",
             border: lightPalette.border,
@@ -51,6 +52,7 @@ export const canvasThemes = {
             muted: "#d6d3d1",
             faint: "#78716c",
         },
+        mention: { bg: "rgba(68, 138, 238, .18)", hoverBg: "rgba(68, 138, 238, .27)", border: "#496a99", text: "#c1dcff", atText: "#a3ccff" },
         toolbar: {
             panel: "rgba(31,29,26,.96)",
             border: "#44403c",

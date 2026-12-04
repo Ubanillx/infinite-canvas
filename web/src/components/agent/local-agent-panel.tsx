@@ -15,7 +15,7 @@ import { agentToolReceipts, AgentToolOutcomeUnknownError, type AgentToolResult, 
 import { upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
-import { buildCanvasResourceReferences, formatNodeCompanionText, resolveCanvasReferenceImages } from "@/lib/canvas/canvas-resource-references";
+import { buildAgentCanvasReferences, resolveCanvasReferenceImages } from "@/lib/canvas/canvas-resource-references";
 import { readImageMeta } from "@/lib/image-utils";
 import { randomId } from "@/lib/utils";
 import { uploadImage } from "@/services/image-storage";
@@ -825,20 +825,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
         const skillState = useAgentSkillStore.getState();
         const selectedSkill = skillState.selectedSkill;
         const currentState = snapshot;
-        const canvasNodeIds = new Set(currentState.canvasContext?.snapshot.nodes.map((node) => node.id) || []);
         const liveCanvas = currentState.canvasContext?.snapshot;
-        const liveNodesById = liveCanvas ? new Map(liveCanvas.nodes.map((node) => [node.id, node])) : undefined;
-        const liveReferences = currentState.canvasReferences.some((item) => item.companionText) && liveCanvas
-            ? new Map(buildCanvasResourceReferences(liveCanvas.nodes, liveCanvas.connections).map((item) => [item.nodeId, item])) : undefined;
-        const canvasReferences = currentState.canvasReferences.filter((item) => canvasNodeIds.has(item.nodeId)).flatMap((item) => {
-            if (!item.companionText || !liveReferences || !liveCanvas) return [item];
-            const latest = liveReferences.get(item.nodeId);
-            const node = liveNodesById?.get(item.nodeId);
-            if (!latest || !node) return [];
-            const label = latest.kind === item.kind ? item.label : latest.label;
-            const companionText = formatNodeCompanionText(node, label, latest.kind, liveCanvas.nodes, liveCanvas.connections) ?? latest.companionText;
-            return [{ ...latest, label, text: latest.kind === "text" && companionText ? companionText : latest.text, companionText }];
-        });
+        const currentReferences = currentState.canvasReferences;
+        const liveReferences = currentReferences.length && liveCanvas
+            ? new Map(buildAgentCanvasReferences(liveCanvas.nodes, liveCanvas.connections, currentReferences).map((item) => [item.nodeId, item])) : undefined;
+        const canvasReferences = currentReferences.flatMap((item) => liveReferences?.get(item.nodeId) ?? []);
         if (canvasReferences.length !== currentState.canvasReferences.length) {
             setAgentState({ canvasReferences });
             message.warning(rt(canvasReferences.length ? "someCanvasReferencesMissing" : "canvasReferencesMissing"));
@@ -854,10 +845,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
         if (!currentState.connected || !requestPrompt || currentState.loadingThreads) return;
         if (!canSendNow && !queueing) return;
         let referenceImages: AgentImageAttachment[] = [];
-        if (canvasReferences.some((item) => item.kind === "image")) {
+        const imageReferences = canvasReferences.filter((item) => item.kind === "image" && item.attachImage !== false);
+        if (imageReferences.length) {
             if (!queueing) setAgentState({ sending: true, activity: rt("readingCanvasImages") });
             try {
-                referenceImages = (await resolveCanvasReferenceImages(canvasReferences, liveCanvas?.nodes || [], liveCanvas?.connections)).map((image) => ({ ...image, kind: "image" as const }));
+                referenceImages = (await resolveCanvasReferenceImages(imageReferences, liveCanvas?.nodes || [], liveCanvas?.connections)).map((image) => ({ ...image, kind: "image" as const }));
             } catch (error) {
                 if (!queueing) setAgentState({ sending: false, activity: rt("canvasImageReadFailed") });
                 addMessage({ role: "error", title: rt("canvasImageReadFailed"), text: error instanceof Error ? error.message : rt("canvasImageReadFailed") });
@@ -878,9 +870,9 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
         if (attachmentPayloadBytes(requestFiles) > MAX_ATTACHMENT_PAYLOAD_BYTES) return reject(rt("imageTooLarge"), rt("imagePayloadTooLarge"));
         const messageId = createId();
         const userText = text || rt(files.length ? "imagesSent" : "canvasReferencesSent", { count: files.length || canvasReferences.length });
-        const messageReferences: AgentCanvasReference[] = await Promise.all(canvasReferences.map(async ({ nodeId, label, title, kind, previewUrl, text }) => {
+        const messageReferences: AgentCanvasReference[] = await Promise.all(canvasReferences.map(async ({ nodeId, label, title, kind, nodeType, previewUrl, text, summary }) => {
             const image = referenceImages.find((item) => item.id === `canvas:${nodeId}`);
-            return { nodeId, label, title, kind, previewUrl: image && image.kind === "image" ? (await createMessageAttachmentMetadata(image)).url : previewUrl, text };
+            return { nodeId, label, title, kind, nodeType, previewUrl: image ? (await createMessageAttachmentMetadata(image)).url : previewUrl, text, summary };
         }));
         const messageSkill = selectedSkill ? { name: selectedSkill.name, path: selectedSkill.path, displayName: selectedSkill.interface?.displayName || undefined } : undefined;
         // 本轮输入已经解析完成；运行中则入队，空闲时直接发送。

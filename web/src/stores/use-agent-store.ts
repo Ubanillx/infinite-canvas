@@ -3,7 +3,9 @@ import i18n from "@/i18n";
 
 import { CANVAS_AGENT_URL } from "@/constant/runtime-config";
 import type { CanvasAgentOp, CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
-import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildAgentCanvasReferencesForNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { getCanvasNodeIndex } from "@/lib/canvas/canvas-graph-index";
+import { agentReferenceMarker, parseAgentInlineTokens } from "@/components/agent/agent-chat-inline-tokens";
 import type { TemplateCanvasContext } from "@/lib/agent/agent-template-tools";
 
 export type AgentChatRole = "user" | "assistant" | "system" | "tool" | "error";
@@ -11,7 +13,7 @@ export type AgentImageAttachment = { kind: "image"; id: string; name: string; ty
 export type AgentFileAttachment = { kind: "file"; id: string; name: string; type: string; size: number; fileId: string; uploadState: "uploading" | "ready" | "failed"; progress?: number };
 export type AgentAttachment = AgentImageAttachment | AgentFileAttachment;
 export type AgentMessageAttachment = { id: string; name: string; kind?: "image" | "file"; url?: string; fileId?: string } & Partial<Pick<AgentImageAttachment, "type" | "size" | "width" | "height" | "dataUrl">>;
-export type AgentCanvasReference = Pick<CanvasResourceReference, "nodeId" | "label" | "title" | "kind" | "previewUrl" | "text">;
+export type AgentCanvasReference = Pick<CanvasResourceReference, "nodeId" | "label" | "title" | "kind" | "nodeType" | "previewUrl" | "text" | "summary">;
 export type AgentSkillReference = { name: string; path: string; displayName?: string };
 /** 排队等待发送的一条消息，保存发送瞬间的输入、附件和画布引用。 */
 export type AgentQueuedMessage = {
@@ -83,6 +85,7 @@ type AgentStore = {
     silentConnect: boolean;
     fragmentBootstrap: boolean;
     prompt: string;
+    composerFocusNonce: number;
     attachments: AgentAttachment[];
     canvasReferences: CanvasResourceReference[];
     sending: boolean;
@@ -124,6 +127,7 @@ type AgentStore = {
     addMessage: (item: AgentChatItem) => void;
     addEventLog: (item: AgentEventLog) => void;
     clearEventLogs: () => void;
+    addCanvasNodeReferences: (nodeIds: string[]) => { added: number; total: number };
 };
 
 export const CANVAS_AGENT_PANEL_MOTION_MS = 500;
@@ -163,6 +167,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     silentConnect: false,
     fragmentBootstrap: false,
     prompt: "",
+    composerFocusNonce: 0,
     attachments: [],
     canvasReferences: [],
     sending: false,
@@ -210,6 +215,26 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     },
     togglePanel: () => (get().panelOpen ? get().closePanel() : get().openPanel()),
     setCanvasContext: (canvasContext) => set({ canvasContext }),
+    addCanvasNodeReferences: (nodeIds) => {
+        const state = get();
+        const snapshot = state.canvasContext?.snapshot;
+        if (!snapshot) return { added: 0, total: state.canvasReferences.length };
+        const { nodes, connections } = snapshot;
+        const { byId } = getCanvasNodeIndex(nodes);
+        const targets = [...new Set(nodeIds)].flatMap((id) => byId.get(id) ?? []);
+        if (!targets.length) return { added: 0, total: state.canvasReferences.length };
+        const picked = buildAgentCanvasReferencesForNodes(targets, nodes, connections, state.canvasReferences);
+        const references = new Map(state.canvasReferences.map((item) => [item.nodeId, item]));
+        picked.forEach((item) => references.set(item.nodeId, item));
+        const canvasReferences = [...references.values()];
+        const mentioned = new Set(parseAgentInlineTokens(state.prompt, state.canvasReferences).flatMap((token) => token.type === "reference" ? token.reference.nodeId : []));
+        const markers = picked.filter((item) => !mentioned.has(item.nodeId)).map(agentReferenceMarker);
+        const separator = state.prompt && !/\s$/.test(state.prompt) ? " " : "";
+        const prompt = markers.length ? `${state.prompt}${separator}${markers.join(" ")} ` : state.prompt;
+        if (!state.panelOpen) state.openPanel();
+        set({ prompt, canvasReferences, activeTab: "chat", composerFocusNonce: state.composerFocusNonce + 1 });
+        return { added: markers.length, total: canvasReferences.length };
+    },
     connectAgent: (options) => {
         const silent = options?.silent ?? false;
         // Multiple layout effects (and React StrictMode's development
