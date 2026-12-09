@@ -270,18 +270,38 @@ async function resumeLoadedThread(app: CodexAppClient, threadId: string, cwd?: s
     return thread;
 }
 
-/** 获取已启动的 Codex app-server 客户端。 */
+/** 获取已启动的 Codex app-server 客户端；配置或模型目录更新且空闲时自动重启。 */
 async function getCodexApp(emit: AgentEmit, cwd?: string) {
     const key = cwdKey(cwd);
     const existing = codexApps.get(key);
-    if (existing) return existing;
+    if (existing) {
+        if (!existing.isBusy() && await existing.hasConfigChanged()) {
+            if (codexApps.get(key) === existing) {
+                if (existing.isBusy()) return existing;
+                codexApps.delete(key);
+                loadedThreadIds.delete(key);
+                existing.close();
+            }
+        } else {
+            return existing;
+        }
+    }
     let codexAppStart = codexAppStarts.get(key);
-    codexAppStart ||= CodexAppClient.start(emit, () => {
-        codexApps.delete(key);
-        codexAppStarts.delete(key);
-        loadedThreadIds.delete(key);
-    }, eventHistoryFor(cwd), workspaceIdForCwd(cwd));
-    codexAppStarts.set(key, codexAppStart);
+    if (!codexAppStart) {
+        let startedClient: CodexAppClient | undefined;
+        const startPromise = CodexAppClient.start(emit, () => {
+            if (!startedClient || codexApps.get(key) === startedClient) {
+                codexApps.delete(key);
+                loadedThreadIds.delete(key);
+            }
+            if (codexAppStarts.get(key) === startPromise) codexAppStarts.delete(key);
+        }, eventHistoryFor(cwd), workspaceIdForCwd(cwd)).then((client) => {
+            startedClient = client;
+            return client;
+        });
+        codexAppStart = startPromise;
+        codexAppStarts.set(key, codexAppStart);
+    }
     try {
         const codexApp = await codexAppStart;
         codexApps.set(key, codexApp);

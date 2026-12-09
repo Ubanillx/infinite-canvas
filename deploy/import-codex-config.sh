@@ -10,7 +10,9 @@ Usage: bash import-codex-config.sh [options]
   --project NAME    Compose project (default: $COMPOSE_PROJECT or infinite-canvas)
   --container NAME  Use a specific running application container
   --magpie-gateway  Configure the host Magpie user service and a private container key
-  --sync-magpie-gateway  Refresh an existing gateway allowlist without importing config
+  --sync-magpie-gateway  Refresh gateway allowlist and sync host model_catalog_json
+  --sync-model-catalog   Sync host model_catalog_json into the container when changed
+  --install-catalog-watcher  Enable a systemd --user path watcher for model_catalog_json
   --restart         Restart the application after importing (interrupts active work)
   --help            Show this help
 
@@ -23,39 +25,50 @@ selected container IPv4 address remotely. Requires Linux, Python 3, flock and an
 current-user magpie.service. CI/CD calls --sync-magpie-gateway after recreating app.
 Sync skips providers other than infinite_canvas_magpie and requires the original
 Magpie service owner and managed key state; it never creates a replacement key.
+When a readable host model_catalog_json exists, --magpie-gateway and
+--sync-magpie-gateway also sync it into the container and enable the user path watcher.
 HELP
 }
 
 source_home="${CODEX_HOME:-$HOME/.codex}"
 project="${COMPOSE_PROJECT:-infinite-canvas}"
+project_explicit=false
 container=""
 restart=false
 magpie=false
 sync_magpie=false
+sync_catalog=false
+install_watcher=false
 while (($#)); do
     case "$1" in
         --source|--project|--container)
             (($# >= 2)) && [[ -n "$2" ]] || { usage >&2; exit 2; }
             case "$1" in
                 --source) source_home="$2" ;;
-                --project) project="$2" ;;
+                --project) project="$2"; project_explicit=true ;;
                 --container) container="$2" ;;
             esac
             shift 2 ;;
         --restart) restart=true; shift ;;
         --magpie-gateway) magpie=true; shift ;;
         --sync-magpie-gateway) sync_magpie=true; shift ;;
+        --sync-model-catalog) sync_catalog=true; shift ;;
+        --install-catalog-watcher) install_watcher=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
 
-if "$sync_magpie" && { "$magpie" || "$restart"; }; then
-    echo '--sync-magpie-gateway cannot be combined with --magpie-gateway or --restart.' >&2
+if "$sync_magpie" && { "$magpie" || "$sync_catalog" || "$restart"; }; then
+    echo '--sync-magpie-gateway cannot be combined with --magpie-gateway, --sync-model-catalog or --restart.' >&2
+    exit 2
+fi
+if "$sync_catalog" && "$magpie"; then
+    echo '--sync-model-catalog cannot be combined with --magpie-gateway.' >&2
     exit 2
 fi
 files=(config.toml)
-if ! "$sync_magpie"; then
+if ! "$sync_magpie" && ! "$sync_catalog"; then
     [[ -f "$source_home/config.toml" && -r "$source_home/config.toml" ]] || {
         echo "Cannot read $source_home/config.toml; use --source to select the host Codex home." >&2
         exit 1
@@ -386,7 +399,7 @@ stage="$(docker exec "$container" sh -eu -c '
     home="$(realpath "$home")"
     mktemp -d "$home/.config-import.XXXXXX"
 ')"
-if ! "$sync_magpie"; then
+if ! "$sync_magpie" && ! "$sync_catalog"; then
     tar -C "$source_home" -chf - -- "${files[@]}" | docker exec -i "$container" tar -xf - -C "$stage"
 
     catalog_source="$(docker exec -e "CODEX_IMPORT_STAGE=$stage" "$container" bun -e '
@@ -405,6 +418,245 @@ if ! "$sync_magpie"; then
         }
         docker exec -i "$container" sh -eu -c 'umask 077; cat > "$1/imported-model-catalog.json"' sh "$stage" < "$catalog_source"
     fi
+fi
+
+catalog_source="${catalog_source:-}"
+catalog_updated=false
+
+resolve_host_catalog() {
+    local mode="$1"
+    if [[ ! -f "$source_home/config.toml" || ! -r "$source_home/config.toml" ]]; then
+        if [[ "$mode" == optional ]]; then
+            catalog_source=""
+            return 0
+        fi
+        echo "Cannot read $source_home/config.toml; use --source to select the host Codex home." >&2
+        return 1
+    fi
+    local parsed
+    parsed="$(docker exec -i "$container" bun -e '
+        try {
+            const text = require("node:fs").readFileSync(0, "utf8");
+            const catalog = Bun.TOML.parse(text).model_catalog_json;
+            if (catalog !== undefined && (typeof catalog !== "string" || !catalog)) throw new Error();
+            process.stdout.write(catalog || "");
+        } catch { console.error("Cannot read model_catalog_json from host config.toml; no container files were replaced."); process.exit(1); }
+    ' < "$source_home/config.toml")"
+    if [[ -z "$parsed" ]]; then
+        catalog_source=""
+        return 0
+    fi
+    [[ "$parsed" == /* ]] || parsed="$source_home/$parsed"
+    if [[ ! -f "$parsed" || ! -r "$parsed" ]]; then
+        if [[ "$mode" == optional ]]; then
+            echo "Warning: host model_catalog_json is missing or unreadable; skipping model catalog sync." >&2
+            catalog_source=""
+            return 0
+        fi
+        echo 'The host model_catalog_json file is missing or unreadable; fix the host configuration before syncing.' >&2
+        return 1
+    fi
+    catalog_source="$parsed"
+}
+
+sync_model_catalog_file() {
+    local mode="$1"
+    resolve_host_catalog "$mode" || return 1
+    if [[ -z "$catalog_source" ]]; then
+        [[ "$mode" == required ]] && echo 'Host config.toml does not define model_catalog_json; skipping model catalog sync.'
+        return 0
+    fi
+    local lock_dir lock_file
+    if command -v flock >/dev/null 2>&1; then
+        lock_dir="${XDG_STATE_HOME:-$HOME/.local/state}/infinite-canvas"
+        if [[ ! -L "$lock_dir" ]]; then
+            mkdir -p -m 700 "$lock_dir" 2>/dev/null || true
+            lock_file="$lock_dir/model-catalog-sync.lock"
+            if [[ -d "$lock_dir" && ! -L "$lock_file" ]]; then
+                exec {catalog_lock_fd}<>"$lock_file"
+                flock "$catalog_lock_fd"
+            fi
+        fi
+    fi
+    docker exec -i "$container" sh -eu -c 'umask 077; cat > "$1/imported-model-catalog.json"' sh "$stage" < "$catalog_source"
+    local result
+    result="$(docker exec -e "CODEX_IMPORT_STAGE=$stage" "$container" bun -e '
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const { spawnSync } = require("node:child_process");
+        const stage = process.env.CODEX_IMPORT_STAGE;
+        const home = path.dirname(stage);
+        const catalogName = "imported-model-catalog.json";
+        const stagedCatalog = path.join(stage, catalogName);
+        const liveCatalog = path.join(home, catalogName);
+        const liveConfig = path.join(home, "config.toml");
+        const fail = message => { console.error(message); process.exit(1); };
+        if (!fs.existsSync(liveConfig)) { console.log("skip:no-config"); process.exit(0); }
+        let config;
+        try { config = Bun.TOML.parse(fs.readFileSync(liveConfig, "utf8")); }
+        catch { fail("Cannot parse container config.toml; model catalog was not replaced."); }
+        if (config.model_catalog_json !== liveCatalog) { console.log("skip:unmanaged-catalog"); process.exit(0); }
+        const stat = fs.lstatSync(liveCatalog, { throwIfNoEntry: false });
+        if (stat && !stat.isFile()) fail(`Refusing to replace a symlink or non-file: ${catalogName}`);
+        const nextBytes = fs.readFileSync(stagedCatalog);
+        if (stat && Buffer.compare(fs.readFileSync(liveCatalog), nextBytes) === 0) {
+            console.log("unchanged");
+            process.exit(0);
+        }
+        fs.copyFileSync(liveConfig, path.join(stage, "config.toml"));
+        fs.chmodSync(path.join(stage, "config.toml"), 0o600);
+        const liveAuth = path.join(home, "auth.json");
+        if (fs.existsSync(liveAuth)) {
+            fs.copyFileSync(liveAuth, path.join(stage, "auth.json"));
+            fs.chmodSync(path.join(stage, "auth.json"), 0o600);
+        }
+        const validation = spawnSync("codex", ["app-server", "--print-startup-config", "-c", `model_catalog_json=${JSON.stringify(stagedCatalog)}`], {
+            env: { ...process.env, CODEX_HOME: stage },
+            cwd: "/app/canvas-agent",
+            encoding: "utf8",
+        });
+        if (validation.error || validation.status !== 0) {
+            fail("Container Codex could not load the updated model catalog. Existing catalog was kept.");
+        }
+        fs.chmodSync(stagedCatalog, 0o600);
+        fs.renameSync(stagedCatalog, liveCatalog);
+        console.log("updated");
+    ')"
+    case "$result" in
+        updated)
+            catalog_updated=true
+            echo 'Updated container imported-model-catalog.json from host model_catalog_json.'
+            ;;
+        unchanged)
+            echo 'Container model catalog is already up to date.'
+            ;;
+        skip:*)
+            echo 'Model catalog sync skipped: container does not use imported-model-catalog.json.'
+            ;;
+    esac
+}
+
+watcher_script_path() {
+    local self_dir parent_dir
+    self_dir="$(cd "$(dirname "$0")" && pwd -P)"
+    parent_dir="$(dirname "$self_dir")"
+    if [[ "$(basename "$parent_dir")" == "releases" ]]; then
+        printf '%s\n' "$(dirname "$parent_dir")/current/$(basename "$0")"
+    else
+        printf '%s\n' "$self_dir/$(basename "$0")"
+    fi
+}
+
+install_catalog_watcher_units() {
+    local mode="$1"
+    if [[ -z "$catalog_source" ]]; then
+        if [[ "$mode" == required ]]; then
+            echo 'Cannot install model catalog watcher: host config.toml does not define a readable model_catalog_json.' >&2
+            return 1
+        fi
+        return 0
+    fi
+    if [[ "$(uname -s)" != Linux || "$EUID" -eq 0 ]] || ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+        if [[ "$mode" == required ]]; then
+            echo 'Installing the model catalog watcher requires Linux, a non-root user and an active systemd --user manager.' >&2
+            return 1
+        fi
+        return 0
+    fi
+    local watch_project="$project"
+    if ! "$project_explicit"; then
+        local detected
+        detected="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container" 2>/dev/null || true)"
+        if [[ "$detected" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+            watch_project="$detected"
+        fi
+    fi
+    [[ "$watch_project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || {
+        echo "Invalid compose project name for watcher: $watch_project" >&2
+        return 1
+    }
+    local script_path source_real catalog_real unit_dir unit_base path_unit service_unit
+    script_path="$(watcher_script_path)"
+    source_real="$(realpath "$source_home")"
+    catalog_real="$(realpath "$catalog_source")"
+    for candidate in "$script_path" "$source_real" "$catalog_real"; do
+        if [[ "$candidate" == *$'\n'* || "$candidate" == *$'\r'* ]]; then
+            echo 'Refusing to install watcher with newline in path.' >&2
+            return 1
+        fi
+    done
+    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    if [[ -L "$unit_dir" ]]; then
+        echo "Refusing a symlink systemd user directory: $unit_dir" >&2
+        return 1
+    fi
+    mkdir -p -m 700 "$unit_dir"
+    unit_base="${watch_project}-codex-catalog"
+    path_unit="$unit_dir/${unit_base}.path"
+    service_unit="$unit_dir/${unit_base}.service"
+    local marker="# Managed by infinite-canvas Codex import."
+    local existing_unit
+    for existing_unit in "$path_unit" "$service_unit"; do
+        if [[ -L "$existing_unit" || ( -e "$existing_unit" && ! -f "$existing_unit" ) ]]; then
+            echo "Refusing to overwrite non-regular unit file: $existing_unit" >&2
+            return 1
+        fi
+        if [[ -f "$existing_unit" ]] && [[ "$(head -n 1 "$existing_unit")" != "$marker" ]]; then
+            echo "Refusing to overwrite unmanaged systemd unit: $existing_unit" >&2
+            return 1
+        fi
+    done
+    local path_content service_content changed=false tmp_unit
+    path_content="${marker}
+[Unit]
+Description=Watch host Codex model catalog for ${watch_project}
+
+[Path]
+PathChanged=${catalog_real}
+PathChanged=${source_real}/config.toml
+
+[Install]
+WantedBy=default.target
+"
+    service_content="${marker}
+[Unit]
+Description=Sync host Codex model catalog into ${watch_project} container
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash \"${script_path//\"/\\\"}\" --project \"${watch_project}\" --source \"${source_real//\"/\\\"}\" --sync-model-catalog
+"
+    if [[ ! -f "$path_unit" ]] || [[ "$(cat "$path_unit")" != "${path_content%$'\n'}" ]]; then
+        tmp_unit="$(mktemp "$unit_dir/.${unit_base}.path.XXXXXX")"
+        chmod 600 "$tmp_unit"
+        printf '%s' "$path_content" > "$tmp_unit"
+        mv -f "$tmp_unit" "$path_unit"
+        changed=true
+    fi
+    if [[ ! -f "$service_unit" ]] || [[ "$(cat "$service_unit")" != "${service_content%$'\n'}" ]]; then
+        tmp_unit="$(mktemp "$unit_dir/.${unit_base}.service.XXXXXX")"
+        chmod 600 "$tmp_unit"
+        printf '%s' "$service_content" > "$tmp_unit"
+        mv -f "$tmp_unit" "$service_unit"
+        changed=true
+    fi
+    if "$changed" || ! systemctl --user is-active --quiet "${unit_base}.path"; then
+        systemctl --user daemon-reload
+        systemctl --user enable --now "${unit_base}.path" >/dev/null
+        echo "Enabled model catalog auto-sync watcher: ${unit_base}.path"
+    fi
+}
+
+if "$sync_catalog"; then
+    sync_model_catalog_file required
+    if "$install_watcher"; then
+        install_catalog_watcher_units required
+    fi
+    if "$restart" && "$catalog_updated"; then
+        docker restart "$container"
+        echo 'Application restarted after updating model catalog.'
+    fi
+    exit 0
 fi
 
 if "$magpie"; then
@@ -427,6 +679,12 @@ if "$sync_magpie"; then
     magpie_gateway activate
     magpie_gateway commit
     magpie_complete=true
+    sync_model_catalog_file optional
+    if "$install_watcher"; then
+        install_catalog_watcher_units required
+    else
+        install_catalog_watcher_units optional
+    fi
     exit 0
 fi
 
@@ -552,6 +810,12 @@ if "$magpie"; then
 fi
 apply_config install
 magpie_complete=true
+
+if "$install_watcher"; then
+    install_catalog_watcher_units required
+elif "$magpie"; then
+    install_catalog_watcher_units optional
+fi
 
 if "$restart"; then
     docker restart "$container"

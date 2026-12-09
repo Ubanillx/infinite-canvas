@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs/promises";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,8 +64,12 @@ export class CodexAppClient {
     private pendingPreheatThreadStarts = 0;
     private preheatingThreadIds = new Set<string>();
     private failing = false;
+    private closing = false;
     private failureMessage = "";
     private runtimeConfig: JsonRecord = {};
+    private stopCallback?: () => void;
+    private watchedConfigFiles: string[] = [];
+    private configSignature = "";
 
     /** 保存 app-server 子进程和事件出口。 */
     private constructor(private child: ChildProcess, private emit: AgentEmit, private eventHistory: Pick<CodexEventHistory, "record" | "recordTurn"> = codexEventHistory) {}
@@ -85,6 +91,7 @@ export class CodexAppClient {
             stopped = true;
             onExit();
         };
+        client.stopCallback = stop;
         child.stdout?.on("data", (chunk) => client.read(chunk.toString()));
         const stderr = createAgentLogWriter((text) => {
             logger.warn("Codex app-server stderr", { text });
@@ -96,6 +103,10 @@ export class CodexAppClient {
         });
         child.on("error", (error) => {
             stderr.flush();
+            if (client.closing) {
+                stop();
+                return;
+            }
             logger.error("Codex app-server process error", error);
             emit("agent_error", { message: error.message });
             client.failAll(error.message, true);
@@ -103,6 +114,11 @@ export class CodexAppClient {
         });
         child.on("exit", (code) => {
             stderr.flush();
+            if (client.closing) {
+                logger.info("Codex app-server closed for config reload", { code });
+                stop();
+                return;
+            }
             logger.warn("Codex app-server exited", { code });
             client.failAll(`Codex app-server exited: ${code ?? 0}`);
             stop();
@@ -112,8 +128,38 @@ export class CodexAppClient {
         client.notify("initialized");
         const { config } = await client.request("config/read", { includeLayers: false });
         client.runtimeConfig = codexRuntimeConfig(config);
+        client.watchedConfigFiles = codexConfigWatchPaths(config);
+        client.configSignature = await readFileSignature(client.watchedConfigFiles);
         logger.debug("Codex runtime overrides selected", { keys: Object.keys(client.runtimeConfig) });
         return client;
+    }
+
+    /** 当前是否存在未完成请求、运行中 turn、审批或预热，用于判断是否可安全重载。 */
+    isBusy() {
+        return Boolean(
+            this.activeTurns.size
+            || this.pendingCompactions.size
+            || this.pending.size
+            || this.finalizingTurns.size
+            || this.pendingSilentThreadStarts.size
+            || this.pendingPreheatThreadStarts
+            || this.approvalRequests.size
+            || this.pendingTurnStart,
+        );
+    }
+
+    /** 检查 Codex 配置或模型目录文件是否已更新。 */
+    async hasConfigChanged() {
+        if (!this.watchedConfigFiles.length) return false;
+        return (await readFileSignature(this.watchedConfigFiles)) !== this.configSignature;
+    }
+
+    /** 静默关闭空闲的 app-server 子进程，供下次请求加载最新配置。 */
+    close() {
+        if (this.closing) return;
+        this.closing = true;
+        this.stopCallback?.();
+        this.child.kill();
     }
 
     /** 创建新的 Codex 线程。 */
@@ -864,6 +910,31 @@ function canvasAgentMcpCommand() {
     const entry = path.resolve(current || fileURLToPath(new URL("../index.js", import.meta.url)));
     const tsx = path.join(path.dirname(entry), "..", "node_modules", "tsx", "dist", "cli.mjs");
     return entry.endsWith(".ts") ? { command: process.execPath, args: [tsx, entry, "mcp"] } : { command: process.execPath, args: [entry, "mcp"] };
+}
+
+/** 返回需要监听变更的 Codex 配置与模型目录路径。 */
+export function codexConfigWatchPaths(config: JsonRecord, env = process.env, homeDir = os.homedir()): string[] {
+    const codexHome = path.resolve(env.CODEX_HOME?.trim() || path.join(homeDir, ".codex"));
+    const paths = [path.join(codexHome, "config.toml")];
+    const catalog = typeof config.model_catalog_json === "string" ? config.model_catalog_json.trim() : "";
+    if (catalog) {
+        const resolved = path.isAbsolute(catalog) ? path.resolve(catalog) : path.resolve(codexHome, catalog);
+        if (!paths.includes(resolved)) paths.push(resolved);
+    }
+    return paths;
+}
+
+/** 读取一组配置文件的轻量元数据签名，用于检测替换或更新。 */
+export async function readFileSignature(paths: string[]): Promise<string> {
+    const parts = await Promise.all(paths.map(async (file) => {
+        try {
+            const stat = await fs.stat(file);
+            return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+        } catch {
+            return "missing";
+        }
+    }));
+    return parts.join("|");
 }
 
 /** 只覆盖 Canvas Agent 的会话配置，不写用户全局配置。 */

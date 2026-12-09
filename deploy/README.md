@@ -269,7 +269,21 @@ bash import-codex-config.sh --container 应用容器名 --magpie-gateway --resta
 - 网关拒绝策略、认证检查、容器 CLI 校验或文件安装失败时，尝试恢复本次服务覆盖、旧 Key 状态及容器文件，仅撤销本次新建的 Key，不恢复整个 Magpie Key 仓库覆盖其他客户端。恢复失败会保留私有备份并明确提示人工处理。应用配置成功提交后，若最后的应用重启失败，保留已提交配置与 Key，待手动重启，不撤销正在使用的凭证。
 - 检查仅使用读取模型列表的请求，不发送生成请求；脚本成功不代表真实模型对话已验收。完成后刷新网页并新建 Codex 对话，历史会话可能仍保留原供应商。
 
-首次初始化后，Jenkins 无需额外开关：`remote-deploy.sh` 在应用健康检查通过、切换 current 前，调用发布包中的 `import-codex-config.sh --sync-magpie-gateway`。同步读取容器实际网络和现有私有 Key，将白名单替换为当前容器 IPv4 `/32`，验证未放行 IP 返回 403、无 Key 返回 401、有效 Key 返回 200；不重新导入 Codex 配置或额外重启应用。其他供应商输出明确跳过日志。若应用重建后仍使用同一容器 IPv4 且服务已处于最终监听/白名单状态，先核对 systemd 与实际进程环境，再使用已加载应用镜像在同一 bridge 的独立临时容器验证 403，并由应用验证 401/200，跳过三次 Magpie 重启。临时探针不挂载持久卷、不传密钥、不拉取镜像，`--rm` 清除其容器与匿名卷；任一检查失败即中止发布。地址变化或状态不一致时沿用原三次受控重启流程，本机 CLI 仍可能在重启期间短暂不可用。
+首次初始化后，Jenkins 无需额外开关：`remote-deploy.sh` 在应用健康检查通过、切换 current 前，调用发布包中的 `import-codex-config.sh --sync-magpie-gateway`。同步读取容器实际网络和现有私有 Key，将白名单替换为当前容器 IPv4 `/32`，验证未放行 IP 返回 403、无 Key 返回 401、有效 Key 返回 200；不重新导入 `config.toml` 或额外重启应用。其他供应商输出明确跳过日志。若应用重建后仍使用同一容器 IPv4 且服务已处于最终监听/白名单状态，先核对 systemd 与实际进程环境，再使用已加载应用镜像在同一 bridge 的独立临时容器验证 403，并由应用验证 401/200，跳过三次 Magpie 重启。临时探针不挂载持久卷、不传密钥、不拉取镜像，`--rm` 清除其容器与匿名卷；任一检查失败即中止发布。地址变化或状态不一致时沿用原三次受控重启流程，本机 CLI 仍可能在重启期间短暂不可用。
+
+#### 模型目录自动同步
+
+当宿主机 Magpie 更新 `model_catalog_json`（例如 `~/.codex/magpie-models.json`）时，可通过以下机制保持容器模型列表一致，无需重建镜像或手动重启应用：
+
+- `--magpie-gateway` 和 `--sync-magpie-gateway` 检测到宿主机存在可读的 `model_catalog_json` 且与容器内 `imported-model-catalog.json` 内容不同时，会先在容器内执行 `codex app-server --print-startup-config` 校验，校验通过后以 `600` 权限原子替换容器内的 `imported-model-catalog.json`；内容未变时直接跳过。
+- 在具备 `systemd --user` 的宿主机上，`--magpie-gateway`、`--sync-magpie-gateway` 或显式 `--install-catalog-watcher` 会自动安装并启用用户级路径监听 `<project>-codex-catalog.path` 与 `<project>-codex-catalog.service`，监听宿主机 `model_catalog_json` 与 `config.toml` 变化并自动执行 `--sync-model-catalog`（单元带托管标记，不覆盖外部同名单元）。
+- `canvas-agent` 在收到新请求或刷新模型列表时核对 `config.toml` 与 `model_catalog_json` 的文件元数据；当文件已更新且当前工作空间的 `codex app-server` 空闲时，会静默重启该子进程加载最新模型目录，不中断正在执行的对话。
+
+手动同步或单独启用监听示例：
+
+```bash
+bash import-codex-config.sh --project infinite-canvas --sync-model-catalog --install-catalog-watcher
+```
 
 Jenkins SSH 凭据的用户必须是原 Magpie 服务所属的非 root 用户，HOME/XDG 配置和状态目录须与首次初始化一致；非交互 SSH 需能找到 `python3`、`flock`、`systemctl` 和 `readlink`，并能访问当前用户运行中的 `magpie.service`。如果 SSH 的 PATH 中没有 `magpie`（例如命令只在交互 shell 中配置），脚本从该服务的运行进程取得 CLI 的绝对路径，仍核验进程归属与可执行文件一致。已有受管供应商但找不到原 Key 状态、Key 失效或容器配置不匹配时，发布会失败并尝试恢复上一镜像，再同步回滚容器的新 IP；回滚同步失败也明确报告。同步不新建替代 Key、不覆盖容器配置；Docker 网关地址或 Key 不匹配时，需以原服务用户重新执行显式初始化。
 

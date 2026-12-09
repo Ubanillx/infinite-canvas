@@ -284,3 +284,62 @@ test("embedded Magpie Bun probe reads its private payload and sends authenticati
         assert.doesNotMatch(stdout + stderr, /fixture-http-key/);
     }
 });
+
+test("model catalog sync updates changed catalog after CLI validation and skips unchanged files", t => {
+    const f = fixture(t);
+    writeFileSync(f.sourceCatalog, f.catalog);
+    assert.equal(f.run().status, 0);
+    rmSync(f.preflightLog);
+    rmSync(f.restartLog);
+
+    const noop = spawnSync("bash", [script, "--source", f.source, "--container", "app-id", "--sync-model-catalog"], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${join(f.root, "bin")}:${process.env.PATH}`, IMPORT_TARGET: f.target, PREFLIGHT_LOG: f.preflightLog, RESTART_LOG: f.restartLog },
+    });
+    assert.equal(noop.status, 0, noop.stderr);
+    assert.match(noop.stdout, /already up to date/);
+    assert.equal(existsSync(f.preflightLog), false);
+    assert.equal(existsSync(f.restartLog), false);
+
+    const updatedCatalog = JSON.stringify({ models: [{ slug: "fixture" }, { slug: "fixture-v2" }] });
+    writeFileSync(f.sourceCatalog, updatedCatalog);
+    const updated = spawnSync("bash", [script, "--source", f.source, "--container", "app-id", "--sync-model-catalog"], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${join(f.root, "bin")}:${process.env.PATH}`, IMPORT_TARGET: f.target, PREFLIGHT_LOG: f.preflightLog, RESTART_LOG: f.restartLog },
+    });
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.match(updated.stdout, /Updated container imported-model-catalog\.json/);
+    assert.equal(readFileSync(join(f.target, "imported-model-catalog.json"), "utf8"), updatedCatalog);
+    assert.equal(statSync(join(f.target, "imported-model-catalog.json")).mode & 0o777, 0o600);
+    assert.equal(existsSync(f.preflightLog), true);
+    assert.equal(existsSync(f.restartLog), false);
+    assert.equal(readdirSync(f.target).some(name => name.startsWith(".config-import.")), false);
+});
+
+test("model catalog sync keeps live catalog when container CLI rejects the update", t => {
+    const f = fixture(t);
+    writeFileSync(f.sourceCatalog, f.catalog);
+    assert.equal(f.run().status, 0);
+    writeFileSync(f.sourceCatalog, JSON.stringify({ models: [{ slug: "broken" }] }));
+    const failed = spawnSync("bash", [script, "--source", f.source, "--container", "app-id", "--sync-model-catalog"], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${join(f.root, "bin")}:${process.env.PATH}`, IMPORT_TARGET: f.target, PREFLIGHT_LOG: f.preflightLog, RESTART_LOG: f.restartLog, PREFLIGHT_FAILURE: "1" },
+    });
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /Existing catalog was kept/);
+    assert.equal(readFileSync(join(f.target, "imported-model-catalog.json"), "utf8"), f.catalog);
+});
+
+test("deployment Magpie sync also refreshes changed host model_catalog_json when available", t => {
+    const f = gatewayFixture(t);
+    assert.equal(f.runGateway().status, 0);
+    const updatedCatalog = JSON.stringify({ models: [{ slug: "fixture" }, { slug: "fixture-new" }] });
+    writeFileSync(f.sourceCatalog, updatedCatalog);
+    rmSync(f.restartLog);
+    rmSync(f.preflightLog);
+    const result = f.runSync({ MAGPIE_TEST_ROOT: f.root, CODEX_HOME: f.source });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(f.target, "imported-model-catalog.json"), "utf8"), updatedCatalog);
+    assert.equal(existsSync(f.preflightLog), true);
+    assert.equal(existsSync(f.restartLog), false);
+});

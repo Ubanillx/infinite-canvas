@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
-import { CodexAppClient, codexRuntimeConfig } from "./codex-client.js";
+import { CodexAppClient, codexConfigWatchPaths, codexRuntimeConfig, readFileSignature } from "./codex-client.js";
 import { CODEX_AGENT_PROMPT } from "../config.js";
 import { assertDraftHasNoSensitiveValues, canvasSkillSource } from "../skills/draft.js";
 
@@ -1125,6 +1128,28 @@ test("app-server 退出时等待失败历史落盘后再结束 turn", async () =
     assert.equal(settled, true);
     assert.equal(events.some((event) => event.type === "agent_event" && eventType(event.payload) === "turn.completed"), true);
     assert.equal(events.some((event) => event.type === "agent_done"), true);
+});
+
+test("Codex 配置监听路径解析相对与绝对模型目录，且签名能感知原子替换", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "canvas-codex-sig-"));
+    try {
+        const rel = codexConfigWatchPaths({ model_catalog_json: "imported-model-catalog.json" }, { CODEX_HOME: root });
+        assert.deepEqual(rel, [path.join(root, "config.toml"), path.join(root, "imported-model-catalog.json")]);
+        const absCatalog = path.join(root, "sub", "models.json");
+        const abs = codexConfigWatchPaths({ model_catalog_json: absCatalog }, { CODEX_HOME: root });
+        assert.deepEqual(abs, [path.join(root, "config.toml"), absCatalog]);
+
+        const catalogFile = path.join(root, "imported-model-catalog.json");
+        await fs.writeFile(catalogFile, '{"models":[{"slug":"a"}]}');
+        const before = await readFileSignature(rel);
+        const tempFile = path.join(root, "imported-model-catalog.json.tmp");
+        await fs.writeFile(tempFile, '{"models":[{"slug":"a"},{"slug":"b"}]}');
+        await fs.rename(tempFile, catalogFile);
+        const after = await readFileSignature(rel);
+        assert.notEqual(before, after);
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
 });
 
 function eventScope(payload: unknown) {

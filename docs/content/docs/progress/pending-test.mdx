@@ -5,6 +5,12 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Automatic Codex model catalog sync
+
+- On the host running Magpie, update `~/.codex/magpie-models.json` and confirm `<project>-codex-catalog.path` triggers `--sync-model-catalog` to validate and atomically update `/home/node/.codex/imported-model-catalog.json` inside the app container.
+- Refresh the model selector in the Infinite Canvas web assistant without restarting the container and confirm the updated models appear immediately when Codex is idle, while an in-flight turn is not interrupted and reloads on the next idle request.
+- Confirm that redeploying via `--sync-magpie-gateway` also syncs a changed host `model_catalog_json` and keeps the `systemd --user` path watcher enabled, while leaving the live catalog untouched if the container Codex CLI rejects an invalid catalog file.
+
 ## Search inputs and generation history list
 
 - In light and dark themes, check that search inputs on Canvas, Assets, Prompts, and Templates use the card background and the `--input` border at rest. Check the fully opaque `--muted-foreground` placeholder, the progressively stronger hover and focus borders, and the absence of an outer glow. Verify that all four search inputs measure 18rem on desktop.
