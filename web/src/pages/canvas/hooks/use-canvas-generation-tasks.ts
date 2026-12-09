@@ -165,15 +165,16 @@ export function useCanvasGenerationTasks({ projectId, loaded, nodes, nodesRef, c
 
     const run = useCallback(async (input: RunInput) => {
         if (!current() || !workspaceId || input.signal.aborted) throw new DOMException("生成已停止", "AbortError");
+        const cleanReferenceName = (name?: string) => name?.replace(/[\x00-\x1f\x7f"\\/]+/g, " ").replace(/\s+/g, " ").trim() || undefined;
         const references: GenerationTaskReference[] = [];
         for (const image of input.images || []) {
             const stored = image.storageKey ? image : { ...image, ...(await uploadImage(image.dataUrl)) };
-            references.push({ kind: "image", storageKey: stored.storageKey!, name: image.name, mimeType: image.type });
+            references.push({ kind: "image", storageKey: stored.storageKey!, name: cleanReferenceName(image.name), mimeType: image.type });
         }
         for (const [kind, items] of [["video", input.videos || []], ["audio", input.audios || []]] as const) {
             for (const item of items) {
                 const stored = item.storageKey ? item : await uploadMediaFile(item.url, kind);
-                references.push({ kind, storageKey: stored.storageKey!, name: item.name, mimeType: item.type, durationMs: item.durationMs });
+                references.push({ kind, storageKey: stored.storageKey!, name: cleanReferenceName(item.name), mimeType: item.type, durationMs: item.durationMs });
             }
         }
         if (!current() || input.signal.aborted) throw new DOMException("生成已停止", "AbortError");

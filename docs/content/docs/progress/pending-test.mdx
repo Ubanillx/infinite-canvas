@@ -5,6 +5,12 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Image generation multipart filenames, empty-image retries, and worker logs
+
+- On the canvas, run an edit or mask-inpaint generation referencing an image node whose title spans multiple lines (containing `\n` or quotes/slashes) under the Bun runtime. Confirm the multipart request is accepted by OpenAI-compatible providers instead of failing with HTTP 400 on attempt 1.
+- Verify that when a provider returns HTTP 200 without an image (e.g. text-only Gemini output or empty OpenAI `data`), the image submission retries up to 3 attempts and switches to alternate configured channels, while `promptFeedback.blockReason`, Gemini candidate safety `finishReason` (`SAFETY`, `IMAGE_SAFETY`, `PROHIBITED_CONTENT`), and HTTP 400 still fail without retrying.
+- Inspect container stdout/stderr logs during a failed or retried generation task and confirm structured `[generation-task]` warning entries record `taskId`, `channelId`, `providerHost`, `model`, `attempt`, `failureKind`, `status`, and local `reason` without exposing upstream free-text, API keys, prompts, or media bytes.
+
 ## Automatic Codex model catalog sync
 
 - On the host running Magpie, update `~/.codex/magpie-models.json` and confirm `<project>-codex-catalog.path` triggers `--sync-model-catalog` to validate and atomically update `/home/node/.codex/imported-model-catalog.json` inside the app container.

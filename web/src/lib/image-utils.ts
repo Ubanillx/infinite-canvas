@@ -59,5 +59,6 @@ export function dataUrlToFile(image: ReferenceImage) {
     for (let index = 0; index < binary.length; index += 1) {
         bytes[index] = binary.charCodeAt(index);
     }
-    return new File([bytes], image.name || "reference.png", { type: mimeType });
+    const safeName = (image.name || "").replace(/[\x00-\x1f\x7f"\\/]+/g, " ").replace(/\s+/g, " ").trim() || "reference.png";
+    return new File([bytes], safeName, { type: mimeType });
 }

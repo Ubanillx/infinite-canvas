@@ -4,7 +4,7 @@ import { databaseUrl, execute, getPool, queryMany, queryOne, toIso, withTransact
 import { completeMediaIntent, createMediaIntent, failMediaIntent } from "./media-intents";
 import { getMediaObject, mediaObjectKey, putMediaBuffer } from "./object-storage";
 import { GENERATION_IMAGE_LIMIT, GENERATION_MEDIA_LIMIT_BYTES, readGenerationBytes } from "./generation-media";
-import { submitImage, submitVideo, pollVideo, downloadOutput, providerFailureKind, type ProviderFailureKind, type ResolvedGenerationChannel, type OutputDescriptor, type UpstreamVideoTask, type GenerationRequest } from "./generation-provider";
+import { submitImage, submitVideo, pollVideo, downloadOutput, providerFailureKind, ProviderRequestError, type ProviderFailureKind, type ResolvedGenerationChannel, type OutputDescriptor, type UpstreamVideoTask, type GenerationRequest } from "./generation-provider";
 import { submitText, submitAudio } from "./generation-text-audio-provider";
 import type { CreateGenerationTask, GenerationTask, GenerationTaskCanvasTarget, GenerationTaskFilter, GenerationTaskKind, GenerationTaskOutput, GenerationTaskStatus } from "../types/generation-task";
 import { SCRIPT_CONFIRMATION_CHANGED } from "../types/generation-task";
@@ -51,6 +51,25 @@ const messages: Record<string, string> = {
 };
 const activeStatuses = ["queued", "submitting", "running", "archiving"];
 const retryDelays = (options: GenerationTaskOptions) => options.retryDelaysMs?.length ? options.retryDelaysMs : IMAGE_RETRY_DELAYS_MS;
+function sanitizeReferenceName(name: string) {
+    return name.replace(/[\x00-\x1f\x7f"\\/]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function safeProviderHost(baseUrl: string) {
+    try { return new URL(baseUrl).host || undefined; } catch { return undefined; }
+}
+/** Never log upstream free-text messages or full URLs; keep only local error codes and classifications. */
+export function safeGenerationErrorLogFields(error: unknown) {
+    const failure = error as { name?: unknown; code?: unknown; cause?: { code?: unknown } } | undefined;
+    const causeCode = typeof failure?.cause?.code === "string" ? failure.cause.code : typeof failure?.code === "string" ? failure.code : undefined;
+    return {
+        errorName: typeof failure?.name === "string" ? failure.name : typeof error,
+        ...(error instanceof ProviderRequestError ? { status: error.status, reason: error.reason, failureKind: error.failureKind } : {}),
+        ...(causeCode ? { causeCode } : {}),
+    };
+}
+function logGenerationFailure(event: string, details: Record<string, unknown>) {
+    console.warn(`[generation-task] ${event}`, details);
+}
 function waitForRetry(ms: number, signal: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
         const abort = () => { clearTimeout(timer); reject(signal.reason || new Error("生成执行器已停止")); };
@@ -115,7 +134,8 @@ export function normalizeGenerationRequest(value: unknown): CreateGenerationTask
             if (typeof entry[field] !== "number" || !Number.isFinite(entry[field]) || entry[field] < 0) throw new GenerationTaskError("参考媒体元信息无效");
             metadata[field] = entry[field];
         }
-        return { kind: entry.kind as "image" | "video" | "audio", storageKey: entry.storageKey, ...(typeof entry.name === "string" ? { name: entry.name } : {}), ...metadata };
+        const cleanName = typeof entry.name === "string" ? sanitizeReferenceName(entry.name) : "";
+        return { kind: entry.kind as "image" | "video" | "audio", storageKey: entry.storageKey, ...(cleanName ? { name: cleanName } : {}), ...metadata };
     });
     return { requestId: (value.requestId as string).trim(), kind: value.kind as GenerationTaskKind, prompt: (value.prompt as string).trim(), model: (value.model as string).trim(), settings, references, ...(canvasTarget ? { canvasTarget } : {}) };
 }
@@ -438,7 +458,8 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                                 }, controller.signal);
                                 if (!answer) throw new Error("文本供应商未返回内容");
                                 await setSlot(index, { status: "completed", content: answer });
-                            } catch {
+                            } catch (error) {
+                                logGenerationFailure("text submission failed", { taskId: id, workspaceId: row!.workspace_id, slotIndex: index, channelId: channel.id, providerHost: safeProviderHost(channel.baseUrl), model: channel.model, ...safeGenerationErrorLogFields(error) });
                                 if (owned()) await setSlot(index, { status: "uncertain", content });
                             }
                         }));
@@ -450,15 +471,22 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                             let failure: ProviderFailureKind = "uncertain";
                             for (;;) {
                                 attempt += 1;
+                                const targetChannel = channels[(attempt - 1) % channels.length];
                                 await setSlot(index, { status: "submitting", attempts: attempt });
                                 try {
-                                    const outputs = await provider.submitImage(channels[(attempt - 1) % channels.length], { ...request, settings: { ...request.settings, count: 1 } }, controller.signal);
+                                    const outputs = await provider.submitImage(targetChannel, { ...request, settings: { ...request.settings, count: 1 } }, controller.signal);
                                     await setSlot(index, { status: "completed", outputs, attempts: attempt });
                                     return;
                                 } catch (error) {
                                     if (!owned()) throw error;
                                     failure = providerFailureKind(error);
-                                    if (failure !== "retryable" || attempt >= IMAGE_SUBMIT_ATTEMPTS) break;
+                                    const willRetry = failure === "retryable" && attempt < IMAGE_SUBMIT_ATTEMPTS;
+                                    logGenerationFailure(willRetry ? "image attempt failed, retrying" : "image attempt failed", {
+                                        taskId: id, workspaceId: row!.workspace_id, slotIndex: index, attempt, maxAttempts: IMAGE_SUBMIT_ATTEMPTS,
+                                        willRetry, channelId: targetChannel.id, providerHost: safeProviderHost(targetChannel.baseUrl), model: targetChannel.model, apiFormat: targetChannel.apiFormat,
+                                        failureKind: failure, ...safeGenerationErrorLogFields(error),
+                                    });
+                                    if (!willRetry) break;
                                     await waitForRetry(delays[Math.min(attempt - 1, delays.length - 1)], controller.signal);
                                 }
                             }
@@ -496,7 +524,11 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                 // Persist count before querying so a restart does not silently reset the polling window.
                 row = await change(id, { poll_count: row.poll_count + 1 });
                 const result = await provider.pollVideo(channel, row.upstream!, controller.signal);
-                if (result.status === "failed") { await change(id, { status: "failed", error_code: "provider_failed" }); return; }
+                if (result.status === "failed") {
+                    logGenerationFailure("video provider failed", { taskId: id, workspaceId: row.workspace_id, channelId: channel.id, providerHost: safeProviderHost(channel.baseUrl), model: channel.model, errorCode: "provider_failed" });
+                    await change(id, { status: "failed", error_code: "provider_failed" });
+                    return;
+                }
                 if (result.status === "pending") {
                     await change(id, { next_poll_at: new Date(Date.now() + (row.upstream?.provider === "seedance" ? SEEDANCE_POLL_MS : GENERATION_POLL_MS)).toISOString() });
                     return;
@@ -504,11 +536,12 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                 row = await change(id, { status: "archiving", raw_result: [result.output], error_code: null });
             }
             if (row.status === "archiving") await archive(row, channel);
-        } catch {
+        } catch (error) {
             if (!owned()) return;
             const current = await queryOne<GenerationTaskRow>(await getPool(), "SELECT * FROM generation_tasks WHERE id = $1", id);
             if (!current || current.worker_id !== workerId) return;
             const code = current.status === "submitting" ? "submission_uncertain" : current.status === "archiving" ? "archive_failed" : current.status === "running" ? "poll_error" : "configuration_changed";
+            logGenerationFailure("task requires attention", { taskId: id, workspaceId: current.workspace_id, kind: current.kind, phase: current.status, errorCode: code, channelId: current.provider_snapshot.id, providerHost: safeProviderHost(current.provider_snapshot.baseUrl), model: current.provider_snapshot.model, ...safeGenerationErrorLogFields(error) });
             await change(id, { status: "needs_attention", error_code: code });
         }
     }

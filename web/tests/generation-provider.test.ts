@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { downloadOutput, pollVideo, submitImage, submitVideo, type ProviderRequest, type ResolvedGenerationChannel } from "../src/server/generation-provider";
+import { downloadOutput, pollVideo, providerFailureKind, ProviderRequestError, submitImage, submitVideo, type ProviderRequest, type ResolvedGenerationChannel } from "../src/server/generation-provider";
+import { normalizeGenerationRequest, safeGenerationErrorLogFields } from "../src/server/generation-tasks";
 
 const channel: ResolvedGenerationChannel = { id: "channel-1", baseUrl: "https://provider.example/v1", apiKey: "secret", apiFormat: "openai", model: "image-or-video" };
 const imageJob = { kind: "image" as const, prompt: "test", settings: { count: 1 }, references: [] };
@@ -193,5 +194,69 @@ describe("server generation adapter", () => {
             return reply({ id: "video-2" });
         };
         await submitVideo(channel, { ...videoJob, references: [reference, reference] }, undefined, frames);
+    });
+
+    test("multipart image edits sanitize multiline and header-breaking reference filenames", async () => {
+        const reference = { kind: "image" as const, mimeType: "image/jpeg", bytes: jpeg, name: '【文本1】\n图片1\r\n\n"a/b\\c".png' };
+        let rawMultipart = "";
+        const request: ProviderRequest = async (_url, init) => {
+            rawMultipart = init.body!.toString("utf8");
+            const form = await new Response(init.body, { headers: { "content-type": init.headers["content-type"] } }).formData();
+            expect(form.get("model")).toBe(channel.model);
+            const uploaded = form.get("image") as File;
+            expect(uploaded).toBeTruthy();
+            expect(uploaded.name).toBe("【文本1】 图片1 a b c .png");
+            return reply({ data: [{ b64_json: "aW1hZ2U=" }] });
+        };
+        await submitImage(channel, { ...imageJob, references: [reference] }, undefined, request);
+        const disposition = rawMultipart.split("\r\n").find((line) => line.startsWith("Content-Disposition:") && line.includes('name="image"'));
+        expect(disposition).toBe('Content-Disposition: form-data; name="image"; filename="【文本1】 图片1 a b c .png"');
+    });
+
+    test("empty image 200 responses are retryable while blockReason, safety finishReason and HTTP 400 stay definitive", async () => {
+        const gemini = { ...channel, apiFormat: "gemini" as const };
+        await expect(
+            submitImage(channel, imageJob, undefined, async () => reply({ data: [] })).catch((error) => providerFailureKind(error)),
+        ).resolves.toBe("retryable");
+        await expect(
+            submitImage(channel, imageJob, undefined, async () => reply({ data: [{}] })).catch((error) => providerFailureKind(error)),
+        ).resolves.toBe("retryable");
+        await expect(
+            submitImage(gemini, imageJob, undefined, async () => reply({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "only text" }] } }] })).catch((error) => providerFailureKind(error)),
+        ).resolves.toBe("retryable");
+        await expect(
+            submitImage(gemini, imageJob, undefined, async () => reply({ promptFeedback: { blockReason: "SAFETY" } })).catch((error) => providerFailureKind(error)),
+        ).resolves.toBe("definitive");
+        for (const finishReason of ["SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT"]) {
+            await expect(
+                submitImage(gemini, imageJob, undefined, async () => reply({ candidates: [{ finishReason, content: { parts: [] } }] })).catch((error) => providerFailureKind(error)),
+            ).resolves.toBe("definitive");
+        }
+        await expect(
+            submitImage(channel, imageJob, undefined, async () => ({ status: 400, headers: { "content-type": "application/json" }, bytes: Buffer.from('{"error":{"message":"bad request"}}') })).catch((error) => providerFailureKind(error)),
+        ).resolves.toBe("definitive");
+    });
+
+    test("mixed OpenAI image payloads preserve valid outputs without retrying", async () => {
+        const outputs = await submitImage(channel, imageJob, undefined, async () => reply({ data: [{ b64_json: "aW1hZ2U=" }, {}, { url: "http://insecure.example/a.png" }] }));
+        expect(outputs).toEqual([{ kind: "inline", dataUrl: "data:image/png;base64,aW1hZ2U=" }]);
+    });
+
+    test("reference name normalization and safe generation error log fields omit sensitive upstream text", () => {
+        const normalized = normalizeGenerationRequest({
+            requestId: "req-1",
+            kind: "image",
+            prompt: "edit",
+            model: "channel-1::model",
+            settings: { count: 1 },
+            references: [{ kind: "image", storageKey: "image:ref_1", name: '【文本1】\n"a/b".png' }],
+        });
+        expect(normalized.references[0]?.name).toBe("【文本1】 a b .png");
+        const leaked = new ProviderRequestError("Bearer sk-secret-123 prompt=topsecret data:image/png;base64,AAAA", 502, "retryable", "http_error");
+        const fields = safeGenerationErrorLogFields(leaked);
+        expect(fields).toEqual({ errorName: "ProviderRequestError", status: 502, reason: "http_error", failureKind: "retryable" });
+        expect(JSON.stringify(fields)).not.toContain("sk-secret-123");
+        expect(JSON.stringify(fields)).not.toContain("topsecret");
+        expect(JSON.stringify(fields)).not.toContain("data:image/png");
     });
 });

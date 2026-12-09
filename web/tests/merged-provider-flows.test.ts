@@ -8,6 +8,7 @@ const { createVideoGenerationTask, pollVideoGenerationTask } = await import("../
 const { requestGeneration, requestEdit } = await import("../src/services/api/image");
 const { requestAudioGeneration } = await import("../src/services/api/audio");
 const { getPluginTemplates, runModelPlugin } = await import("../src/services/api/model-plugin");
+const { dataUrlToFile } = await import("../src/lib/image-utils");
 
 const originalPost = axios.post;
 const originalGet = axios.get;
@@ -121,18 +122,64 @@ test("image editing accepts URL results and keeps base64 support", async () => {
     }
 });
 
-test("invalid image responses report missing images or the provider error", async () => {
+test("invalid image responses retry empty payloads, fail over across channels, and keep definitive rejections single-shot", async () => {
     const options = { retryDelaysMs: [0, 0] };
     for (const payload of [null, { data: {} }]) {
         calls.length = 0;
         response = payload;
         await expect(requestGeneration(configured("openai", "image"), "prompt", options)).rejects.toThrow(/接口.*(没有返回图片|未知格式)/);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(3);
     }
     calls.length = 0;
     response = { error: { message: "provider failed" } };
     await expect(requestGeneration(configured("openai", "image"), "prompt", options)).rejects.toThrow("provider failed");
     expect(calls).toHaveLength(3);
+
+    calls.length = 0;
+    response = { candidates: [{ finishReason: "STOP", content: { parts: [{ text: "only text" }] } }] };
+    await expect(requestGeneration(configured("gemini", "image"), "prompt", options)).rejects.toThrow();
+    expect(calls).toHaveLength(3);
+
+    for (const payload of [
+        { promptFeedback: { blockReason: "SAFETY" } },
+        { candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] },
+        { candidates: [{ finishReason: "IMAGE_SAFETY", content: { parts: [] } }] },
+        { candidates: [{ finishReason: "PROHIBITED_CONTENT", content: { parts: [] } }] },
+    ]) {
+        calls.length = 0;
+        response = payload;
+        await expect(requestGeneration(configured("gemini", "image"), "prompt", options)).rejects.toThrow();
+        expect(calls).toHaveLength(1);
+    }
+
+    const dual = {
+        ...configured("openai", "image"),
+        model: "primary::model",
+        imageModel: "primary::model",
+        channels: [
+            { id: "primary", name: "Primary", baseUrl: "https://primary.example", apiKey: "", hasApiKey: true, apiFormat: "openai" as const, models: [{ name: "model", capability: "image" as const }] },
+            { id: "backup", name: "Backup", baseUrl: "https://backup.example", apiKey: "", hasApiKey: true, apiFormat: "openai" as const, models: [{ name: "model", capability: "image" as const }] },
+        ],
+    };
+    calls.length = 0;
+    axios.post = (async (url: string, data: unknown, opts: unknown) => {
+        calls.push({ method: "post", url, data, options: opts });
+        return calls.length === 1 ? { data: { data: [] } } : { data: { data: [{ b64_json: "aA==" }] } };
+    }) as typeof axios.post;
+    const recovered = await requestGeneration(dual, "prompt", options);
+    expect(recovered.map((image) => image.dataUrl)).toEqual(["data:image/png;base64,aA=="]);
+    expect(calls.map((call) => call.url)).toEqual(["/api/ai/primary/images/generations", "/api/ai/backup/images/generations"]);
+
+    calls.length = 0;
+    axios.post = (async (url: string, data: unknown, opts: unknown) => {
+        calls.push({ method: "post", url, data, options: opts });
+        throw Object.assign(new Error("bad request"), { isAxiosError: true, response: { status: 400, data: { error: { message: "bad request" } } } });
+    }) as typeof axios.post;
+    await expect(requestGeneration(dual, "prompt", options)).rejects.toThrow("bad request");
+    expect(calls).toHaveLength(1);
+
+    const file = dataUrlToFile({ id: "1", name: '【文本1】\n"a/b".png', type: "image/png", dataUrl: "data:image/png;base64,aA==" });
+    expect(file.name).toBe("【文本1】 a b .png");
 });
 
 test("image provider failures retry on the same model in another channel", async () => {

@@ -242,7 +242,7 @@ function parseImagePayload(payload: ImageApiResponse) {
         const rawKeys = Object.keys(record || {}).filter((k) => k !== "code" && k !== "msg" && k !== "error");
         throw markImageError(rawKeys.length > 0
             ? apiText("unknownImageResponse", { fields: rawKeys.join(", ") })
-            : apiText("noImageReturned"), "definitive");
+            : apiText("noImageReturned"));
     }
 
     return images;
@@ -705,6 +705,17 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
     return parseGeminiImagePayload(response.data);
 }
 
+const GEMINI_DEFINITIVE_FINISH_REASONS = new Set([
+    "SAFETY",
+    "IMAGE_SAFETY",
+    "PROHIBITED_CONTENT",
+    "IMAGE_PROHIBITED_CONTENT",
+    "RECITATION",
+    "IMAGE_RECITATION",
+    "BLOCKLIST",
+    "SPII",
+]);
+
 function parseGeminiImagePayload(payload: GeminiPayload) {
     if (payload.error?.message) throw markImageError(payload.error.message);
     if (payload.promptFeedback?.blockReason) throw markImageError(apiText("geminiRejected", { reason: payload.promptFeedback.blockReason }), "definitive");
@@ -718,7 +729,13 @@ function parseGeminiImagePayload(payload: GeminiPayload) {
             })
             .filter((value): value is string => Boolean(value))
             .map((dataUrl) => ({ id: nanoid(), dataUrl })) || [];
-    if (!images.length) throw markImageError(apiText("geminiNoImage"), "definitive");
+    if (!images.length) {
+        const blockedFinish = payload.candidates
+            ?.map((candidate) => (typeof (candidate as { finishReason?: unknown }).finishReason === "string" ? (candidate as { finishReason: string }).finishReason.trim().toUpperCase() : ""))
+            .find((reason) => reason && GEMINI_DEFINITIVE_FINISH_REASONS.has(reason));
+        if (blockedFinish) throw markImageError(apiText("geminiRejected", { reason: blockedFinish }), "definitive");
+        throw markImageError(apiText("geminiNoImage"));
+    }
     return images;
 }
 

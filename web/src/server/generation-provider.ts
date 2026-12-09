@@ -39,11 +39,29 @@ export type UpstreamVideoTask = { id: string; provider: "openai" | "gemini" | "s
 export type VideoPollResult = { status: "pending" } | { status: "failed"; error: string } | { status: "completed"; output: OutputDescriptor };
 export type ProviderRequest = (url: URL, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: Buffer; signal?: AbortSignal }) => Promise<{ status: number; headers: Record<string, string>; bytes: Buffer }>;
 export type ProviderFailureKind = "retryable" | "definitive" | "uncertain";
+export type ProviderFailureReason = "http_error" | "provider_error_body" | "blocked" | "no_image";
 export class ProviderRequestError extends Error {
-    constructor(message: string, readonly status: number, readonly failureKind: ProviderFailureKind) {
+    constructor(message: string, readonly status: number, readonly failureKind: ProviderFailureKind, readonly reason: ProviderFailureReason = "http_error") {
         super(message);
         this.name = "ProviderRequestError";
     }
+}
+const GEMINI_DEFINITIVE_FINISH_REASONS = new Set([
+    "SAFETY",
+    "IMAGE_SAFETY",
+    "PROHIBITED_CONTENT",
+    "IMAGE_PROHIBITED_CONTENT",
+    "RECITATION",
+    "IMAGE_RECITATION",
+    "BLOCKLIST",
+    "SPII",
+]);
+function geminiBlockedFinishReason(payload: { candidates?: Array<{ finishReason?: unknown }> }) {
+    for (const candidate of payload.candidates || []) {
+        const reason = typeof candidate?.finishReason === "string" ? candidate.finishReason.trim().toUpperCase() : "";
+        if (reason && GEMINI_DEFINITIVE_FINISH_REASONS.has(reason)) return reason;
+    }
+    return undefined;
 }
 function failureKindForStatus(status: number): ProviderFailureKind {
     return [401, 403, 404, 408, 409, 425, 429].includes(status) || status >= 500 ? "retryable" : "definitive";
@@ -102,8 +120,8 @@ async function call(channel: GenerationChannel, path: string, method: "GET" | "P
 function dataUrl(reference: GenerationReference) { return `data:${reference.mimeType};base64,${reference.bytes.toString("base64")}`; }
 function json(response: { bytes: Buffer }): any { return JSON.parse(response.bytes.toString("utf8")); }
 function unwrap(payload: any) {
-    if (payload?.code !== undefined && payload.code !== 0 && payload.code !== "0") throw new ProviderRequestError(payload.msg || payload.error?.message || "供应商返回错误", 200, "retryable");
-    if (payload?.error?.message) throw new ProviderRequestError(payload.error.message, 200, "retryable");
+    if (payload?.code !== undefined && payload.code !== 0 && payload.code !== "0") throw new ProviderRequestError(payload.msg || payload.error?.message || "供应商返回错误", 200, "retryable", "provider_error_body");
+    if (payload?.error?.message) throw new ProviderRequestError(payload.error.message, 200, "retryable", "provider_error_body");
     return payload?.data && !Array.isArray(payload.data) ? payload.data : payload;
 }
 
@@ -126,12 +144,18 @@ async function remoteBytes(url: string, signal?: AbortSignal): Promise<Generatio
     return { bytes, mimeType: mimeType || "application/octet-stream" };
 }
 
-function imageOutput(value: unknown): OutputDescriptor {
+function multipartFilename(name: string | undefined, fallback: string) {
+    // Bun's FormData writes filename verbatim into Content-Disposition; strip header-breaking chars.
+    const clean = (name || "").replace(/[\x00-\x1f\x7f"\\/]+/g, " ").replace(/\s+/g, " ").trim();
+    return clean || fallback;
+}
+
+function imageOutput(value: unknown): OutputDescriptor | null {
     const item = typeof value === "string" ? { url: value } : value as { b64_json?: string; url?: string };
     if (item?.b64_json) return { kind: "inline", dataUrl: `data:image/png;base64,${item.b64_json}` };
     if (item?.url?.startsWith("data:image/")) return { kind: "inline", dataUrl: item.url };
     if (item?.url?.startsWith("https://")) return { kind: "remote", url: item.url };
-    throw new ProviderRequestError("供应商未返回可保存的图片", 200, "definitive");
+    return null;
 }
 
 export async function downloadOutput(channel: ResolvedGenerationChannel, output: OutputDescriptor, signal?: AbortSignal, request: ProviderRequest = requestGenerationProvider): Promise<GenerationMedia> {
@@ -230,11 +254,15 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
             contents: [{ role: "user", parts }], ...(input.systemPrompt?.trim() ? { systemInstruction: { parts: [{ text: input.systemPrompt.trim() }] } } : {}), generationConfig: { responseModalities: ["TEXT", "IMAGE"], ...geminiImageConfig(input.size) },
         }, request, imageSignal);
         const payload = json(response);
-        if (payload.promptFeedback?.blockReason) throw new ProviderRequestError(payload.promptFeedback.blockReason, 200, "definitive");
-        if (payload.error?.message) throw new ProviderRequestError(payload.error.message, 200, "retryable");
+        if (payload.promptFeedback?.blockReason) throw new ProviderRequestError(payload.promptFeedback.blockReason, 200, "definitive", "blocked");
+        if (payload.error?.message) throw new ProviderRequestError(payload.error.message, 200, "retryable", "provider_error_body");
         const items = payload.candidates?.flatMap((candidate: any) => candidate.content?.parts || []) || [];
         const media = items.map((part: any) => part.inlineData || part.inline_data).filter(Boolean);
-        if (!media.length) throw new ProviderRequestError("供应商未返回图片", 200, "definitive");
+        if (!media.length) {
+            const blockedFinish = geminiBlockedFinishReason(payload);
+            if (blockedFinish) throw new ProviderRequestError(blockedFinish, 200, "definitive", "blocked");
+            throw new ProviderRequestError("供应商未返回图片", 200, "retryable", "no_image");
+        }
         return media.map((item: any) => {
             const mimeType = (item.mimeType || item.mime_type || "image/png").split(";")[0].trim();
             return { kind: "inline", dataUrl: `data:${mimeType};base64,${item.data}` };
@@ -244,7 +272,7 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
     if (images.length && channel.apiFormat !== "ark") {
         const form = new FormData();
         for (const [key, value] of Object.entries(common)) form.set(key, String(value));
-        images.forEach((image) => form.append(images.length > 1 ? "image[]" : "image", new Blob([new Uint8Array(image.bytes)], { type: image.mimeType }), image.name || "reference.png"));
+        images.forEach((image) => form.append(images.length > 1 ? "image[]" : "image", new Blob([new Uint8Array(image.bytes)], { type: image.mimeType }), multipartFilename(image.name, "reference.png")));
         response = await call(channel, "images/edits", "POST", form, request, imageSignal);
     } else {
         response = await call(channel, "images/generations", "POST", { ...common, ...(images.length ? { image: images.map(dataUrl) } : {}) }, request, imageSignal);
@@ -252,8 +280,9 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
     const payload = unwrap(json(response));
     const list = payload.data || payload.images || payload.results || payload.url || payload;
     const items = Array.isArray(list) ? list : [list];
-    if (!items.length) throw new ProviderRequestError("供应商未返回图片", 200, "definitive");
-    return items.map(imageOutput);
+    const outputs = items.map(imageOutput).filter((item): item is OutputDescriptor => Boolean(item));
+    if (!outputs.length) throw new ProviderRequestError("供应商未返回可保存的图片", 200, "retryable", "no_image");
+    return outputs;
 }
 
 function videoRatio(input: GenerationInput) { const ratio = inferVideoRatio(input.size || "16:9"); return ratio === "auto" ? "16:9" : ratio; }
@@ -309,8 +338,8 @@ export async function submitVideo(resolved: ResolvedGenerationChannel, job: Gene
                 form.append("images", file, `ref_${index + 1}.png`);
             }
         });
-        videos.forEach((video) => form.append("video[]", new Blob([new Uint8Array(video.bytes)], { type: video.mimeType }), video.name || "reference.mp4"));
-        audios.forEach((audio) => form.append("audio[]", new Blob([new Uint8Array(audio.bytes)], { type: audio.mimeType }), audio.name || "reference.mp3"));
+        videos.forEach((video) => form.append("video[]", new Blob([new Uint8Array(video.bytes)], { type: video.mimeType }), multipartFilename(video.name, "reference.mp4")));
+        audios.forEach((audio) => form.append("audio[]", new Blob([new Uint8Array(audio.bytes)], { type: audio.mimeType }), multipartFilename(audio.name, "reference.mp3")));
         response = await call(channel, "videos", "POST", form, request, signal);
     } else {
         const media = (list: GenerationReference[]) => list.map(dataUrl);
