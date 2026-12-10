@@ -11,6 +11,7 @@ import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
 import { imageSizePresets, inferMediaScale } from "@/lib/media-size";
+import { atlasImageRequest, atlasInputError, atlasModelName, atlasParams, atlasTransparentError } from "@/lib/atlas-image";
 import type { ReferenceImage } from "@/types/image";
 
 export type AiTextMessage = {
@@ -705,87 +706,28 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
     return parseGeminiImagePayload(response.data);
 }
 
-const ATLAS_SEEDREAM_SIZES = ["2048*2048", "2368*1776", "1776*2368", "2816*1584", "1584*2816", "2496*1664", "1664*2496", "3136*1344", "1024*1024", "1536*1536", "1776*1328", "1328*1776", "2048*1152", "1152*2048"];
-
-const ATLAS_RATIOS: Record<string, { ratios: string[]; resolutions: string[]; maxImages: number; base64: boolean }> = {
-    "google/nano-banana-": { ratios: ["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"], resolutions: ["1k", "2k", "4k"], maxImages: 10, base64: true },
-    "xai/grok-imagine-image-": { ratios: ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "9:20", "20:9"], resolutions: ["1k", "2k"], maxImages: 0, base64: true },
-};
-
-const ATLAS_PIXEL_MODELS: Array<{ prefix: string; format: string; max: number; maxImages: number; sizes?: string[]; base64: boolean }> = [
-    { prefix: "bytedance/seedream-", format: "*", max: 4096, maxImages: 10, sizes: ATLAS_SEEDREAM_SIZES, base64: true },
-    { prefix: "black-forest-labs/flux-", format: "*", max: 2048, maxImages: 8, base64: true },
-    { prefix: "qwen-image-", format: "*", max: 2048, maxImages: 0, base64: false },
-    { prefix: "openai/gpt-image-", format: "x", max: 4096, maxImages: 16, base64: false },
-];
-
-const ATLAS_GPT_QUALITY = ["auto", "low", "medium", "high", "xhigh", "max"];
-
-/** 按目标尺寸选最接近比例的取值；比例相同时比较总像素，避免静默升到更贵的档位。 */
-function atlasClosest(value: string, options: string[], separator: string) {
-    const [width, height] = value.split("x").map(Number);
-    const distance = (option: string) => {
-        const [candidateWidth, candidateHeight] = option.split(separator).map(Number);
-        return Math.abs(candidateWidth / candidateHeight - width / height);
-    };
-    return options.reduce((best, option) => {
-        const difference = distance(option) - distance(best);
-        if (Math.abs(difference) > 1e-9) return difference < 0 ? option : best;
-        if (separator === ":") return best;
-        const pixels = (item: string) => item.split(separator).map(Number).reduce((a, b) => a * b, 1);
-        return Math.abs(pixels(option) - width * height) < Math.abs(pixels(best) - width * height) ? option : best;
-    });
-}
-
-function atlasPixelSize(size: string, separator: string, max: number) {
-    const [width, height] = size.split("x").map(Number);
-    const scale = Math.min(1, max / Math.max(width, height));
-    const round = (value: number) => Math.max(256, Math.round((value * scale) / 8) * 8);
-    return `${round(width)}${separator}${round(height)}`;
-}
-
-function atlasData<T>(payload: { code?: number | string; data?: T; error?: unknown; msg?: string; message?: string }) {
+function atlasData<T>(payload: { code?: number | string; data?: T; error?: unknown; msg?: string; message?: string }, failureKind: ImageFailureKind = "retryable") {
     if (payload.code !== undefined && !["0", "200"].includes(String(payload.code))) {
-        throw markImageError(payload.message || payload.msg || apiText("requestFailed"));
+        throw markImageError(payload.message || payload.msg || apiText("requestFailed"), failureKind);
     }
-    if (payload.error) throw markImageError(readApiErrorMessage(payload.error) || apiText("requestFailed"));
+    if (payload.error) throw markImageError(readApiErrorMessage(payload.error) || apiText("requestFailed"), failureKind);
     return payload.data;
 }
 
-/** AtlasCloud 各模型参数由模型 schema 决定，只对已核对过的模型家族发送可选字段。 */
+/** 把参考图的 data URL 解成原始字节，供需要检查文件头（如 PNG 是否带透明通道）的校验使用。 */
+function dataUrlBytes(dataUrl: string): Uint8Array {
+    const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
+    const binary = atob(encoded);
+    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+/** 请求体构造与校验都在共享模块里完成，与服务端发出完全相同的参数。 */
 function atlasImageBody(config: AiConfig, prompt: string, dataUrls: string[]) {
-    const model = config.model;
-    const modelType = model.endsWith("/text-to-image") ? "text-to-image" : model.endsWith("/edit") ? "edit" : model.endsWith("/reference-to-image") ? "reference-to-image" : "";
-    if (!modelType) throw markImageError("AtlasCloud 该模型的生成类型尚未适配", "definitive");
-    const ratioFamily = Object.entries(ATLAS_RATIOS).find(([prefix]) => model.startsWith(prefix));
-    const pixelFamily = ATLAS_PIXEL_MODELS.find((entry) => model.startsWith(entry.prefix));
-    if (!ratioFamily && !pixelFamily) throw markImageError("该 AtlasCloud 图像模型的参数尚未适配", "definitive");
-    const maxImages = ratioFamily ? ratioFamily[1].maxImages : pixelFamily!.maxImages;
-    if (modelType === "text-to-image" && dataUrls.length) throw markImageError("该 AtlasCloud 文生图模型不接受参考图", "definitive");
-    if (dataUrls.length && !maxImages) throw markImageError("该 AtlasCloud 模型不支持参考图", "definitive");
-    if (dataUrls.length > maxImages) throw markImageError(`该 AtlasCloud 模型最多支持 ${maxImages} 张参考图`, "definitive");
-    if (modelType === "edit" && !dataUrls.length) throw markImageError("该 AtlasCloud 图生图模型需要参考图", "definitive");
-    const base64 = ratioFamily ? ratioFamily[1].base64 : pixelFamily!.base64;
-    const common = { model, prompt, ...(base64 ? { enable_base64_output: true } : {}), ...(dataUrls.length ? { images: dataUrls } : {}) };
-    const target = resolveRequestSize(config.size);
-    if (ratioFamily) {
-        const ratio = target ? atlasClosest(target, ratioFamily[1].ratios, ":") : undefined;
-        const longSide = target ? Math.max(...target.split("x").map(Number)) : 0;
-        const resolution = !target ? undefined : longSide >= 3000 ? ratioFamily[1].resolutions[ratioFamily[1].resolutions.length - 1] : longSide >= 1600 ? "2k" : "1k";
-        return { ...common, output_format: "png", ...(ratio ? { aspect_ratio: ratio } : {}), ...(resolution ? { resolution } : {}) };
-    }
-    const family = pixelFamily!;
-    const pixel = target ? atlasPixelSize(target, family.format, family.max) : undefined;
-    const size = family.sizes ? (target ? atlasClosest(target, family.sizes, "*") : undefined) : pixel;
-    if (family.prefix === "bytedance/seedream-") {
-        const transparent = normalizeBackground(config.background) === "transparent" && dataUrls.length === 1;
-        return { ...common, output_format: "png", ...(size ? { size } : {}), ...(transparent ? { background: "transparent" } : {}) };
-    }
-    const quality = normalizeQuality(config.quality);
-    const gptQuality = quality && ATLAS_GPT_QUALITY.includes(quality) ? quality : undefined;
-    const background = normalizeBackground(config.background);
-    const gptBackground = background && ["opaque", "transparent"].includes(background) ? background : undefined;
-    return { ...common, output_format: "png", ...(size ? { size } : {}), ...(gptQuality ? { quality: gptQuality } : {}), ...(gptBackground ? { background: gptBackground } : {}) };
+    const model = atlasModelName(config.model, dataUrls.length);
+    const params = atlasParams(model);
+    const error = atlasInputError(model, params, dataUrls.length) ?? (config.background?.trim().toLowerCase() === "transparent" ? atlasTransparentError(params, dataUrls.map(dataUrlBytes)) : undefined);
+    if (error) throw markImageError(error, "definitive");
+    return atlasImageRequest(model, prompt, dataUrls, resolveRequestSize(config.size), normalizeQuality(config.quality), config.background?.trim().toLowerCase() || undefined);
 }
 
 /** 兼容 AtlasCloud 的 data URL、裸 base64 与公网地址三种返回；裸 base64 交给下游按真实字节嗅探类型。 */
@@ -801,13 +743,25 @@ async function requestAtlasImageOnce(config: AiConfig, prompt: string, dataUrls:
     const timeoutSignal = AbortSignal.timeout(180_000);
     const signal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
     const body = atlasImageBody(config, prompt, dataUrls);
+    let accepted = false;
     try {
-        const submitted = await axios.post<{ code?: number | string; data?: { id?: string }; error?: unknown; msg?: string; message?: string }>(
-            buildAiRequestUrl(config, "/model/generateImage"), body,
-            { headers: aiHeaders(config, "application/json"), signal },
-        );
-        const task = atlasData(submitted.data);
-        if (!task || typeof task.id !== "string" || !task.id) throw markImageError("AtlasCloud 未返回预测任务 ID");
+        let task: { id?: string } | undefined;
+        // POST 本身也放在这段保护内：请求一旦发出，除上游明确拒绝外的任何结果都标为 uncertain，避免外层重试导致二次扣费。
+        try {
+            const submitted = await axios.post<{ code?: number | string; data?: { id?: string }; error?: unknown; msg?: string; message?: string }>(
+                buildAiRequestUrl(config, "/model/generateImage"), body,
+                { headers: aiHeaders(config, "application/json"), signal },
+            );
+            task = atlasData(submitted.data, "definitive");
+        } catch (error) {
+            // 鉴权与路由类错误（401/403/404）说明请求未被受理，保留可重试以便切换渠道；其余发送后的失败上游可能已建单，标为 uncertain。
+            if (axios.isAxiosError(error) && error.response && [401, 403, 404].includes(error.response.status)) throw error;
+            if (imageFailureKind(error) === "definitive") throw error;
+            throw markImageError(error instanceof Error ? error.message : String(error), "uncertain");
+        }
+        if (!task || typeof task.id !== "string" || !task.id) throw markImageError("AtlasCloud 未返回预测任务 ID", "uncertain");
+        // 任务一旦受理就已计费，后续任何失败都不能按可重试处理，否则外层会重新提交并重复扣费。
+        accepted = true;
 
         for (;;) {
             signal.throwIfAborted();
@@ -827,8 +781,11 @@ async function requestAtlasImageOnce(config: AiConfig, prompt: string, dataUrls:
             await delay(2000, signal);
         }
     } catch (error) {
-        if (options?.signal?.aborted) throw markImageError("AtlasCloud 图片任务已取消");
-        if (timeoutSignal.aborted) throw markImageError("AtlasCloud 图片生成超过 180 秒");
+        // 已拿到任务 ID：一律 uncertain。尚未拿到时按错误既有分类处理——提交阶段的超时与传输失败已被上面标为 uncertain，这里不能改回可重试；
+        // 只有请求确实没发出去（本地校验失败）才会是未标记的普通错误，它默认归为 uncertain，同样不会被外层重试。
+        if (options?.signal?.aborted || timeoutSignal.aborted) throw markImageError(timeoutSignal.aborted && !options?.signal?.aborted ? "AtlasCloud 图片生成超过 180 秒" : "AtlasCloud 图片任务已取消", accepted ? "uncertain" : imageFailureKind(error));
+        // 已受理的任务不能再重试：重试等于重新提交并二次扣费。
+        if (accepted && imageFailureKind(error) === "retryable") throw markImageError(error instanceof Error ? error.message : String(error), "uncertain");
         throw error;
     }
 }

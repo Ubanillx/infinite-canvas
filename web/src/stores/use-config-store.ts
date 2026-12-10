@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
+import { atlasModelLabel } from "@/lib/atlas-image";
 
 export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom" | "atlas";
 export type TextToolProtocol = "responses" | "chat-completions" | "anthropic";
@@ -378,7 +379,9 @@ export function modelOptionLabel(config: AiConfig, value: string) {
     const decoded = decodeChannelModel(value);
     if (!decoded) return value;
     const channel = config.channels.find((item) => item.id === decoded.channelId);
-    return channel ? `${decoded.model}（${channel.name}）` : decoded.model;
+    if (!channel) return decoded.model;
+    const name = channel.apiFormat === "atlas" ? atlasModelLabel(decoded.model) : decoded.model;
+    return `${name}（${channel.name}）`;
 }
 
 export function modelOptionsFromChannels(channels: ModelChannel[]) {
