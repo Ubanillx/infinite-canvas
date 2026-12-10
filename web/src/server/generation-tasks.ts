@@ -6,6 +6,7 @@ import { getMediaObject, mediaObjectKey, putMediaBuffer } from "./object-storage
 import { GENERATION_IMAGE_LIMIT, GENERATION_MEDIA_LIMIT_BYTES, readGenerationBytes } from "./generation-media";
 import { submitImage, submitVideo, pollVideo, downloadOutput, providerFailureKind, ProviderRequestError, type ProviderFailureKind, type ResolvedGenerationChannel, type OutputDescriptor, type UpstreamVideoTask, type GenerationRequest } from "./generation-provider";
 import { submitText, submitAudio } from "./generation-text-audio-provider";
+import { atlasInputError, atlasModelName, atlasParams } from "../lib/atlas-image";
 import type { CreateGenerationTask, GenerationTask, GenerationTaskCanvasTarget, GenerationTaskFilter, GenerationTaskKind, GenerationTaskOutput, GenerationTaskStatus } from "../types/generation-task";
 import { SCRIPT_CONFIRMATION_CHANGED } from "../types/generation-task";
 
@@ -200,6 +201,13 @@ export async function createGenerationTask(context: Context, body: unknown, opti
         if (!channel) throw new GenerationTaskError("生成渠道未配置或模型能力不匹配", 422);
         if (channel.script) throw new GenerationTaskError("脚本模型使用浏览器执行，不支持服务端持久生成");
         if (channel.apiFormat === "atlas" && input.kind !== "image") throw new GenerationTaskError("AtlasCloud 当前仅支持图片生成");
+        // AtlasCloud 的输入校验必须在建单之前完成：执行器里再校验会让用户先看到“生成中”再失败，且已经产生一条任务记录。
+        if (channel.apiFormat === "atlas") {
+            const model = atlasModelName(channel.model, input.references.length);
+            const params = atlasParams(model);
+            const error = atlasInputError(model, params, input.references.length);
+            if (error) throw new GenerationTaskError(error, 422);
+        }
         if (input.kind === "audio" && channel.apiFormat === "gemini") throw new GenerationTaskError("Gemini 音频生成暂不支持，请使用现有脚本模型");
         const snapshot: ProviderSnapshot = { id: channel.id, baseUrl: channel.baseUrl, apiFormat: channel.apiFormat, model: channel.model,
             ...(input.kind === "text" ? { textProtocol: channel.textProtocol, textMaxTokens: channel.textMaxTokens } : {}) };
