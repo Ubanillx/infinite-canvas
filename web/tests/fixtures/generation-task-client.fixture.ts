@@ -172,3 +172,31 @@ test("text and audio receipts must match the original kind before acceptance", a
         expect(await submitGenerationTask(workspace.id, { ...input, kind })).toMatchObject({ kind });
     }
 });
+
+test("a stale intent with no committed task releases the changed submission", async () => {
+    globalThis.fetch = async (_url, init) => {
+        if (init?.method === "POST") throw new TypeError("lost response");
+        return Response.json({ items: [] });
+    };
+    await expect(submitWorkbenchGenerationTask(workspace.id, input)).rejects.toThrow("lost response");
+    expect(pending.size).toBe(1);
+    globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init?.method || "GET", workspaceId: new Headers(init?.headers).get("x-infinite-canvas-workspace") });
+        return init?.method === "POST" ? Response.json({ task: { ...task, requestId: "second-request", prompt: "changed" } }) : Response.json({ items: [] });
+    };
+    expect(await submitWorkbenchGenerationTask(workspace.id, { ...input, requestId: "second-request", prompt: "changed" })).toMatchObject({ requestId: "second-request" });
+    expect(requests.filter((request) => request.method === "GET").length).toBe(1);
+    expect(requests.filter((request) => request.method === "POST").length).toBe(1);
+    expect(pending.size).toBe(0);
+});
+
+test("a committed task still blocks a changed submission", async () => {
+    pending.set(`${workspace.id}:${input.kind}`, input);
+    globalThis.fetch = async (_url, init) => {
+        requests.push({ method: init?.method || "GET", workspaceId: new Headers(init?.headers).get("x-infinite-canvas-workspace") });
+        return init?.method === "POST" ? Response.json({ task }) : Response.json({ items: [task] });
+    };
+    await expect(submitWorkbenchGenerationTask(workspace.id, { ...input, requestId: "second-request", prompt: "changed" })).rejects.toThrow("上次提交未确认");
+    expect(requests.some((request) => request.method === "POST")).toBe(false);
+    expect(pending.size).toBe(1);
+});

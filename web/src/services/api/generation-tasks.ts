@@ -50,9 +50,18 @@ export async function submitGenerationTask(workspaceId: string, input: CreateGen
 
 export async function submitWorkbenchGenerationTask(workspaceId: string, input: CreateGenerationTask): Promise<GenerationTask> {
     const key = pendingKey(workspaceId, input.kind);
-    const pending = await pendingSubmissions.getItem<CreateGenerationTask>(key);
+    let pending = await pendingSubmissions.getItem<CreateGenerationTask>(key);
     if (pending && JSON.stringify({ ...pending, requestId: "" }) !== JSON.stringify({ ...input, requestId: "" })) {
-        throw new Error("上次提交未确认，请先核对原任务；参数已变化，未再次提交");
+        // 上一次提交结果不明且参数已变化：先向服务端对账，确认没有该任务才允许用新参数提交。
+        let cleared = false;
+        try {
+            if (!(await getGenerationTaskByRequestId(workspaceId, pending.requestId))) {
+                await clearPendingRequest(key, pending.requestId);
+                cleared = true;
+            }
+        } catch { /* 对账失败时保留拦截，避免重复扣费 */ }
+        if (!cleared) throw new Error("上次提交未确认，请先核对原任务；参数已变化，未再次提交");
+        pending = null;
     }
     const request = pending || input;
     if (!pending) await pendingSubmissions.setItem(key, request);
