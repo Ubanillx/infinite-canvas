@@ -524,14 +524,20 @@ function generationTaskAccess(): Plugin {
 
 function canvasAgentGateway(): Plugin {
     const middleware = async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        delete req.headers["x-infinite-canvas-user"];
         const url = new URL(req.url || "/", "http://localhost");
         if (!url.pathname.startsWith(`${canvasAgentProxyPath}/`)) return next();
         try {
-            if (url.pathname !== `${canvasAgentProxyPath}/health`) {
+            if (url.pathname === `${canvasAgentProxyPath}/health`) {
+                delete req.headers["x-infinite-canvas-workspace"];
+                url.searchParams.delete("workspaceId");
+                req.url = `${url.pathname}${url.search}`;
+            } else {
                 const workspace = await workspaceContext(req, url);
                 if (!workspace) return sendJson(res, 403, { error: "工作区不存在或无权访问" });
                 if (req.method !== "GET" && !canWriteWorkspace(workspace)) return sendJson(res, 403, { error: "当前工作区为只读权限" });
                 req.headers["x-infinite-canvas-workspace"] = workspace.id;
+                req.headers["x-infinite-canvas-user"] = workspace.userId;
                 url.searchParams.set("workspaceId", workspace.id);
                 req.url = `${url.pathname}${url.search}`;
             }

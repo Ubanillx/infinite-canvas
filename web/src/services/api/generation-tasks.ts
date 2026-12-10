@@ -67,13 +67,16 @@ export async function submitWorkbenchGenerationTask(workspaceId: string, input: 
     }
 }
 
-export async function listGenerationTasks(workspaceId: string, kind: GenerationTaskKind, filter: GenerationTaskFilter = { source: "workbench" }): Promise<GenerationTask[]> {
-    const query = new URLSearchParams({ kind, source: filter.source || "workbench" });
+export async function listGenerationTasks(workspaceId: string, kind?: GenerationTaskKind, filter: GenerationTaskFilter = { source: "workbench" }): Promise<GenerationTask[]> {
+    const query = new URLSearchParams({ source: filter.source || "workbench" });
+    if (kind) query.set("kind", kind);
     for (const field of ["projectId", "nodeId", "requestId"] as const) if (filter[field]) query.set(field, filter[field]);
     const items = (await taskRequest<{ items: GenerationTask[] }>(workspaceId, `?${query}`)).items;
-    const key = pendingKey(workspaceId, kind);
-    const pending = await pendingSubmissions.getItem<CreateGenerationTask>(key).catch(() => null);
-    if (pending && items.some((task) => task.requestId === pending.requestId)) await clearPendingRequest(key, pending.requestId);
+    if (kind) {
+        const key = pendingKey(workspaceId, kind);
+        const pending = await pendingSubmissions.getItem<CreateGenerationTask>(key).catch(() => null);
+        if (pending && items.some((task) => task.requestId === pending.requestId)) await clearPendingRequest(key, pending.requestId);
+    }
     return items;
 }
 

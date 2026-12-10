@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 
+import { envPositiveInt } from "./env";
 import { localLoginAllowed } from "./keycloak";
 
 export type SqlExecutor = { query: (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]> };
@@ -29,7 +30,7 @@ function toExecutor(source: { query: (sql: string, params?: unknown[]) => Promis
 }
 
 function rawPool() {
-    if (!poolInstance) poolInstance = new Pool({ connectionString: databaseUrl(), max: 10 });
+    if (!poolInstance) poolInstance = new Pool({ connectionString: databaseUrl(), max: envPositiveInt("PG_POOL_MAX", 30) });
     return poolInstance;
 }
 
@@ -358,18 +359,32 @@ export async function hashToken(value: string) {
     return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+export function sessionTouchIntervalMs() {
+    const seconds = Number(process.env.SESSION_TOUCH_INTERVAL_SECONDS?.trim() || 300);
+    return (Number.isFinite(seconds) && seconds >= 0 ? seconds : 300) * 1000;
+}
+
+export function shouldTouchSession(lastSeenAt: Date | string | null, nowMs: number, intervalMs: number) {
+    const lastSeenMs = lastSeenAt instanceof Date ? lastSeenAt.getTime() : new Date(lastSeenAt || "").getTime();
+    return intervalMs === 0 || !lastSeenAt || !Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= intervalMs;
+}
+
 export async function findSessionUser(db: SqlExecutor, token: string, ssoOnly = false) {
     const tokenHash = await hashToken(token);
-    const row = await queryOne<{ id: string; username: string; display_name: string; is_admin: boolean; created_at: Date; token_hash: string; email: string | null; email_verified_at: Date | null; password_hash: string }>(
+    const row = await queryOne<{ id: string; username: string; display_name: string; is_admin: boolean; created_at: Date; token_hash: string; email: string | null; email_verified_at: Date | null; password_hash: string; last_seen_at: Date | string | null }>(
         db,
-        `SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, u.email, u.email_verified_at, u.password_hash, s.token_hash
+        `SELECT u.id, u.username, u.display_name, u.is_admin, u.created_at, u.email, u.email_verified_at, u.password_hash, s.token_hash, s.last_seen_at
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.expires_at > now() AND ($2 = FALSE OR s.id_token IS NOT NULL) LIMIT 1`,
         tokenHash,
         ssoOnly,
     );
     if (!row) return null;
-    await execute(db, "UPDATE sessions SET last_seen_at = now() WHERE token_hash = $1", tokenHash);
+    const intervalMs = sessionTouchIntervalMs();
+    if (shouldTouchSession(row.last_seen_at, Date.now(), intervalMs)) {
+        if (intervalMs === 0) await execute(db, "UPDATE sessions SET last_seen_at = now() WHERE token_hash = $1", tokenHash);
+        else await execute(db, "UPDATE sessions SET last_seen_at = now() WHERE token_hash = $1 AND last_seen_at < now() - ($2 * interval '1 second')", tokenHash, intervalMs / 1000);
+    }
     return { id: row.id, username: row.username, displayName: row.display_name, isAdmin: row.is_admin, createdAt: toIso(row.created_at), email: row.email, emailVerifiedAt: row.email_verified_at ? toIso(row.email_verified_at) : null, hasPassword: Boolean(row.password_hash), sessionTokenHash: row.token_hash } satisfies SessionUser;
 }
 

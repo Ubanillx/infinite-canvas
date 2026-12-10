@@ -37,6 +37,8 @@ type Session = { id: string; title: string; createdAt: number; updatedAt: number
 type Reference = GenerationTaskReference & { url: string };
 type ComposerDraft = { prompt: string; references: Reference[]; languageModel?: string; sentEntryId?: string };
 type Reply = { sessionId: string; userId: string; languageModel: string; buffer: ReplyBuffer; draft: ComposerDraft; status: "streaming" | "saving" | "stopped" | "failed"; error?: string; result?: Session };
+type WorkbenchCache = { sessions: Session[]; tasks: GenerationTask[]; savedScriptResults: Set<string>; verifiedRejections: Set<string> };
+const workbenchCache = new Map<string, WorkbenchCache>();
 
 const newSession = (): Session => ({ id: nanoid(), title: "新创作", createdAt: Date.now(), updatedAt: Date.now(), items: [] });
 const emptyComposer: ComposerDraft = { prompt: "", references: [] };
@@ -91,7 +93,14 @@ export default function CreatePage() {
     const addAsset = useAssetStore((state) => state.addAsset);
     const download = useMediaDownload();
     const workspaceId = useRef(getActiveWorkspace()?.id || "").current;
-    const sessionsRef = useRef<Session[]>([]);
+    const initialCache = useRef(getActiveWorkspace()?.id === workspaceId ? workbenchCache.get(workspaceId) : undefined).current;
+    const [workbench, setWorkbench] = useState<WorkbenchCache>(() => initialCache || { sessions: [], tasks: [], savedScriptResults: new Set(), verifiedRejections: new Set() });
+    const { sessions, tasks, savedScriptResults, verifiedRejections } = workbench;
+    const sessionsRef = useRef(sessions);
+    const mountedRef = useRef(true);
+    const workspaceLoadRef = useRef<Promise<{ sessions: Session[] } | null> | null>(null);
+    const checkedRequestsRef = useRef(new Set<string>());
+    const checkedScriptResultsRef = useRef(new Set<string>());
     const submitting = useRef(false);
     const persisting = useRef(false);
     const turn = useRef<AbortController | null>(null);
@@ -102,24 +111,20 @@ export default function CreatePage() {
     const streamingReplyRef = useRef<StreamingReplyHandle>(null);
     const followLatest = useRef(true);
     const displayedThread = useRef("");
-    const [sessions, setSessions] = useState<Session[]>([]);
-    const [activeId, setActiveId] = useState("");
-    const [ready, setReady] = useState(false);
+    const [activeId, setActiveId] = useState(sessionId || "");
+    const [ready, setReady] = useState(Boolean(initialCache));
     const [historyOpen, setHistoryOpen] = useState(false);
     const [saving, setSaving] = useState(false);
     const [busy, setBusy] = useState(false);
     const [replies, setReplies] = useState<Record<string, Reply>>({});
     const [showLatest, setShowLatest] = useState(false);
     const [composers, setComposers] = useState<Record<string, ComposerDraft>>({});
-    const [tasks, setTasks] = useState<GenerationTask[]>([]);
     const [loadError, setLoadError] = useState("");
     const [uploading, setUploading] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [renaming, setRenaming] = useState<Session | null>(null);
     const [renameValue, setRenameValue] = useState("");
     const [advanceFailed, setAdvanceFailed] = useState("");
-    const [verifiedRejections, setVerifiedRejections] = useState<Set<string>>(() => new Set());
-    const [savedScriptResults, setSavedScriptResults] = useState<Set<string>>(() => new Set());
     const active = sessions.find((session) => session.id === activeId);
     const activeReply = replies[activeId];
     const emptyConversation = !active?.items.length;
@@ -138,7 +143,24 @@ export default function CreatePage() {
     const latestRequestId = latestEntry?.requestId;
     const latestTaskStatus = latestRequestId && tasks.find((task) => task.requestId === latestRequestId)?.status;
     const readOnly = getActiveWorkspace()?.role === "viewer";
-    const composerDisabled = busy || saving || readOnly || !!activeReply?.result;
+    const composerDisabled = !ready || busy || saving || readOnly || !!activeReply?.result;
+
+    function updateWorkbench(update: (current: WorkbenchCache) => WorkbenchCache) {
+        if (getActiveWorkspace()?.id !== workspaceId) return;
+        const next = update(workbenchCache.get(workspaceId) || workbench);
+        workbenchCache.set(workspaceId, next);
+        sessionsRef.current = next.sessions;
+        if (mountedRef.current) setWorkbench(next);
+    }
+
+    function mergeTasks(current: GenerationTask[], incoming: GenerationTask[]) {
+        const latest = new Map(current.map((task) => [task.id, task]));
+        for (const task of incoming) {
+            if (task.workspaceId === workspaceId && (!latest.has(task.id) || task.revision > latest.get(task.id)!.revision)) latest.set(task.id, task);
+        }
+        const next = [...latest.values()];
+        return next.length === current.length && next.every((task, index) => task === current[index]) ? current : next;
+    }
 
     function editComposer(update: (current: ComposerDraft) => Partial<ComposerDraft>) {
         setComposers((current) => {
@@ -151,9 +173,13 @@ export default function CreatePage() {
         const workspace = getActiveWorkspace();
         if (!workspace || workspace.id !== workspaceId) throw new Error("工作区已切换，请重新打开创作页");
         if (workspace.role === "viewer") throw new Error("当前工作区为只读，无法修改");
+        if (!ready) throw new Error("正在读取创作记录，请稍后再试");
     }
 
-    useEffect(() => () => turn.current?.abort(), []);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; turn.current?.abort(); };
+    }, []);
 
     useEffect(() => {
         const scroller = threadRef.current;
@@ -180,39 +206,49 @@ export default function CreatePage() {
 
     useEffect(() => {
         let mounted = true;
+        const sessionsAtLoad = sessionsRef.current;
+        workspaceLoadRef.current = loadWorkspaceData<{ sessions: Session[] }>("create-workbench", { reportError: !initialCache });
         Promise.all([
-            loadWorkspaceData<{ sessions: Session[] }>("create-workbench"),
-            listGenerationTasks(workspaceId, "image"),
-            listGenerationTasks(workspaceId, "video"),
-            listGenerationTasks(workspaceId, "audio"),
-        ]).then(async ([data, images, videos, audios]) => {
+            workspaceLoadRef.current,
+            listGenerationTasks(workspaceId),
+        ]).then(([data, listed]) => {
             if (!mounted || getActiveWorkspace()?.id !== workspaceId) return;
-            const loaded = data?.sessions || [];
-            const listed = [...images, ...videos, ...audios];
-            const listedIds = new Set(listed.map((task) => task.requestId));
-            const missing = new Map(loaded.flatMap((session) => session.items.flatMap((entry) => entry.requestId && !listedIds.has(entry.requestId) ? [[entry.requestId, entry.submissionError] as const] : [])));
-            const lookups = [...missing];
-            const receipts = await Promise.allSettled(lookups.map(([id]) => getGenerationTaskByRequestId(workspaceId, id)));
-            const scriptRequests = loaded.flatMap((session) => session.items.flatMap((entry) => entry.scriptDigest && entry.requestId ? [entry.requestId] : []));
-            const savedResults = await Promise.all(scriptRequests.map(async (id) => await hasSavedScriptResult(workspaceId, id) ? id : null));
-            if (!mounted || getActiveWorkspace()?.id !== workspaceId) return;
-            sessionsRef.current = loaded;
-            setSessions(loaded);
-            setActiveId(sessionId && loaded.some((session) => session.id === sessionId) ? sessionId : "");
-            setTasks([...listed, ...receipts.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : [])]);
-            setSavedScriptResults(new Set(savedResults.filter((id): id is string => id !== null)));
-            setVerifiedRejections(new Set(lookups.flatMap(([id, error], index) => {
-                const result = receipts[index];
-                return error && result.status === "fulfilled" && result.value === null ? [id] : [];
-            })));
+            updateWorkbench((current) => ({ ...current,
+                sessions: persisting.current || sessionsRef.current !== sessionsAtLoad ? current.sessions : data?.sessions || [],
+                tasks: mergeTasks(current.tasks, listed),
+            }));
             setReady(true);
-        }).catch((error) => { if (mounted) setLoadError(error instanceof Error ? error.message : "读取创作记录失败"); });
+        }).catch((error) => {
+            if (mounted && getActiveWorkspace()?.id === workspaceId && !initialCache) setLoadError(error instanceof Error ? error.message : "读取创作记录失败");
+        });
         return () => { mounted = false; };
     }, [workspaceId]);
 
     useEffect(() => {
         if (ready) setActiveId(sessionId && sessionsRef.current.some((session) => session.id === sessionId) ? sessionId : "");
-    }, [sessionId, ready]);
+    }, [sessionId, ready, sessions]);
+
+    useEffect(() => {
+        if (!ready || !active || getActiveWorkspace()?.id !== workspaceId) return;
+        for (const entry of active.items) {
+            const id = entry.requestId;
+            if (!id) continue;
+            const key = `${workspaceId}:${id}`;
+            if (!tasks.some((task) => task.requestId === id) && !verifiedRejections.has(id) && !checkedRequestsRef.current.has(key)) {
+                checkedRequestsRef.current.add(key);
+                void getGenerationTaskByRequestId(workspaceId, id).then((task) => {
+                    if (task) rememberTask(task);
+                    else if (entry.submissionError) updateWorkbench((current) => ({ ...current, verifiedRejections: new Set([...current.verifiedRejections, id]) }));
+                }).catch(() => { checkedRequestsRef.current.delete(key); });
+            }
+            if (entry.scriptDigest && !checkedScriptResultsRef.current.has(key)) {
+                checkedScriptResultsRef.current.add(key);
+                void hasSavedScriptResult(workspaceId, id).then((saved) => {
+                    if (saved) updateWorkbench((current) => ({ ...current, savedScriptResults: new Set([...current.savedScriptResults, id]) }));
+                }).catch(() => { checkedScriptResultsRef.current.delete(key); });
+            }
+        }
+    }, [active, ready, tasks, verifiedRejections, workspaceId]);
 
     useEffect(() => {
         const requestIds = new Set(sessions.flatMap((session) => session.items.map((item) => item.requestId)));
@@ -223,17 +259,7 @@ export default function CreatePage() {
             void Promise.allSettled(activeIds.map((id) => getGenerationTaskByRequestId(workspaceId, id)))
                 .then((receipts) => {
                     if (!active || getActiveWorkspace()?.id !== workspaceId) return;
-                    setTasks((current) => {
-                        const latest = new Map(current.map((task) => [task.id, task]));
-                        for (const receipt of receipts) {
-                            const task = receipt.status === "fulfilled" ? receipt.value : null;
-                            if (!task) continue;
-                            const previous = latest.get(task.id);
-                            if (!previous || task.revision > previous.revision) latest.set(task.id, task);
-                        }
-                        const next = [...latest.values()];
-                        return next.length === current.length && next.every((task, index) => task === current[index]) ? current : next;
-                    });
+                    updateWorkbench((current) => ({ ...current, tasks: mergeTasks(current.tasks, receipts.flatMap((receipt) => receipt.status === "fulfilled" && receipt.value ? [receipt.value] : [])) }));
                 });
         }, 2500);
         return () => { active = false; window.clearInterval(timer); };
@@ -245,10 +271,11 @@ export default function CreatePage() {
         persisting.current = true;
         setSaving(true);
         try {
+            await workspaceLoadRef.current;
+            assertWritable();
             await saveWorkspaceData("create-workbench", { sessions: next }, { retryable: false, reconcileLostResponse: true });
             assertWritable();
-            sessionsRef.current = next;
-            setSessions(next);
+            updateWorkbench((current) => ({ ...current, sessions: next }));
         } finally {
             persisting.current = false;
             setSaving(false);
@@ -290,14 +317,14 @@ export default function CreatePage() {
     }
 
     function rememberTask(task: GenerationTask) {
-        setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
+        updateWorkbench((current) => ({ ...current, tasks: mergeTasks(current.tasks, [task]) }));
     }
 
     async function verifyRejectedRequest(requestId: string) {
         const task = await getGenerationTaskByRequestId(workspaceId, requestId);
         assertWritable();
         if (task) rememberTask(task);
-        else setVerifiedRejections((current) => new Set([...current, requestId]));
+        else updateWorkbench((current) => ({ ...current, verifiedRejections: new Set([...current.verifiedRejections, requestId]) }));
     }
 
     async function submitConfirmedRequest(sessionId: string, entry: Entry, lookupFirst = false, scriptConfig?: AiConfig) {
@@ -315,7 +342,7 @@ export default function CreatePage() {
             assertWritable();
             rememberTask(task);
         } catch (error) {
-            if (entry.scriptDigest && await hasSavedScriptResult(workspaceId, request.requestId)) setSavedScriptResults((current) => new Set([...current, request.requestId]));
+            if (entry.scriptDigest && await hasSavedScriptResult(workspaceId, request.requestId)) updateWorkbench((current) => ({ ...current, savedScriptResults: new Set([...current.savedScriptResults, request.requestId]) }));
             assertWritable();
             const existing = await getGenerationTaskByRequestId(workspaceId, request.requestId).catch(() => undefined);
             assertWritable();
@@ -541,7 +568,11 @@ export default function CreatePage() {
                 const task = await finishSavedCreationScript(workspaceId, entry.request.requestId, controller.signal);
                 assertWritable();
                 rememberTask(task);
-                setSavedScriptResults((current) => { const next = new Set(current); next.delete(entry.request!.requestId); return next; });
+                updateWorkbench((current) => {
+                    const savedScriptResults = new Set(current.savedScriptResults);
+                    savedScriptResults.delete(entry.request!.requestId);
+                    return { ...current, savedScriptResults };
+                });
             } else if (entry.submissionError) await verifyRejectedRequest(entry.request.requestId);
             else await submitConfirmedRequest(active.id, entry, true);
         } catch (error) { message.error(error instanceof Error ? error.message : "任务核对失败"); }
@@ -570,7 +601,7 @@ export default function CreatePage() {
                 try {
                     const resumed = await resumeGenerationTask(workspaceId, task.id);
                     assertWritable();
-                    setTasks((current) => current.map((item) => item.id === resumed.id ? resumed : item));
+                    rememberTask(resumed);
                 } finally { submitting.current = false; setBusy(false); }
             } else if (entry.cancelled || entry.requestId && verifiedRejections.has(entry.requestId) || task?.status === "failed") {
                 const draft: Entry = { id: nanoid(), role: "assistant", text: entry.text, kind: entry.kind, suggestion: entry.request ? { model: entry.request.model } : entry.suggestion, draftSettings: entry.request?.settings || entry.draftSettings, references: entry.references, draft: true };
@@ -593,6 +624,7 @@ export default function CreatePage() {
     }
 
     function startNewCreation() {
+        if (!ready) return;
         setHistoryOpen(false);
         navigate("/create");
         setComposers((current) => ({ ...current, "": emptyComposer }));
@@ -622,13 +654,13 @@ export default function CreatePage() {
     }
 
     if (loadError) return <div className="flex h-full items-center justify-center gap-3 p-6"><span role="alert">{loadError}</span><Button onClick={() => window.location.reload()}>重新加载</Button></div>;
-    if (!ready) return <div role="status" className="flex h-full items-center justify-center text-sm text-muted-foreground">正在读取创作记录…</div>;
+    if (!ready && sessionId) return <div role="status" className="flex h-full items-center justify-center text-sm text-muted-foreground">正在读取创作记录…</div>;
 
     const closeHistory = () => {
         setHistoryOpen(false);
         if (dockHistory) historyButtonRef.current?.focus();
     };
-    const historyContents = !sessions.length ? <div className="mx-auto max-w-56 px-2 pt-[min(14vh,7rem)] text-center">
+    const historyContents = !ready ? <div role="status" className="py-6 text-center text-sm text-muted-foreground">正在读取创作记录…</div> : !sessions.length ? <div className="mx-auto max-w-56 px-2 pt-[min(14vh,7rem)] text-center">
         <span className="mx-auto mb-3 grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground" aria-hidden><History size={18} /></span>
         <p className="text-sm font-medium">暂无创作记录</p>
         <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">开始创作后即可查看记录。</p>
@@ -795,7 +827,7 @@ export default function CreatePage() {
                         {languageScript && <span className="text-xs text-muted-foreground">此模型仅支持对话</span>}
                     </div>
                     {busy && activeReply?.status === "streaming" ? <Button className="shrink-0" icon={<Square size={14} />} aria-label="停止回复" onClick={() => turn.current?.abort()} /> :
-                        <Button className="shrink-0" type="primary" icon={<ArrowUp size={17} />} aria-label="发送" loading={busy || uploading} disabled={!prompt.trim() || saving || readOnly || !!activeReply?.result} onClick={() => void send()} />}
+                        <Button className="shrink-0" type="primary" icon={<ArrowUp size={17} />} aria-label="发送" loading={busy || uploading} disabled={!prompt.trim() || composerDisabled} onClick={() => void send()} />}
                 </div>
             </div>
         </div>

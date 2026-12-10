@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import path from "node:path";
 
 import { CONFIG_DIR } from "../config.js";
@@ -98,9 +99,9 @@ export class CodexEventHistory {
 
     private async save(data: CodexEventHistoryData) {
         await fs.mkdir(path.dirname(this.file), { recursive: true });
-        const temporaryFile = `${this.file}.${process.pid}.${Date.now()}.tmp`;
+        const temporaryFile = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
         try {
-            await fs.writeFile(temporaryFile, JSON.stringify(data, null, 2));
+            await fs.writeFile(temporaryFile, JSON.stringify(data));
             await fs.rename(temporaryFile, this.file);
         } finally {
             await fs.unlink(temporaryFile).catch(() => undefined);

@@ -1,18 +1,18 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import path from "node:path";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
 import { toolDescriptions, toolInputSchemas, toolNames, type ToolName } from "../canvas/schemas.js";
 import { isToolName, parseToolInput } from "../canvas/tools.js";
-import { SHARED_AGENT_PROMPT, loadConfig, type CanvasAgentConfig, VERSION } from "../config.js";
+import { SHARED_AGENT_PROMPT, loadConfig, normalizeUuid, type CanvasAgentConfig, VERSION } from "../config.js";
+import { runtimeScopeFromCwd, type CodexWorkspaceScope } from "../agent/codex-client.js";
 
 type CanvasAgentToolResponse = { ok?: boolean; result?: unknown; error?: string };
 
 /** 启动通过标准输入输出通信的 MCP 服务。 */
 export async function startMcpServer() {
-    const server = createMcpServer(loadConfig(true));
+    const server = createMcpServer(loadConfig(false));
     await server.connect(new StdioServerTransport());
 }
 
@@ -41,22 +41,42 @@ function canvasToolDefinition(name: ToolName): Tool {
 
 /** 将 MCP 工具调用转发到本地 Canvas Agent HTTP 服务。 */
 async function postCanvasAgentTool(config: CanvasAgentConfig, name: ToolName, input: unknown) {
-    const workspaceId = workspaceIdFromRuntime();
+    const scope = resolveMcpScope();
     const headers: Record<string, string> = {
         "content-type": "application/json",
         "x-canvas-agent-token": config.token,
     };
-    if (/^[0-9a-f-]{36}$/i.test(workspaceId)) headers["x-infinite-canvas-workspace"] = workspaceId;
+    if (scope.workspaceId) headers["x-infinite-canvas-workspace"] = scope.workspaceId;
+    if (scope.userId) headers["x-infinite-canvas-user"] = scope.userId;
     const res = await fetch(`${config.url}/api/tools`, { method: "POST", headers, body: JSON.stringify({ name, input }) });
     const body = (await res.json()) as CanvasAgentToolResponse;
     if (!res.ok || !body.ok) throw new Error(body.error || "tool call failed");
     return body.result;
 }
 
-/** app-server 启动 MCP 子进程时通常不会转发自定义环境变量，但会使用线程 cwd。 */
-function workspaceIdFromRuntime() {
-    const fromEnv = String(process.env.INFINITE_CANVAS_WORKSPACE_ID || "").trim();
-    if (/^[0-9a-f-]{36}$/i.test(fromEnv)) return fromEnv;
-    const fromCwd = path.basename(path.resolve(process.cwd()));
-    return /^[0-9a-f-]{36}$/i.test(fromCwd) ? fromCwd : "";
+export function resolveMcpScope(argv = process.argv, env = process.env, cwd = process.cwd()): CodexWorkspaceScope {
+    const option = (name: string) => {
+        const index = argv.indexOf(name);
+        if (index < 0) return { present: false, value: "" };
+        return { present: true, value: normalizeUuid(argv[index + 1]) };
+    };
+    const argWorkspace = option("--workspace");
+    const argUser = option("--user");
+    const envWorkspaceRaw = String(env.INFINITE_CANVAS_WORKSPACE_ID || "").trim();
+    const envUserRaw = String(env.INFINITE_CANVAS_USER_ID || "").trim();
+    const envWorkspace = normalizeUuid(envWorkspaceRaw);
+    const envUser = normalizeUuid(envUserRaw);
+    const cwdScope = runtimeScopeFromCwd(cwd);
+    const workspaceId = argWorkspace.value || envWorkspace || cwdScope.workspaceId || "";
+    const userId = argUser.value || envUser || cwdScope.userId || "";
+    if ((argUser.present && !argUser.value) || (envUserRaw && !envUser)) {
+        throw new Error("MCP 用户作用域标识无效");
+    }
+    if (userId && !workspaceId) {
+        throw new Error("MCP 缺少工作区作用域标识");
+    }
+    return {
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(userId ? { userId } : {}),
+    };
 }

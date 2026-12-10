@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { CodexAppClient, codexConfigWatchPaths, codexRuntimeConfig, readFileSignature } from "./codex-client.js";
+import { CodexAppClient, codexConfig, codexConfigWatchPaths, codexRuntimeConfig, readFileSignature, runtimeScopeFromCwd } from "./codex-client.js";
 import { CODEX_AGENT_PROMPT } from "../config.js";
 import { assertDraftHasNoSensitiveValues, canvasSkillSource } from "../skills/draft.js";
+import { evictIdleCodexApps, evictLruIdleCodexApp, interruptCodexTurn, resumeLoadedThread, verifyThreadOwnership, writeAttachmentFiles } from "./codex.js";
 
 type TestClient = {
     currentThreadId: string;
@@ -22,6 +23,184 @@ type TestClient = {
 };
 
 const emptyEventHistory = { record: () => Promise.resolve(), recordTurn: () => Promise.resolve() };
+
+test("Codex runtime scope recognizes workspace and user cwd layouts", () => {
+    const workspaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "22222222-2222-4222-8222-222222222222";
+    assert.deepEqual(runtimeScopeFromCwd(`D:/codex-workspaces/${workspaceId}`), { workspaceId });
+    assert.deepEqual(runtimeScopeFromCwd(`D:/codex-workspaces/${workspaceId}/users/${userId}`), { workspaceId, userId });
+    assert.deepEqual(runtimeScopeFromCwd("D:/site"), {});
+});
+
+test("Codex config passes workspace and user scope to the MCP process", () => {
+    const scope = { workspaceId: "11111111-1111-4111-8111-111111111111", userId: "22222222-2222-4222-8222-222222222222" };
+    const config = codexConfig("request", scope);
+    const args = (config.mcp_servers["infinite-canvas"] as { args: string[] }).args;
+    assert.deepEqual(args.slice(-4), ["--workspace", scope.workspaceId, "--user", scope.userId]);
+});
+
+test("Codex idle TTL eviction closes only expired idle clients and clears their loaded threads", () => {
+    const closed: string[] = [];
+    const makeClient = (lastActiveAt: number, busy: boolean, name: string) => ({ lastActiveAt, isBusy: () => busy, close: () => closed.push(name) }) as unknown as CodexAppClient;
+    const apps = new Map([
+        ["expired", makeClient(10, false, "expired")],
+        ["recent", makeClient(90, false, "recent")],
+        ["busy", makeClient(1, true, "busy")],
+    ]);
+    const loaded = new Map([["expired", "thread-expired"], ["recent", "thread-recent"], ["busy", "thread-busy"]]);
+    const histories = new Map([["expired", {} as never], ["recent", {} as never], ["busy", {} as never]]);
+    evictIdleCodexApps(100, 50, apps, loaded, histories);
+    assert.deepEqual([...apps.keys()], ["recent", "busy"]);
+    assert.deepEqual([...loaded.keys()], ["recent", "busy"]);
+    assert.deepEqual([...histories.keys()], ["recent", "busy"]);
+    assert.deepEqual(closed, ["expired"]);
+});
+
+test("Codex LRU eviction chooses the oldest idle app and preserves active apps", () => {
+    const closed: string[] = [];
+    const makeClient = (lastActiveAt: number, busy: boolean, name: string) => ({ lastActiveAt, isBusy: () => busy, close: () => closed.push(name) }) as unknown as CodexAppClient;
+    const apps = new Map([
+        ["newer", makeClient(20, false, "newer")],
+        ["busy", makeClient(1, true, "busy")],
+        ["older", makeClient(10, false, "older")],
+    ]);
+    const loaded = new Map([["newer", "n"], ["busy", "b"], ["older", "o"]]);
+    const histories = new Map([["newer", {} as never], ["busy", {} as never], ["older", {} as never]]);
+    assert.equal(evictLruIdleCodexApp(apps, loaded, histories), true);
+    assert.deepEqual([...apps.keys()], ["newer", "busy"]);
+    assert.deepEqual([...loaded.keys()], ["newer", "busy"]);
+    assert.deepEqual([...histories.keys()], ["newer", "busy"]);
+    assert.deepEqual(closed, ["older"]);
+});
+
+test("thread ownership blocks cross-workspace resume before any resume RPC", async () => {
+    const resumed: string[] = [];
+    const app = {
+        readThread: async () => ({ thread: { id: "thread-1", cwd: "D:\\workspace-a" } }),
+        listThreads: async () => ({ data: [] }),
+        resumeThread: async (threadId: string) => (resumed.push(threadId), { id: threadId, cwd: "D:\\workspace-a" }),
+    };
+    await assert.rejects(resumeLoadedThread(app as never, "thread-1", "D:\\workspace-b"), /不属于当前画布工作空间/);
+    assert.equal(resumed.length, 0);
+});
+
+test("thread ownership falls back to scoped listing only for an unloaded thread", async (t) => {
+    for (const match of [false, true]) {
+        await t.test(match ? "matching workspace entry resumes" : "missing entry rejects", async () => {
+            let resumeCalls = 0;
+            let listingCwd = "";
+            const app = {
+                readThread: async () => { throw new Error("thread not loaded"); },
+                listThreads: async ({ cwd }: { cwd: string }) => {
+                    listingCwd = cwd;
+                    return { data: match ? [{ id: "thread-1", cwd }] : [] };
+                },
+                resumeThread: async (threadId: string, cwd: string) => { resumeCalls++; return { id: threadId, cwd }; },
+            };
+            if (match) {
+                await verifyThreadOwnership(app as never, "thread-1", "D:\\workspace-a");
+                assert.equal(listingCwd, "D:\\workspace-a");
+                assert.equal(resumeCalls, 0);
+                await resumeLoadedThread(app as never, "thread-1", "D:\\workspace-a");
+                assert.equal(resumeCalls, 1);
+            } else {
+                await assert.rejects(resumeLoadedThread(app as never, "thread-1", "D:\\workspace-a"), /不属于当前画布工作空间/);
+                assert.equal(listingCwd, "D:\\workspace-a");
+                assert.equal(resumeCalls, 0);
+            }
+        });
+    }
+});
+
+test("an acquired lease marks the client busy without counting as active work", () => {
+    const child = { stdin: { write: () => true } };
+    const client = Reflect.construct(CodexAppClient, [child, () => undefined, emptyEventHistory]) as CodexAppClient;
+    const release = client.acquireLease();
+    assert.equal(client.hasActiveWork(), false);
+    assert.equal(client.isBusy(), true);
+    release();
+    assert.equal(client.isBusy(), false);
+});
+
+test("close rejects pending RPCs and active turns and prevents later requests", async () => {
+    const writes: Array<Record<string, unknown>> = [];
+    const child = { stdin: { write: (line: string) => (writes.push(JSON.parse(line)), true) }, kill: () => true };
+    const client = Reflect.construct(CodexAppClient, [child, () => undefined, emptyEventHistory]) as CodexAppClient;
+    const handler = client as unknown as TestClient;
+
+    const pendingRpc = client.listModels();
+    const rpcRejected = assert.rejects(pendingRpc, /已关闭/);
+    const activeTurn = client.startTurn("thread-1", "prompt", [], "request");
+    const turnRequest = writes.find((item) => item.method === "turn/start")!;
+    handler.handle({ id: turnRequest.id, result: { turn: { id: "turn-1" } } });
+    await new Promise((resolve) => setImmediate(resolve));
+    const turnRejected = assert.rejects(activeTurn, /已关闭/);
+
+    client.close();
+    await Promise.all([rpcRejected, turnRejected]);
+    assert.equal(client.isClosed(), true);
+    const writeCount = writes.length;
+    await assert.rejects(client.listModels(), /已关闭/);
+    assert.equal(writes.length, writeCount);
+});
+
+test("turn/start abort is remembered and interrupts immediately after the turn ID arrives", async () => {
+    const writes: Array<Record<string, unknown>> = [];
+    const child = { stdin: { write: (line: string) => (writes.push(JSON.parse(line)), true) } };
+    const client = Reflect.construct(CodexAppClient, [child, () => undefined, emptyEventHistory]) as CodexAppClient;
+    const handler = client as unknown as TestClient;
+    const controller = new AbortController();
+    const running = client.startTurn("thread-1", "prompt", [], "request", undefined, undefined, undefined, undefined, undefined, undefined, controller.signal);
+    const turnStart = writes.find((item) => item.method === "turn/start")!;
+    controller.abort();
+    handler.handle({ id: turnStart.id, result: { turn: { id: "turn-1" } } });
+    await new Promise((resolve) => setImmediate(resolve));
+    const interrupt = writes.find((item) => item.method === "turn/interrupt");
+    assert.deepEqual(interrupt?.params, { threadId: "thread-1", turnId: "turn-1" });
+    handler.handle({ id: interrupt?.id, result: {} });
+    handler.handleNotification("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } });
+    await running;
+});
+
+test("partially invalid image attachments remove the entire temporary directory", async () => {
+    const before = new Set((await fs.readdir(os.tmpdir())).filter((name) => name.startsWith("infinite-canvas-attachments-")));
+    await assert.rejects(writeAttachmentFiles([
+        { name: "valid.png", type: "image/png", dataUrl: "data:image/png;base64,aGVsbG8=" },
+        { name: "invalid.png", type: "image/png", dataUrl: "data:image/png;base64," },
+    ]), /图片附件无效/);
+    const directories = (await fs.readdir(os.tmpdir())).filter((name) => name.startsWith("infinite-canvas-attachments-") && !before.has(name));
+    assert.deepEqual(directories, []);
+});
+
+test("Codex interrupt with cwd cannot find or stop another workspace app", async () => {
+    let interrupted = false;
+    const app = {
+        isThreadActive: () => true,
+        interruptCurrentTurn: async () => { interrupted = true; return true; },
+    } as unknown as CodexAppClient;
+    const apps = new Map([[path.resolve("D:/workspace-a"), app]]);
+    assert.equal(await interruptCodexTurn("thread-a", "D:/workspace-b", apps), false);
+    assert.equal(interrupted, false);
+});
+
+test("Codex interrupt validates the registered thread before aborting a queued turn", async () => {
+    const cwd = path.resolve("D:/workspace-a");
+    const controller = new AbortController();
+    const interrupted: string[] = [];
+    const app = {
+        isThreadActive: (threadId: string) => threadId === "thread-current",
+        interruptCurrentTurn: async (threadId: string) => (interrupted.push(threadId), true),
+    } as unknown as CodexAppClient;
+    const apps = new Map([[process.platform === "win32" ? cwd.toLowerCase() : cwd, app]]);
+    const tracked = new Map([[process.platform === "win32" ? cwd.toLowerCase() : cwd, { threadId: "thread-current", controller }]]);
+
+    assert.equal(await interruptCodexTurn("thread-old", cwd, apps, tracked), false);
+    assert.equal(controller.signal.aborted, false);
+    assert.deepEqual(interrupted, []);
+    assert.equal(await interruptCodexTurn("thread-current", cwd, apps, tracked), true);
+    assert.equal(controller.signal.aborted, true);
+    assert.deepEqual(interrupted, ["thread-current"]);
+});
 
 test("Canvas Codex 为本地 HTTP 代理选择 HTTP 流并仅在 Windows 关闭 shell 快照", () => {
     assert.deepEqual(codexRuntimeConfig({ openai_base_url: "http://127.0.0.1:3425/backend-api/codex" }, "win32"), {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -46,9 +47,13 @@ async function writeDisabled(cwd: string, disabled: Set<string>) {
     const file = stateFile(cwd);
     await fs.mkdir(path.dirname(file), { recursive: true });
     const state: DisabledState = { version: STATE_VERSION, disabled: [...disabled].sort() };
-    const temporary = `${file}.${process.pid}.tmp`;
-    await fs.writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
-    await fs.rename(temporary, file);
+    const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+        await fs.writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
+        await fs.rename(temporary, file);
+    } finally {
+        await fs.rm(temporary, { force: true }).catch(() => undefined);
+    }
 }
 
 function stateFile(cwd: string) {

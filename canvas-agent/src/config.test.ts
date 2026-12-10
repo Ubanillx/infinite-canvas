@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 
-import { AGENT_PROMPT, CODEX_AGENT_PROMPT, ensureSiteWorkspace, PI_AGENT_PROMPT, SHARED_AGENT_PROMPT, writeConfigFile, type CanvasAgentConfig } from "./config.js";
+import { AGENT_PROMPT, CODEX_AGENT_PROMPT, CONFIG_DIR, CONFIG_FILE, ensureRequestWorkspace, ensureSiteWorkspace, loadConfig, normalizeUuid, PI_AGENT_PROMPT, SHARED_AGENT_PROMPT, updateRequestWorkspace, writeConfigFile, type CanvasAgentConfig } from "./config.js";
 
 const sample: CanvasAgentConfig = { url: "http://127.0.0.1:17371", token: "test-token" };
 
@@ -103,4 +106,105 @@ test("writeConfigFile persists the config content", () => {
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }
+});
+
+test("normalizeUuid rejects malformed values and lowercases valid UUIDs", () => {
+    assert.equal(normalizeUuid("------------------------------------"), "");
+    assert.equal(normalizeUuid("11111111-1111-4111-8111-ABCDEFABCDEF"), "11111111-1111-4111-8111-abcdefabcdef");
+});
+
+test("loadConfig creates only for ENOENT and preserves malformed existing content", (t) => {
+    const base = makeTempBase();
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const file = path.join(base, "nested", "canvas-agent.json");
+    const dir = path.dirname(file);
+    const created = loadConfig(true, file, dir);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), created);
+
+    const malformed = "{broken-json";
+    fs.writeFileSync(file, malformed);
+    assert.throws(() => loadConfig(true, file, dir), SyntaxError);
+    assert.equal(fs.readFileSync(file, "utf8"), malformed);
+});
+
+test("updateRequestWorkspace leaves in-memory config unchanged when persistence fails", (t) => {
+    const workspaceId = crypto.randomUUID();
+    const root = path.join(CONFIG_DIR, "codex-workspaces", workspaceId);
+    const config: CanvasAgentConfig = { ...sample };
+    const originalRename = fsSync.renameSync;
+    const failure = t.mock.method(fsSync, "renameSync", (source: fsSync.PathLike, destination: fsSync.PathLike) => {
+        if (String(destination) === CONFIG_FILE) throw new Error("disk commit failed");
+        return originalRename(source, destination);
+    });
+    t.after(() => {
+        failure.mock.restore();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    assert.throws(() => updateRequestWorkspace(config, workspaceId, { activeThreadId: "thread-1" }), /disk commit failed/);
+    assert.equal(config.workspaces, undefined);
+});
+
+test("writeConfigFile atomic replacements remain readable during concurrent reads", async () => {
+    const base = makeTempBase();
+    const file = path.join(base, "canvas-agent.json");
+    const stop = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
+    const worker = new Worker(`
+        const { parentPort, workerData } = require("node:worker_threads");
+        const fs = require("node:fs");
+        const stop = new Int32Array(workerData.stop);
+        let reads = 0;
+        try {
+            while (Atomics.load(stop, 0) === 0) {
+                JSON.parse(fs.readFileSync(workerData.file, "utf8"));
+                reads += 1;
+            }
+            parentPort.postMessage({ reads });
+        } catch (error) {
+            parentPort.postMessage({ error: error.message });
+        }
+    `, { eval: true, workerData: { file, stop } });
+    try {
+        writeConfigFile(base, file, sample);
+        await new Promise((resolve) => setImmediate(resolve));
+        let successfulWrites = 0;
+        let current = sample;
+        for (let revision = 0; revision < 30; revision += 1) {
+            const next = { ...sample, token: `token-${revision}` };
+            try {
+                writeConfigFile(base, file, next);
+                successfulWrites += 1;
+                current = next;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+            }
+            assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), current);
+        }
+        assert.ok(successfulWrites > 0);
+        Atomics.store(new Int32Array(stop), 0, 1);
+        const result = await new Promise<{ reads?: number; error?: string }>((resolve, reject) => {
+            worker.once("message", resolve);
+            worker.once("error", reject);
+        });
+        assert.equal(result.error, undefined);
+        assert.ok((result.reads || 0) > 0);
+    } finally {
+        Atomics.store(new Int32Array(stop), 0, 1);
+        await worker.terminate();
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test("request users in one workspace receive distinct Codex directories", (t) => {
+    const workspaceId = crypto.randomUUID();
+    const firstUserId = crypto.randomUUID();
+    const secondUserId = crypto.randomUUID();
+    const root = path.join(CONFIG_DIR, "codex-workspaces", workspaceId);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const config = { ...sample };
+    const first = ensureRequestWorkspace(config, workspaceId, firstUserId);
+    const second = ensureRequestWorkspace(config, workspaceId, secondUserId);
+    assert.notEqual(first.workspacePath, second.workspacePath);
+    assert.equal(first.workspacePath, path.join(root, "users", firstUserId));
+    assert.equal(second.workspacePath, path.join(root, "users", secondUserId));
 });

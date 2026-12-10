@@ -5,14 +5,15 @@ import path from "node:path";
 import { canvasPrivateValues, parseSkillDraft, skillDraftPrompt, SKILL_DRAFT_OUTPUT_SCHEMA, type AgentSkillDraft, type SkillDraftSource } from "../skills/draft.js";
 import { logger } from "../utils/logger.js";
 import { errorMessage, field } from "../utils/value.js";
-import { CodexAppClient, CodexReportedError } from "./codex-client.js";
+import { CodexAppClient, CodexReportedError, runtimeScopeFromCwd } from "./codex-client.js";
 import { codexEventHistory, CodexEventHistory } from "./codex-event-history.js";
 import { settledTurnIds, summarizeCodexThread, threadMessages } from "./codex-history.js";
 import { messageMetadataStoreForWorkspace } from "./message-metadata.js";
 import type { CodexReasoningEffort, CodexSkillMetadata, CodexSkillSelector, CodexSkillsListEntry } from "./codex-protocol.js";
 import type { AgentAttachment, AgentEmit, AgentPermissionMode } from "./types.js";
+import { AgentConcurrencyError, envPositiveInt, KeyedConcurrencyPool, type PoolReservation } from "../utils/concurrency.js";
 
-type CodexRunOptions = { threadId?: string; cwd?: string; permissionMode?: AgentPermissionMode; model?: string; effort?: CodexReasoningEffort; skill?: CodexSkillSelector; messageText?: string; appEmit?: AgentEmit; onStart?: () => void; onThread?: (threadId: string) => void; onTurn?: (turnId: string) => void; onFinish?: () => void };
+type CodexRunOptions = { threadId?: string; cwd?: string; permissionMode?: AgentPermissionMode; model?: string; effort?: CodexReasoningEffort; skill?: CodexSkillSelector; messageText?: string; appEmit?: AgentEmit; onStart?: () => void; onThread?: (threadId: string) => void; onTurn?: (turnId: string) => void; onFinish?: () => void; reservation?: PoolReservation; controller?: AbortController };
 type CodexSkillDraftInput = SkillDraftSource & { model?: string; effort?: CodexReasoningEffort };
 
 export class CodexSkillLookupError extends Error {
@@ -22,33 +23,95 @@ export class CodexSkillLookupError extends Error {
     }
 }
 
-let codexQueue: Promise<unknown> = Promise.resolve();
+type ActiveCodexTurnRecord = { threadId?: string; controller: AbortController };
+
+const codexMaxConcurrency = envPositiveInt("CANVAS_AGENT_CODEX_MAX_CONCURRENCY", 8);
+const codexMaxApps = Math.max(codexMaxConcurrency, envPositiveInt("CANVAS_AGENT_CODEX_MAX_APPS", 16));
+const codexIdleTtlMs = envPositiveInt("CANVAS_AGENT_CODEX_IDLE_TTL_MS", 15 * 60 * 1000);
+const codexPool = new KeyedConcurrencyPool({ name: "codex", maxConcurrency: codexMaxConcurrency, maxQueue: envPositiveInt("CANVAS_AGENT_CODEX_MAX_QUEUE", 24) });
 const codexApps = new Map<string, CodexAppClient>();
 const codexAppStarts = new Map<string, Promise<CodexAppClient>>();
+const activeCodexTurns = new Map<string, ActiveCodexTurnRecord>();
 /** 仅表示最近主动加载/选择的线程；运行中的 turn 身份由 CodexAppClient 自己维护。 */
 const loadedThreadIds = new Map<string, string>();
 const eventHistories = new Map<string, CodexEventHistory>();
 
 export { summarizeCodexThread } from "./codex-history.js";
 
-/** 将 Codex turn 加入串行队列并等待执行完成。 */
+export function reserveCodexSlot(cwd?: string, signal?: AbortSignal): PoolReservation {
+    return codexPool.reserve(cwdKey(cwd), signal);
+}
+
+const codexAppCleanup = setInterval(() => evictIdleCodexApps(), 60_000);
+codexAppCleanup.unref();
+
+export function evictIdleCodexApps(now = Date.now(), ttlMs = codexIdleTtlMs, apps = codexApps, loaded = loadedThreadIds, histories = eventHistories) {
+    for (const [key, client] of apps) {
+        if (client.isBusy() || now - client.lastActiveAt < ttlMs) continue;
+        apps.delete(key);
+        loaded.delete(key);
+        histories.delete(key);
+        client.close();
+    }
+}
+
+export function evictLruIdleCodexApp(apps = codexApps, loaded = loadedThreadIds, histories = eventHistories) {
+    const idle = [...apps.entries()].filter(([, client]) => !client.isBusy()).sort(([, left], [, right]) => left.lastActiveAt - right.lastActiveAt)[0];
+    if (!idle) return false;
+    const [key, client] = idle;
+    apps.delete(key);
+    loaded.delete(key);
+    histories.delete(key);
+    client.close();
+    return true;
+}
+
+/** 将 Codex turn 加入并发池并在同工作区用户内串行执行。 */
 export async function runCodexTurn(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: CodexRunOptions = {}) {
-    if (!prompt.trim()) return;
-    codexQueue = codexQueue.catch(() => undefined).then(() => runCodexTurnNow(prompt, lifecycleEmit, attachments, options));
-    await codexQueue;
+    if (!prompt.trim()) {
+        options.reservation?.cancel();
+        return;
+    }
+    const key = cwdKey(options.cwd);
+    const controller = options.controller || new AbortController();
+    const reservation = options.reservation || reserveCodexSlot(options.cwd, controller.signal);
+    const tracked: ActiveCodexTurnRecord = { threadId: options.threadId, controller };
+    activeCodexTurns.set(key, tracked);
+    try {
+        await reservation.run(() => {
+            controller.signal.throwIfAborted();
+            return runCodexTurnNow(prompt, lifecycleEmit, attachments, options, controller, tracked);
+        });
+    } catch (error) {
+        if ((error as Error)?.name === "AbortError") options.onFinish?.();
+        else throw error;
+    } finally {
+        if (activeCodexTurns.get(key) === tracked) activeCodexTurns.delete(key);
+    }
 }
 
 /** 从当前对话或指定网页画布生成可编辑草稿，不写入 Skill 文件。 */
 export async function generateCodexSkillDraft(emit: AgentEmit, cwd: string, input: CodexSkillDraftInput): Promise<AgentSkillDraft> {
-    const queued = codexQueue.catch(() => undefined).then(() => generateCodexSkillDraftNow(emit, cwd, input));
-    codexQueue = queued;
-    return await queued;
+    return await codexPool.run(cwdKey(cwd), () => generateCodexSkillDraftNow(emit, cwd, input));
 }
 
-/** 中断当前线程正在执行的 Codex turn。 */
-export async function interruptCodexTurn(threadId?: string) {
-    const app = [...codexApps.values()].find((candidate) => !threadId || candidate.isThreadActive(threadId));
-    if (!app) return false;
+/** 中断当前线程正在排队、准备或执行的 Codex turn。 */
+export async function interruptCodexTurn(threadId?: string, cwd?: string, apps = codexApps, trackedTurns = activeCodexTurns) {
+    const key = cwd ? cwdKey(cwd) : "";
+    const app = cwd ? apps.get(key) : [...apps.values()].find((candidate) => !threadId || candidate.isThreadActive(threadId));
+    if (cwd) {
+        const tracked = trackedTurns.get(key);
+        if (tracked) {
+            if (threadId && tracked.threadId && tracked.threadId !== threadId) {
+                if (!app || !app.isThreadActive(threadId)) return false;
+                return await app.interruptCurrentTurn(threadId);
+            }
+            tracked.controller.abort();
+            if (app && (!threadId || app.isThreadActive(threadId))) await app.interruptCurrentTurn(threadId);
+            return true;
+        }
+    }
+    if (!app || (threadId && !app.isThreadActive(threadId))) return false;
     return await app.interruptCurrentTurn(threadId);
 }
 
@@ -166,31 +229,43 @@ export function isRecoverableThreadError(error: unknown) {
     return /thread not loaded|no rollout found/i.test(errorMessage(error));
 }
 
-/** 执行一次 Codex turn，并负责附件临时文件和线程恢复。 */
-async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[], options: CodexRunOptions) {
+/** 执行一次 Codex turn，并负责附件临时目录和线程恢复。 */
+async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[], options: CodexRunOptions, controller: AbortController, tracked: ActiveCodexTurnRecord) {
+    let attachmentDir = "";
     let files: string[] = [];
     try {
+        controller.signal.throwIfAborted();
         options.onStart?.();
-        files = await writeAttachmentFiles(attachments);
+        const written = await writeAttachmentFiles(attachments);
+        attachmentDir = written.dir;
+        files = written.files;
+        controller.signal.throwIfAborted();
         const app = await getCodexApp(options.appEmit || lifecycleEmit, options.cwd);
+        controller.signal.throwIfAborted();
         let threadId = await ensureCodexThread(app, options, lifecycleEmit);
+        tracked.threadId = threadId;
+        controller.signal.throwIfAborted();
         options.onThread?.(threadId);
         try {
-            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText);
+            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText, undefined, controller.signal);
         } catch (error) {
-            if (!isRecoverableThreadError(error)) throw error;
+            if (controller.signal.aborted || (error as Error)?.name === "AbortError" || !isRecoverableThreadError(error)) throw error;
             lifecycleEmit("agent_log", { text: `Codex thread unavailable, starting a new thread: ${errorMessage(error)}` });
             loadedThreadIds.delete(cwdKey(options.cwd));
-            threadId = await ensureCodexThread(app, { cwd: options.cwd }, lifecycleEmit);
+            threadId = await ensureCodexThread(app, { cwd: options.cwd, permissionMode: options.permissionMode }, lifecycleEmit);
+            tracked.threadId = threadId;
+            controller.signal.throwIfAborted();
             options.onThread?.(threadId);
-            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText);
+            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText, undefined, controller.signal);
         }
     } catch (error) {
-        logger.error("Codex turn failed", error);
-        if (!(error instanceof CodexReportedError)) lifecycleEmit("agent_error", { message: errorMessage(error) });
+        if ((error as Error)?.name !== "AbortError") {
+            logger.error("Codex turn failed", error);
+            if (!(error instanceof CodexReportedError)) lifecycleEmit("agent_error", { message: errorMessage(error) });
+        }
     } finally {
         options.onFinish?.();
-        await Promise.all(files.map((file) => fs.unlink(file).catch(() => undefined)));
+        if (attachmentDir) await fs.rm(attachmentDir, { recursive: true, force: true }).catch(() => undefined);
     }
 }
 
@@ -229,6 +304,7 @@ async function generateCodexSkillDraftNow(emit: AgentEmit, cwd: string, input: C
     const app = await getCodexApp(emit, cwd);
     let threadId = "";
     try {
+        if (input.source === "conversation") await verifyThreadOwnership(app, input.threadId, cwd);
         const thread = input.source === "conversation" ? await app.forkSkillDraftThread(input.threadId, cwd) : await app.startSkillDraftThread(cwd);
         threadId = String(field(thread, "id") || "");
         const raw = await app.generateSkillDraft(threadId, skillDraftPrompt(input), SKILL_DRAFT_OUTPUT_SCHEMA, input.model, input.effort);
@@ -241,6 +317,39 @@ async function generateCodexSkillDraftNow(emit: AgentEmit, cwd: string, input: C
         return parseSkillDraft(value, "Codex", input.source === "canvas" ? canvasPrivateValues(input.snapshot) : []);
     } finally {
         if (threadId) await app.closeSkillDraftThread(threadId).catch((error) => logger.warn("Failed to release Skill draft thread", { threadId, error }));
+    }
+}
+
+/** 在发出有副作用的 resume/fork 之前，通过只读元数据核验线程归属。 */
+export async function verifyThreadOwnership(app: Pick<CodexAppClient, "readThread" | "listThreads">, threadId: string, cwd?: string) {
+    if (!cwd) return;
+    try {
+        const result = await app.readThread(threadId, false);
+        assertThreadWorkspace(field(result, "thread") || {}, cwd);
+        return;
+    } catch (error) {
+        if (!isRecoverableThreadError(error)) throw error;
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        for (let page = 0; page < 20; page += 1) {
+            const listed = await app.listThreads({
+                limit: 100,
+                sortKey: "updated_at",
+                sortDirection: "desc",
+                sourceKinds: ["cli", "vscode", "appServer", "exec"],
+                cwd,
+                ...(cursor ? { cursor } : {}),
+            });
+            const entries = Array.isArray(field(listed, "data")) ? (field(listed, "data") as unknown[]) : [];
+            const match = entries.find((entry) => String(field(entry, "id") || "") === threadId);
+            if (match && threadInWorkspace(match, cwd)) return;
+            const nextCursor = String(field(listed, "nextCursor") || "");
+            if (!nextCursor || seenCursors.has(nextCursor)) break;
+            seenCursors.add(nextCursor);
+            cursor = nextCursor;
+        }
+        if (/no rollout found/i.test(errorMessage(error))) throw error;
+        throw new Error("该 Codex 会话不属于当前画布工作空间");
     }
 }
 
@@ -263,7 +372,8 @@ async function loadCodexHistory(emit: AgentEmit, threadId: string, cwd?: string)
 }
 
 /** 恢复线程并统一校验工作空间与进程内活动线程。 */
-async function resumeLoadedThread(app: CodexAppClient, threadId: string, cwd?: string, permissionMode: AgentPermissionMode = "request", updateLoaded = true, preheat = false) {
+export async function resumeLoadedThread(app: Pick<CodexAppClient, "readThread" | "listThreads" | "resumeThread">, threadId: string, cwd?: string, permissionMode: AgentPermissionMode = "request", updateLoaded = true, preheat = false) {
+    await verifyThreadOwnership(app, threadId, cwd);
     const thread = await app.resumeThread(threadId, cwd, permissionMode, preheat);
     assertThreadWorkspace(thread, cwd);
     if (updateLoaded) loadedThreadIds.set(cwdKey(cwd), String(field(thread, "id") || threadId));
@@ -275,35 +385,53 @@ async function getCodexApp(emit: AgentEmit, cwd?: string) {
     const key = cwdKey(cwd);
     const existing = codexApps.get(key);
     if (existing) {
-        if (!existing.isBusy() && await existing.hasConfigChanged()) {
+        if (existing.isClosed()) {
             if (codexApps.get(key) === existing) {
-                if (existing.isBusy()) return existing;
                 codexApps.delete(key);
                 loadedThreadIds.delete(key);
-                existing.close();
             }
         } else {
-            return existing;
+            const release = existing.acquireLease();
+            try {
+                if (!existing.hasActiveWork() && await existing.hasConfigChanged()) {
+                    if (codexApps.get(key) === existing) {
+                        if (!existing.hasActiveWork()) {
+                            codexApps.delete(key);
+                            loadedThreadIds.delete(key);
+                            existing.close();
+                        } else if (!existing.isClosed()) {
+                            return existing;
+                        }
+                    }
+                } else if (codexApps.get(key) === existing && !existing.isClosed()) {
+                    return existing;
+                }
+            } finally {
+                release();
+            }
         }
     }
     let codexAppStart = codexAppStarts.get(key);
     if (!codexAppStart) {
-        let startedClient: CodexAppClient | undefined;
-        const startPromise = CodexAppClient.start(emit, () => {
-            if (!startedClient || codexApps.get(key) === startedClient) {
+        evictIdleCodexApps();
+        if (codexApps.size + codexAppStarts.size >= codexMaxApps) {
+            if (!evictLruIdleCodexApp()) {
+                throw new AgentConcurrencyError("当前 Codex 实例已达上限，请稍后重试");
+            }
+        }
+        const startPromise = CodexAppClient.start(emit, (exitedClient) => {
+            if (codexApps.get(key) === exitedClient) {
                 codexApps.delete(key);
                 loadedThreadIds.delete(key);
             }
             if (codexAppStarts.get(key) === startPromise) codexAppStarts.delete(key);
-        }, eventHistoryFor(cwd), workspaceIdForCwd(cwd)).then((client) => {
-            startedClient = client;
-            return client;
-        });
+        }, eventHistoryFor(cwd), runtimeScopeFromCwd(cwd));
         codexAppStart = startPromise;
         codexAppStarts.set(key, codexAppStart);
     }
     try {
         const codexApp = await codexAppStart;
+        if (codexApp.isClosed()) throw new CodexReportedError("Codex app-server 在初始化完成前已退出");
         codexApps.set(key, codexApp);
         return codexApp;
     } finally {
@@ -325,12 +453,6 @@ function cwdKey(cwd?: string) {
     return cwd ? (process.platform === "win32" ? path.resolve(cwd).toLowerCase() : path.resolve(cwd)) : "__default__";
 }
 
-/** 从 Codex 工作目录提取 Infinite Canvas workspace ID，供 MCP 转发复用。 */
-function workspaceIdForCwd(cwd?: string) {
-    const id = cwd ? path.basename(path.resolve(cwd)) : "";
-    return /^[0-9a-f-]{36}$/i.test(id) ? id : undefined;
-}
-
 /** 校验线程是否属于指定工作空间。 */
 function assertThreadWorkspace(thread: unknown, cwd?: string) {
     if (!cwd || threadInWorkspace(thread, cwd)) return;
@@ -349,16 +471,25 @@ function samePath(left: string, right: string) {
     return normalize(left) === normalize(right);
 }
 
-/** 将图片附件写入临时文件供 Codex 读取。 */
-async function writeAttachmentFiles(attachments: AgentAttachment[]) {
-    return await Promise.all(attachments.filter((item) => item.dataUrl?.startsWith("data:image/")).map(writeAttachmentFile));
+/** 将图片附件写入本轮独立临时目录供 Codex 读取，部分失败时清理已写文件。 */
+export async function writeAttachmentFiles(attachments: AgentAttachment[]) {
+    const images = attachments.filter((item) => item.dataUrl?.startsWith("data:image/"));
+    if (!images.length) return { dir: "", files: [] as string[] };
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "infinite-canvas-attachments-"));
+    const results = await Promise.allSettled(images.map((item, index) => writeAttachmentFile(item, dir, index)));
+    const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (rejected) {
+        await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        throw rejected.reason;
+    }
+    return { dir, files: results.map((result) => (result as PromiseFulfilledResult<string>).value) };
 }
 
-/** 将单个 Data URL 图片附件写入临时文件。 */
-async function writeAttachmentFile(item: AgentAttachment) {
+/** 将单个 Data URL 图片附件写入临时目录。 */
+async function writeAttachmentFile(item: AgentAttachment, dir: string, index: number) {
     const [, meta = "", data = ""] = item.dataUrl?.match(/^data:([^;]+);base64,(.+)$/) || [];
     if (!data) throw new Error(`图片附件无效：${item.name || "未命名图片"}`);
-    const file = path.join(os.tmpdir(), `infinite-canvas-${Date.now()}-${Math.random().toString(16).slice(2)}.${imageExt(meta || item.type)}`);
+    const file = path.join(dir, `attachment-${index + 1}.${imageExt(meta || item.type)}`);
     await fs.writeFile(file, Buffer.from(data, "base64"));
     return file;
 }

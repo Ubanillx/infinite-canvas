@@ -4,8 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import { once } from "node:events";
-import test, { after } from "node:test";
+import { EventEmitter, once } from "node:events";
+import test, { after, type TestContext } from "node:test";
 
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { Compile } from "typebox/compile";
@@ -13,9 +13,9 @@ import { Compile } from "typebox/compile";
 import { toolDescriptions, toolInputSchemas, toolNames } from "../../canvas/schemas.js";
 import { createReadSkillTool, loadPiSkills, piSkillSummaries, resolveExplicitSkill, setPiSkillEnabled, skillsFingerprint, skillsPromptBlock } from "./skills.js";
 import { buildPiTools, piToolSchema } from "./tools.js";
-import { PiThreadStore, readPiThread, settledTurnIds, threadMessages } from "./store.js";
+import { PiThreadStore, piThreadStoreFor, readPiThread, settledTurnIds, threadMessages } from "./store.js";
 import { piModelOptions, readPiChannels, resolvePiModel, type PiChannel } from "./model.js";
-import { compactPiThread, generatePiSkillDraft, interruptPiTurn, releasePiRuntime, runPiTurn } from "./engine.js";
+import { compactPiThread, generatePiSkillDraft, interruptPiTurn, piRuntimeCount, releasePiRuntime, reservePiSlot, runPiTurn, sweepIdlePiRuntimes } from "./engine.js";
 import { CanvasSession } from "../../canvas/session.js";
 
 const temporaryDirectories: string[] = [];
@@ -79,6 +79,21 @@ test("会话存储可创建、追加轮次并读取", async () => {
     assert.equal((await store.list())[0].preview, "在的");
 });
 
+test("共享 Pi 存储可并发创建会话并追加同一会话的轮次", async () => {
+    const cwd = await temporaryWorkspace();
+    const store = piThreadStoreFor(cwd);
+    assert.equal(piThreadStoreFor(`${cwd}${path.sep}.`), store);
+    const threads = await Promise.all(Array.from({ length: 8 }, () => piThreadStoreFor(cwd).create()));
+    const turns = threads.map(({ id }, index) => ({ turnId: id, userText: `turn-${index}`, startedAt: index + 1, status: "completed" as const, messages: [] }));
+    await Promise.all(turns.flatMap((turn, index) => [
+        piThreadStoreFor(cwd).saveTurn(threads[0].id, turn, []),
+        ...(index ? [piThreadStoreFor(cwd).saveTurn(threads[index].id, turn, [])] : []),
+    ]));
+    assert.deepEqual((await store.read(threads[0].id))?.turns, turns);
+    assert.deepEqual(await Promise.all(threads.slice(1).map(async ({ id }) => (await store.read(id))?.turns)), turns.slice(1).map((turn) => [turn]));
+    assert.deepEqual((await fs.readdir(store.root())).sort(), threads.map(({ id }) => `${id}.json`).sort());
+});
+
 test("未知版本的会话文件不会被当成空会话覆盖", async () => {
     const workspace = await temporaryWorkspace();
     const store = new PiThreadStore(workspace);
@@ -105,6 +120,48 @@ test("损坏和不存在的 Pi 会话拒绝追加，不覆盖原文件", async (
     await runPiTurn("继续", (_type, payload) => events.push(payload as Record<string, any>), [], { cwd: workspace, threadId: created.id, session: new CanvasSession() });
     assert.ok(events.some((event) => event.type === "error" && String(event.message).includes("无法读取")), "不得把损坏的旧会话当成新会话发送");
     assert.equal(await fs.readFile(file, "utf8"), "{corrupt-json");
+});
+
+test("Pi 保存失败会清理临时文件、发出失败终态并驱逐运行时", async (t) => {
+    const dataDir = await temporaryWorkspace();
+    const cwd = await temporaryWorkspace();
+    const previous = process.env.INFINITE_CANVAS_DATA_DIR;
+    process.env.INFINITE_CANVAS_DATA_DIR = dataDir;
+    const server = createServer(async (_req, res) => {
+        for await (const _ of _req) { /* consume request */ }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "test-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+        chunk({ role: "assistant" });
+        chunk({ content: "saved response" });
+        chunk({}, "stop");
+        res.end("data: [DONE]\n\n");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const store = new PiThreadStore(cwd);
+    const thread = await store.create();
+    const originalRename = fs.rename;
+    const renameFailure = t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+        if (String(args[1]).endsWith(`${thread.id}.json`)) throw new Error("disk commit failed");
+        return originalRename(...args);
+    });
+    try {
+        await fs.writeFile(path.join(dataDir, "config.json"), JSON.stringify({ config: { channels: [{ id: "test", name: "Test", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, apiKey: "test-key", apiFormat: "ark", models: [{ name: "test-model", capability: "text" }] }] } }));
+        const events: Array<Record<string, any>> = [];
+        await runPiTurn("trigger save failure", (_type, payload) => events.push(payload as Record<string, any>), [], { cwd, threadId: thread.id, session: new CanvasSession() });
+        assert.ok(events.some((event) => event.type === "error" && /保存对话记录失败.*disk commit failed/.test(event.message)));
+        const completed = events.find((event) => event.type === "turn.completed");
+        assert.equal(completed?.status, "failed");
+        assert.match(completed?.error?.message || "", /保存对话记录失败/);
+        assert.equal(piRuntimeCount(), 0);
+        assert.deepEqual((await fs.readdir(store.root())).filter((name) => name.includes(".tmp")), []);
+    } finally {
+        renameFailure.mock.restore();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        if (previous === undefined) delete process.env.INFINITE_CANVAS_DATA_DIR;
+        else process.env.INFINITE_CANVAS_DATA_DIR = previous;
+    }
 });
 
 test("非法 threadId 不会读写文件系统", async () => {
@@ -150,6 +207,36 @@ test("兼容渠道才会进入 pi 模型列表", async () => {
         assert.equal(options[0].displayName, "m1（开放）");
     } finally {
         process.env.INFINITE_CANVAS_DATA_DIR = previous;
+    }
+});
+
+test("渠道配置按 stat 复用解析结果并在更改、损坏和删除后刷新", async (t) => {
+    const dir = await temporaryWorkspace();
+    const previous = process.env.INFINITE_CANVAS_DATA_DIR;
+    process.env.INFINITE_CANVAS_DATA_DIR = dir;
+    const file = path.join(dir, "config.json");
+    const config = (id: string) => JSON.stringify({ config: { channels: [{ id, baseUrl: "https://example.com", apiKey: "test-key", models: [{ name: "test-model", capability: "text" }] }] } });
+    const read = t.mock.method(fs, "readFile");
+    const readCount = () => read.mock.calls.filter(({ arguments: args }) => args[0] === file).length;
+    try {
+        await fs.writeFile(file, config("original"));
+        const results = await Promise.all(Array.from({ length: 8 }, () => readPiChannels()));
+        assert.ok(results.every((channels) => channels[0]?.id === "original"));
+        assert.equal((await readPiChannels())[0]?.id, "original");
+        assert.equal(readCount(), 1);
+        await fs.writeFile(file, config("replaced"));
+        assert.equal((await readPiChannels())[0]?.id, "replaced");
+        assert.equal(readCount(), 2);
+        await fs.writeFile(file, "{invalid JSON");
+        assert.deepEqual(await readPiChannels(), []);
+        await fs.rm(file);
+        assert.deepEqual(await readPiChannels(), []);
+        await fs.writeFile(file, config("recreated"));
+        assert.equal((await readPiChannels())[0]?.id, "recreated");
+    } finally {
+        read.mock.restore();
+        if (previous === undefined) delete process.env.INFINITE_CANVAS_DATA_DIR;
+        else process.env.INFINITE_CANVAS_DATA_DIR = previous;
     }
 });
 
@@ -299,6 +386,117 @@ test("Pi Chat Completions 适配器覆盖成功、工具往返、上游错误、
             });
         }
     } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        if (previous === undefined) delete process.env.INFINITE_CANVAS_DATA_DIR;
+        else process.env.INFINITE_CANVAS_DATA_DIR = previous;
+    }
+});
+
+test("Pi 工作区并发、排队取消和运行时恢复", { timeout: 15000 }, async (t: TestContext) => {
+    const dataDir = await temporaryWorkspace();
+    const previous = process.env.INFINITE_CANVAS_DATA_DIR;
+    process.env.INFINITE_CANVAS_DATA_DIR = dataDir;
+    const arrivals = new EventEmitter();
+    const requests = new Map<string, { body: any; finish: () => void }>();
+    const server = createServer(async (req, res) => {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const input = JSON.parse(body);
+        const prompt = input.messages.filter((message: any) => message.role === "user").at(-1).content;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: "test", object: "chat.completion.chunk", created: 1, model: "test-model", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+        chunk({ role: "assistant" });
+        requests.set(prompt, { body: input, finish: () => {
+            if (res.destroyed) return;
+            chunk({ content: `reply-${prompt}` });
+            chunk({}, "stop");
+            res.end("data: [DONE]\n\n");
+        } });
+        arrivals.emit(prompt);
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const wait = async (prompt: string) => { if (!requests.has(prompt)) await once(arrivals, prompt); };
+    const cwdA = await temporaryWorkspace();
+    const cwdB = await temporaryWorkspace();
+    const session = new CanvasSession();
+    const threadA = await piThreadStoreFor(cwdA).create();
+    const threadB = await piThreadStoreFor(cwdB).create();
+    const eventsA: any[] = [];
+    const eventsB: any[] = [];
+    const send = (cwd: string, threadId: string, prompt: string, events: any[], options: { controller?: AbortController; reservation?: ReturnType<typeof reservePiSlot>; onFinish?: () => void } = {}) =>
+        runPiTurn(prompt, (_type, payload) => events.push(payload), [], { cwd, threadId, session, ...options });
+    try {
+        const port = (server.address() as { port: number }).port;
+        await fs.writeFile(path.join(dataDir, "config.json"), JSON.stringify({ config: { channels: [{ id: "test", name: "Test", baseUrl: `http://127.0.0.1:${port}`, apiKey: "test-key", apiFormat: "ark", models: [{ name: "test-model", capability: "text" }] }] } }));
+        await t.test("不同工作区同时请求并隔离事件，活跃运行时不会被淘汰", async () => {
+            const a = send(cwdA, threadA.id, "parallel-A", eventsA);
+            const b = send(cwdB, threadB.id, "parallel-B", eventsB);
+            await Promise.all([wait("parallel-A"), wait("parallel-B")]);
+            sweepIdlePiRuntimes(Date.now() + 1000, 0, 0);
+            assert.equal(piRuntimeCount(), 2);
+            requests.get("parallel-B")!.finish();
+            await b;
+            assert.ok(!eventsA.some((event) => event.type === "turn.completed"));
+            requests.get("parallel-A")!.finish();
+            await a;
+            assert.ok(eventsA.some((event) => event.item?.text === "reply-parallel-A"));
+            assert.ok(eventsB.some((event) => event.item?.text === "reply-parallel-B"));
+            assert.ok(eventsA.every((event) => !JSON.stringify(event).includes("reply-parallel-B")));
+            assert.ok(eventsB.every((event) => !JSON.stringify(event).includes("reply-parallel-A")));
+        });
+        await t.test("同一工作区的请求严格串行", async () => {
+            const a = send(cwdA, threadA.id, "serial-first", []);
+            await wait("serial-first");
+            const bEvents: any[] = [];
+            const b = send(cwdA, threadA.id, "serial-second", bEvents);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.equal(requests.has("serial-second"), false);
+            requests.get("serial-first")!.finish();
+            await a;
+            await wait("serial-second");
+            assert.ok(bEvents.some((event) => event.type === "turn.started"));
+            requests.get("serial-second")!.finish();
+            await b;
+        });
+        await t.test("取消排队任务只影响指定工作区", async () => {
+            const events: any[] = [];
+            const a = send(cwdA, threadA.id, "abort-active", events);
+            const bEvents: any[] = [];
+            const b = send(cwdB, threadB.id, "abort-other", bEvents);
+            await Promise.all([wait("abort-active"), wait("abort-other")]);
+            let finished = 0;
+            const controller = new AbortController();
+            const reservation = reservePiSlot(cwdA, controller.signal);
+            const queued = send(cwdA, threadA.id, "abort-queued", events, { controller, reservation, onFinish: () => { finished++; } });
+            assert.equal(interruptPiTurn(cwdA), true);
+            await Promise.all([a, queued]);
+            assert.equal(finished, 1);
+            assert.equal(requests.has("abort-queued"), false);
+            assert.ok(events.some((event) => event.type === "turn.completed" && event.status === "interrupted"));
+            assert.ok(!bEvents.some((event) => event.type === "turn.completed"));
+            requests.get("abort-other")!.finish();
+            await b;
+            assert.equal(bEvents.find((event) => event.type === "turn.completed")?.status, "completed");
+        });
+        await t.test("淘汰后从磁盘恢复上下文", async () => {
+            sweepIdlePiRuntimes(Date.now() + 1000, 0, 0);
+            assert.equal(piRuntimeCount(), 0);
+            const resumed = send(cwdB, threadB.id, "resume-history", []);
+            await wait("resume-history");
+            const transcript = JSON.stringify(requests.get("resume-history")!.body.messages);
+            assert.match(transcript, /parallel-B/);
+            assert.match(transcript, /reply-parallel-B/);
+            requests.get("resume-history")!.finish();
+            await resumed;
+            assert.ok((await piThreadStoreFor(cwdB).read(threadB.id))!.turns.some((turn) => turn.userText === "resume-history" && turn.status === "completed"));
+        });
+    } finally {
+        interruptPiTurn(cwdA);
+        interruptPiTurn(cwdB);
+        releasePiRuntime(cwdA, threadA.id);
+        releasePiRuntime(cwdB, threadB.id);
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         if (previous === undefined) delete process.env.INFINITE_CANVAS_DATA_DIR;

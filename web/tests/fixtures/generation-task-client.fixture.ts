@@ -128,6 +128,23 @@ test("workbench and canvas lists use explicit separate sources", async () => {
     expect(new URL(urls[2], "http://localhost").searchParams.get("projectId")).toBe("project / 1");
 });
 
+test("listing all workbench kinds uses one scoped request and preserves pending intents", async () => {
+    const items = [task, { ...task, id: "video-task", requestId: "video-request", kind: "video" }, { ...task, id: "audio-task", requestId: "audio-request", kind: "audio" }];
+    pending.set(`${workspace.id}:${input.kind}`, input);
+    const urls: string[] = [];
+    globalThis.fetch = async (url, init) => {
+        urls.push(String(url));
+        expect(new Headers(init?.headers).get("x-infinite-canvas-workspace")).toBe(workspace.id);
+        return Response.json({ items });
+    };
+    expect(await listGenerationTasks(workspace.id)).toEqual(items);
+    expect(urls).toHaveLength(1);
+    const query = new URL(urls[0], "http://localhost").searchParams;
+    expect(query.get("source")).toBe("workbench");
+    expect(query.has("kind")).toBe(false);
+    expect(pending.get(`${workspace.id}:${input.kind}`)).toEqual(input);
+});
+
 test("canvas receipt loss is reconciled with a read scoped to the same target", async () => {
     const canvasTarget = { projectId: "project", nodeId: "node" };
     globalThis.fetch = async (url, init) => {

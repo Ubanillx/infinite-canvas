@@ -27,6 +27,7 @@ export type PiResolvedModel = { model: Model<any>; apiKey: string; contextWindow
 const MODEL_SEPARATOR = "::";
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
+const channelConfigCache = new Map<string, { signature: string; channels: PiChannel[] | Promise<PiChannel[]> }>();
 const modelDiscoveryCache = new Map<string, PiChannelModel[]>();
 const modelDiscoveryPending = new Map<string, Promise<PiChannelModel[]>>();
 const catalog = new Map<string, Model<any>>();
@@ -45,44 +46,58 @@ export function serverConfigFile() {
 
 /** 读取服务器配置里带密钥的渠道；读取失败时返回空数组，由调用方提示未配置。 */
 export async function readPiChannels(refreshModels = false): Promise<PiChannel[]> {
+    const file = serverConfigFile();
+    let cached = channelConfigCache.get(file);
     try {
-        const raw = JSON.parse(await fs.readFile(serverConfigFile(), "utf8")) as { config?: { channels?: unknown } };
-        const rows = Array.isArray(raw.config?.channels) ? raw.config.channels : [];
-        const channels = rows.flatMap((item): PiChannel[] => {
-            if (!item || typeof item !== "object") return [];
-            const channel = item as Record<string, unknown>;
-            const baseUrl = typeof channel.baseUrl === "string" ? channel.baseUrl.trim() : "";
-            const apiKey = typeof channel.apiKey === "string" ? channel.apiKey : "";
-            const configuredModels = Array.isArray(channel.models) ? channel.models.flatMap((model): PiChannelModel[] => {
-                const value = model && typeof model === "object" ? model as Record<string, unknown> : {};
-                const name = typeof value.name === "string" ? value.name.trim() : "";
-                if (!name) return [];
-                const endpointTypes = Array.isArray(value.endpointTypes) ? value.endpointTypes.map(String) : undefined;
-                return [{
-                    name,
-                    capability: String(value.capability || ""),
-                    ...(typeof value.apiFormat === "string" ? { apiFormat: value.apiFormat } : {}),
-                    ...(endpointTypes?.length ? { endpointTypes } : {}),
-                    ...(numberValue(value.contextWindow) ? { contextWindow: numberValue(value.contextWindow) } : {}),
-                    ...(numberValue(value.maxTokens) ? { maxTokens: numberValue(value.maxTokens) } : {}),
-                    ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
-                    ...(Array.isArray(value.input) ? { input: value.input.filter((input): input is "text" | "image" => input === "text" || input === "image") } : {}),
-                }];
-            }) : [];
-            if (!baseUrl || !apiKey) return [];
-            const apiFormat = String(channel.apiFormat || "openai");
-            return [{ id: String(channel.id || ""), name: String(channel.name || ""), baseUrl, apiKey, apiFormat, models: configuredModels }];
-        });
+        const info = await fs.stat(file, { bigint: true });
+        const signature = `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+        cached = channelConfigCache.get(file);
+        if (cached?.signature !== signature) {
+            cached = { signature, channels: parsePiChannels(file) };
+            channelConfigCache.set(file, cached);
+        }
+        const channels = await cached.channels;
+        cached.channels = channels;
         const resolved = await Promise.all(channels.map(async (channel) => {
             const discovered = await discoverModels(channel, refreshModels);
-            if (!discovered.length) return channel;
-            return { ...channel, models: mergeModels(channel.models, discovered) };
+            return { ...channel, models: discovered.length ? mergeModels(channel.models, discovered) : channel.models };
         }));
         return resolved.filter((channel) => channel.models.length);
     } catch (error) {
+        if (channelConfigCache.get(file) === cached) channelConfigCache.delete(file);
         logger.debug("Pi channels unavailable", { error: errorMessage(error) });
         return [];
     }
+}
+
+async function parsePiChannels(file: string): Promise<PiChannel[]> {
+    const raw = JSON.parse(await fs.readFile(file, "utf8")) as { config?: { channels?: unknown } };
+    const rows = Array.isArray(raw.config?.channels) ? raw.config.channels : [];
+    return rows.flatMap((item): PiChannel[] => {
+        if (!item || typeof item !== "object") return [];
+        const channel = item as Record<string, unknown>;
+        const baseUrl = typeof channel.baseUrl === "string" ? channel.baseUrl.trim() : "";
+        const apiKey = typeof channel.apiKey === "string" ? channel.apiKey : "";
+        const configuredModels = Array.isArray(channel.models) ? channel.models.flatMap((model): PiChannelModel[] => {
+            const value = model && typeof model === "object" ? model as Record<string, unknown> : {};
+            const name = typeof value.name === "string" ? value.name.trim() : "";
+            if (!name) return [];
+            const endpointTypes = Array.isArray(value.endpointTypes) ? value.endpointTypes.map(String) : undefined;
+            return [{
+                name,
+                capability: String(value.capability || ""),
+                ...(typeof value.apiFormat === "string" ? { apiFormat: value.apiFormat } : {}),
+                ...(endpointTypes?.length ? { endpointTypes } : {}),
+                ...(numberValue(value.contextWindow) ? { contextWindow: numberValue(value.contextWindow) } : {}),
+                ...(numberValue(value.maxTokens) ? { maxTokens: numberValue(value.maxTokens) } : {}),
+                ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
+                ...(Array.isArray(value.input) ? { input: value.input.filter((input): input is "text" | "image" => input === "text" || input === "image") } : {}),
+            }];
+        }) : [];
+        if (!baseUrl || !apiKey) return [];
+        const apiFormat = String(channel.apiFormat || "openai");
+        return [{ id: String(channel.id || ""), name: String(channel.name || ""), baseUrl, apiKey, apiFormat, models: configuredModels }];
+    });
 }
 
 /** 列出可用于对话的文本模型；值与 web 端 `channelId::model` 编码保持一致。 */

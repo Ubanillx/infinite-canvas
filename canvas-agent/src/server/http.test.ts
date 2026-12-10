@@ -9,7 +9,7 @@ import test from "node:test";
 import express from "express";
 
 import { CanvasSession } from "../canvas/session.js";
-import { registerCanvasConnectionRoutes, runtimeWorkspaceId, setCors, withAttachmentContext } from "./http.js";
+import { permissionModeForRuntime, registerCanvasConnectionRoutes, resolveWorkspaceLocalFile, runtimeScope, runtimeWorkspaceId, setCors, withAttachmentContext } from "./http.js";
 
 test("turn context separates canvas image references from uploads and retains their input positions", () => {
     const [prompt, canvasRefs, uploads] = withAttachmentContext("处理图片", [
@@ -33,6 +33,90 @@ test("requests without a workspace ID use site even after a workspace request", 
     assert.equal(runtimeWorkspaceId({ headers: {}, query: {} }), "site");
     assert.equal(runtimeWorkspaceId({ headers: {}, query: { workspaceId } }), workspaceId);
     assert.equal(runtimeWorkspaceId({ headers: {}, query: { workspaceId: "invalid" } }), "site");
+});
+
+test("same workspace requests select separate user runtimes", () => {
+    const workspaceId = "11111111-1111-4111-8111-111111111111";
+    const firstUser = "22222222-2222-4222-8222-222222222222";
+    const secondUser = "33333333-3333-4333-8333-333333333333";
+    const first = runtimeScope({ headers: { "x-infinite-canvas-workspace": workspaceId, "x-infinite-canvas-user": firstUser }, query: {} });
+    const second = runtimeScope({ headers: { "x-infinite-canvas-workspace": workspaceId, "x-infinite-canvas-user": secondUser }, query: {} });
+    assert.notEqual(first.id, second.id);
+    assert.deepEqual([first.workspaceId, first.userId], [workspaceId, firstUser]);
+    assert.deepEqual([second.workspaceId, second.userId], [workspaceId, secondUser]);
+});
+
+test("runtime scope lowercases valid UUIDs and treats malformed UUIDs as site scope", () => {
+    const scope = runtimeScope({ headers: { "x-infinite-canvas-workspace": "11111111-1111-4111-8111-AAAAAAAAAAAA", "x-infinite-canvas-user": "22222222-2222-4222-8222-BBBBBBBBBBBB" }, query: {} });
+    assert.deepEqual([scope.workspaceId, scope.userId], ["11111111-1111-4111-8111-aaaaaaaaaaaa", "22222222-2222-4222-8222-bbbbbbbbbbbb"]);
+    assert.equal(runtimeScope({ headers: { "x-infinite-canvas-workspace": "------------------------------------" }, query: {} }).id, "site");
+});
+
+test("full permission is restricted by runtime scope unless explicitly enabled", (t) => {
+    const previous = process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION;
+    t.after(() => {
+        if (previous === undefined) delete process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION;
+        else process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION = previous;
+    });
+    delete process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION;
+    assert.equal(permissionModeForRuntime("full", "workspace-id"), "automatic");
+    assert.equal(permissionModeForRuntime("full", "site"), "full");
+    process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION = "1";
+    assert.equal(permissionModeForRuntime("full", "workspace-id"), "full");
+});
+
+test("workspace-local file resolution accepts in-root files and rejects traversal and external paths", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "canvas-http-workspace-"));
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "canvas-http-outside-"));
+    t.after(async () => {
+        await Promise.all([fs.rm(root, { recursive: true, force: true }), fs.rm(outside, { recursive: true, force: true })]);
+    });
+    const file = path.join(root, "input.txt");
+    const externalFile = path.join(outside, "secret.txt");
+    await fs.writeFile(file, "inside");
+    await fs.writeFile(externalFile, "outside");
+    assert.equal(await resolveWorkspaceLocalFile(root, file), await fs.realpath(file));
+    assert.equal(await resolveWorkspaceLocalFile(root, "../secret.txt"), null);
+    assert.equal(await resolveWorkspaceLocalFile(root, externalFile), null);
+
+    try {
+        const link = path.join(root, "external-link.txt");
+        await fs.symlink(externalFile, link);
+        assert.equal(await resolveWorkspaceLocalFile(root, link), null);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EPERM" && (error as NodeJS.ErrnoException).code !== "ENOTSUP") throw error;
+        t.diagnostic("Symlink creation is unavailable on this platform, so the symlink escape assertion was skipped.");
+    }
+});
+
+test("CanvasSession eviction requires no connection, busy work, or pending tool call", async (t) => {
+    const idle = new CanvasSession();
+    assert.equal(idle.isIdleForEviction(), true);
+
+    const connected = new CanvasSession();
+    const response = new EventEmitter() as EventEmitter & { writeHead: () => void; write: () => void; end: () => void };
+    response.writeHead = () => undefined;
+    response.write = () => undefined;
+    response.end = () => undefined;
+    connected.openEvents(new URL("http://localhost/events?clientId=connected"), response as unknown as ServerResponse);
+    t.after(() => response.emit("close"));
+    assert.equal(connected.isIdleForEviction(), false);
+    connected.setCodexState({ busy: true, threadId: "thread", turnId: "turn" });
+    response.emit("close");
+    assert.equal(connected.isIdleForEviction(), false);
+
+    const pendingSession = new CanvasSession();
+    const pendingResponse = new EventEmitter() as typeof response & { writes: string[] };
+    pendingResponse.writes = [];
+    pendingResponse.writeHead = () => undefined;
+    pendingResponse.write = (chunk: string) => { pendingResponse.writes.push(chunk); };
+    pendingResponse.end = () => pendingResponse.emit("close");
+    pendingSession.openEvents(new URL("http://localhost/events?clientId=pending"), pendingResponse as unknown as ServerResponse);
+    const pending = pendingSession.callTool("canvas_create_text_node", { text: "pending" });
+    t.after(() => pendingResponse.end());
+    assert.equal(pendingSession.isIdleForEviction(), false);
+    pendingResponse.end();
+    await assert.rejects(pending);
 });
 
 test("cross-origin workspace state preflight allows its workspace header", async (t) => {
@@ -59,6 +143,7 @@ test("cross-origin workspace state preflight allows its workspace header", async
     assert.equal(response.headers.get("access-control-allow-origin"), "http://localhost:3000");
     assert.equal(response.headers.get("access-control-allow-methods")?.toLowerCase().includes("post"), true);
     assert.equal(response.headers.get("access-control-allow-headers")?.toLowerCase().split(",").includes("x-infinite-canvas-workspace"), true);
+    assert.equal(response.headers.get("access-control-allow-headers")?.toLowerCase().split(",").includes("x-infinite-canvas-user"), false);
 });
 
 test("HTTP canvas state and receipts enforce connection generations and accept the original receipt after reconnect", async (t) => {

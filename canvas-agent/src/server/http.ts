@@ -1,22 +1,22 @@
 import { spawn } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { AsyncLocalStorage } from "node:async_hooks";
 import express, { type NextFunction, type Request, type Response } from "express";
 
 import { runClaudeTurn } from "../agent/claude.js";
 import { fileCenterFor, FILE_LIMITS, FileCenterError } from "../agent/file-center.js";
-import { compactPiThread, generatePiSkillDraft, interruptPiTurn, releasePiRuntime, runPiTurn } from "../agent/pi/engine.js";
+import { compactPiThread, generatePiSkillDraft, interruptPiTurn, releasePiRuntime, reservePiSlot, runPiTurn } from "../agent/pi/engine.js";
 import { piModelOptions, readPiChannels } from "../agent/pi/model.js";
 import { loadPiSkills, PiSkillError, piSkillSummaries, setPiSkillEnabled } from "../agent/pi/skills.js";
-import { PiThreadStore, readPiThread } from "../agent/pi/store.js";
+import { piThreadStoreFor, readPiThread } from "../agent/pi/store.js";
 import { archiveCodexThread, CodexSkillLookupError, compactCodexThread, configureCodexSkill, generateCodexSkillDraft, interruptCodexTurn, isRecoverableThreadError, listCodexModels, listCodexSkills, listCodexThreads, readCodexThread, resolveCodexApproval, resolveCodexSkill, resumeCodexThread, runCodexTurn, startCodexThread, summarizeCodexThread } from "../agent/codex.js";
 import type { CodexReasoningEffort, CodexSkillSelector } from "../agent/codex-protocol.js";
 import { messageMetadataStoreForWorkspace } from "../agent/message-metadata.js";
 import type { AgentAttachment, AgentPermissionMode } from "../agent/types.js";
 import { AGENT_PROTOCOL_VERSION, CanvasSession } from "../canvas/session.js";
-import { DEFAULT_PORT, ensureRequestWorkspace, ensureSiteWorkspace, loadConfig, saveConfig, updateRequestWorkspace, updateSiteWorkspace, type CanvasAgentConfig, type SiteWorkspaceConfig } from "../config.js";
+import { DEFAULT_PORT, ensureRequestWorkspace, ensureSiteWorkspace, loadConfig, normalizeUuid, saveConfig, updateRequestWorkspace, updateSiteWorkspace, type CanvasAgentConfig, type SiteWorkspaceConfig } from "../config.js";
 import { logger } from "../utils/logger.js";
+import { AgentConcurrencyError, envPositiveInt } from "../utils/concurrency.js";
 import { checkVersions } from "../version-check.js";
 import { SkillStore, SkillStoreError } from "../skills/store.js";
 import type { SkillDraftSource } from "../skills/draft.js";
@@ -36,10 +36,12 @@ export function startHttpServer() {
         skillStore: SkillStore;
         draftThreadStart: ReturnType<typeof startCodexThread> | null;
         skillDraftRunning: boolean;
+        lastActiveAt: number;
         emit: (type: string, payload: unknown) => void;
     };
-    const runtimeContext = new AsyncLocalStorage<WorkspaceRuntime>();
     const runtimes = new Map<string, WorkspaceRuntime>();
+    const requestRuntimes = new WeakMap<Request, WorkspaceRuntime>();
+    const runtimeIdleTtlMs = envPositiveInt("CANVAS_AGENT_PI_IDLE_TTL_MS", 30 * 60 * 1000);
     const initialRuntime: WorkspaceRuntime = {
         id: "site",
         workspace: initialWorkspace,
@@ -47,14 +49,26 @@ export function startHttpServer() {
         skillStore: new SkillStore(initialWorkspace.workspacePath),
         draftThreadStart: null,
         skillDraftRunning: false,
+        lastActiveAt: Date.now(),
         emit: () => undefined,
     };
     runtimes.set(initialRuntime.id, initialRuntime);
-    const currentRuntime = () => runtimeContext.getStore() || initialRuntime;
+    setInterval(() => {
+        const now = Date.now();
+        for (const [id, runtime] of runtimes) {
+            if (id === "site") continue;
+            if (runtime.draftThreadStart || runtime.skillDraftRunning) continue;
+            if (!runtime.session.isIdleForEviction() || now - runtime.lastActiveAt < runtimeIdleTtlMs) continue;
+            runtimes.delete(id);
+        }
+    }, 60_000).unref();
     const runtimeForWorkspace = (workspaceId: string, workspace: SiteWorkspaceConfig) => {
         const id = workspaceId || "site";
         const existing = runtimes.get(id);
-        if (existing) return existing;
+        if (existing) {
+            existing.lastActiveAt = Date.now();
+            return existing;
+        }
         const runtime: WorkspaceRuntime = {
             id,
             workspace,
@@ -62,6 +76,7 @@ export function startHttpServer() {
             skillStore: new SkillStore(workspace.workspacePath),
             draftThreadStart: null,
             skillDraftRunning: false,
+            lastActiveAt: Date.now(),
             emit: () => undefined,
         };
         runtime.emit = createEmitter(runtime);
@@ -69,15 +84,15 @@ export function startHttpServer() {
         return runtime;
     };
     const runtimeForRequest = (req: Request) => {
-        const id = runtimeWorkspaceId(req);
-        const workspace = id === "site" ? ensureSiteWorkspace(config) : ensureRequestWorkspace(config, id);
-        logger.debug("Workspace runtime selected", { requestWorkspaceId: id === "site" ? "" : id, runtimeId: id, workspacePath: workspace.workspacePath });
-        return runtimeForWorkspace(id, workspace);
-    };
-    /** 将 Agent 事件广播到所属线程或全部网页。 */
-    const emit = (type: string, payload: unknown) => {
-        const runtime = currentRuntime();
-        runtime.emit(type, payload);
+        const cached = requestRuntimes.get(req);
+        if (cached) return cached;
+        const scope = runtimeScope(req);
+        const id = scope.id;
+        const workspace = scope.workspaceId ? ensureRequestWorkspace(config, scope.workspaceId, scope.userId) : ensureSiteWorkspace(config);
+        logger.debug("Workspace runtime selected", { requestWorkspaceId: scope.workspaceId || "", runtimeId: id, workspacePath: workspace.workspacePath });
+        const runtime = runtimeForWorkspace(id, workspace);
+        requestRuntimes.set(req, runtime);
+        return runtime;
     };
     /** 创建绑定指定工作区的事件出口，供异步 Codex 回调使用。 */
     const createEmitter = (runtime: WorkspaceRuntime) => (type: string, payload: unknown) => {
@@ -104,34 +119,22 @@ export function startHttpServer() {
         threadId ? runtime.session.emitThread(type, threadId, data) : runtime.session.emitAll(type, data);
     };
     runtimes.forEach((runtime) => { runtime.emit = createEmitter(runtime); });
-    const session = new Proxy({} as CanvasSession, {
-        get(_target, property) {
-            const value = Reflect.get(currentRuntime().session, property);
-            return typeof value === "function" ? value.bind(currentRuntime().session) : value;
-        },
-    }) as CanvasSession;
-    const skillStore = new Proxy({} as SkillStore, {
-        get(_target, property) {
-            const value = Reflect.get(currentRuntime().skillStore, property);
-            return typeof value === "function" ? value.bind(currentRuntime().skillStore) : value;
-        },
-    }) as SkillStore;
     /** 保存并广播当前站点工作空间的活跃线程。 */
-    const setActiveThread = (activeThreadId: string, payload: Record<string, unknown> = {}, preserveConversation = false) => {
-        const runtime = currentRuntime();
+    const setActiveThreadFor = (runtime: WorkspaceRuntime, activeThreadId: string, payload: Record<string, unknown> = {}, preserveConversation = false) => {
+        const session = runtime.session;
         const engine = session.conversationStateSnapshot.engine;
         const patch = { activeThreadId: activeThreadId || undefined, engine, activeThreads: { ...runtime.workspace.activeThreads, [engine]: activeThreadId } };
         const workspace = runtime.id === "site"
             ? updateSiteWorkspace(config, patch)
-            : updateRequestWorkspace(config, runtime.id, patch);
+            : updateRequestWorkspace(config, runtime.id.split(":")[0], patch, runtime.id.split(":")[1]);
         runtime.workspace = workspace;
         if (!preserveConversation) session.activateConversation(activeThreadId, String(payload.sourceClientId || "") || undefined);
         if (!session.codexBusy && session.codexThreadId !== activeThreadId) session.setCodexState({ threadId: activeThreadId, turnId: "" });
         session.emitThread("workspace_changed", activeThreadId, { ...payload, activeThreadId, conversation: session.conversationStateSnapshot });
         return workspace;
     };
-    const prepareDraftThread = (clientId: string, permission: AgentPermissionMode, requestWorkspace = ensureSiteWorkspace(config)) => {
-        const runtime = currentRuntime();
+    const prepareDraftThreadFor = (runtime: WorkspaceRuntime, clientId: string, permission: AgentPermissionMode, requestWorkspace = runtime.workspace) => {
+        const session = runtime.session;
         if (runtime.draftThreadStart) return runtime.draftThreadStart;
         const workspace = requestWorkspace;
         const workspaceEmit = runtime.emit;
@@ -144,7 +147,7 @@ export function startHttpServer() {
                 const threadId = String((thread as Record<string, unknown>).id || "");
                 if (threadId && !runtime.workspace.activeThreadId) {
                     session.completeConversationPreparation(threadId);
-                    setActiveThread(threadId, { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
+                    setActiveThreadFor(runtime, threadId, { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
                 }
                 return thread;
             } catch (error) {
@@ -162,8 +165,8 @@ export function startHttpServer() {
         return prepared;
     };
     /** 恢复已有线程并等待完整 MCP 清单，供启动恢复和手动切换共用。 */
-    const prepareExistingThread = async (threadId: string, clientId = "", permission: AgentPermissionMode = "request", requestWorkspace = ensureSiteWorkspace(config)) => {
-        const runtime = currentRuntime();
+    const prepareExistingThreadFor = async (runtime: WorkspaceRuntime, threadId: string, clientId = "", permission: AgentPermissionMode = "request", requestWorkspace = runtime.workspace) => {
+        const session = runtime.session;
         const workspace = requestWorkspace;
         session.beginConversation({ conversationId: threadId, threadId, sourceClientId: clientId || undefined });
         runtime.emit("agent_bootstrap", { type: "codex.preparing", threadId, sourceClientId: clientId || undefined });
@@ -171,8 +174,8 @@ export function startHttpServer() {
         session.completeConversationPreparation(threadId);
         return result;
     };
-    const failPreparedConversation = (error: unknown, threadId: string, clientId = "") => {
-        const runtime = currentRuntime();
+    const failPreparedConversationFor = (runtime: WorkspaceRuntime, error: unknown, threadId: string, clientId = "") => {
+        const session = runtime.session;
         const text = error instanceof Error ? error.message : String(error);
         session.failConversationPreparation(text);
         runtime.emit("agent_bootstrap", { type: "codex.prepare_failed", threadId, sourceClientId: clientId || undefined, error: text });
@@ -198,7 +201,15 @@ export function startHttpServer() {
         if (req.method === "OPTIONS") return void res.json({});
         next();
     });
-    app.get("/health", (_req, res) => res.json(session.health()));
+    app.get("/health", (req, res) => {
+        const url = requestUrl(req, config);
+        if (validToken(req, url, config.token)) {
+            const existing = runtimes.get(runtimeScope(req).id);
+            if (existing) return void res.json(existing.session.health());
+            return void res.json({ ok: true, protocolVersion: AGENT_PROTOCOL_VERSION, hasCanvas: false, clients: 0, codexBusy: false });
+        }
+        return void res.json(initialRuntime.session.health());
+    });
     // This endpoint only exposes non-secret bootstrap metadata. Allow a short
     // browser cache so older clients cannot turn a reconnect loop into a
     // sustained request storm; current clients additionally deduplicate in
@@ -208,17 +219,25 @@ export function startHttpServer() {
         res.json({ ok: true, protocolVersion: AGENT_PROTOCOL_VERSION, url: config.url, hasToken: true });
     });
     app.use((req, res, next) => {
-        if (validToken(req, requestUrl(req, config), config.token)) return next();
-        res.status(401).json({ ok: false, error: "invalid token" });
+        if (!validToken(req, requestUrl(req, config), config.token)) {
+            return void res.status(401).json({ ok: false, error: "invalid token" });
+        }
+        const rawUser = String(req.headers["x-infinite-canvas-user"] || "").trim();
+        if (rawUser) {
+            const scope = runtimeScope(req);
+            if (!scope.workspaceId || !scope.userId) {
+                return void res.status(400).json({ ok: false, error: "工作区用户作用域无效" });
+            }
+        }
+        next();
     });
-    app.use((req, _res, next) => runtimeContext.run(runtimeForRequest(req), next));
     app.get("/events", (req, res) => {
         const workspace = requestWorkspace(config, req);
-        session.openEvents(requestUrl(req, config), res, workspace.activeThreadId || "");
+        runtimeForRequest(req).session.openEvents(requestUrl(req, config), res, workspace.activeThreadId || "");
     });
-    registerCanvasConnectionRoutes(app, session);
+    registerCanvasConnectionRoutes(app, (req) => runtimeForRequest(req).session);
     app.post("/agent/files", route(async (req, res) => {
-        const center = fileCenterFor(currentRuntime().workspace.workspacePath);
+        const center = fileCenterFor(runtimeForRequest(req).workspace.workspacePath);
         const name = String(req.query.name || "");
         if (!name.trim()) return res.status(400).json({ ok: false, error: "缺少文件名" });
         const declared = Number(req.headers["content-length"] || 0);
@@ -228,7 +247,7 @@ export function startHttpServer() {
         res.json({ ok: true, file });
     }));
     app.get("/agent/files/:fileId/content", route(async (req, res) => {
-        const center = fileCenterFor(currentRuntime().workspace.workspacePath);
+        const center = fileCenterFor(runtimeForRequest(req).workspace.workspacePath);
         const { file, data } = await center.read(routeParam(req.params.fileId));
         res.setHeader("Cache-Control", "no-store");
         // 附件类型来自客户端，禁止嗅探并把不确定的类型降级为二进制，避免本机服务被当成页面源。
@@ -236,24 +255,26 @@ export function startHttpServer() {
         res.type(safeContentType(file.type)).send(data);
     }));
     app.delete("/agent/files/:fileId", route(async (req, res) => {
-        const center = fileCenterFor(currentRuntime().workspace.workspacePath);
+        const center = fileCenterFor(runtimeForRequest(req).workspace.workspacePath);
         await center.removeFile(routeParam(req.params.fileId));
         res.json({ ok: true });
     }));
     app.get("/agent/attachments/:attachmentId", route(async (req, res) => {
-        const attachment = session.getTurnAttachment(String(req.query.clientId || ""), routeParam(req.params.attachmentId));
+        const attachment = runtimeForRequest(req).session.getTurnAttachment(String(req.query.clientId || ""), routeParam(req.params.attachmentId));
         const data = attachment.dataUrl.split(",", 2)[1];
         if (!data) throw new Error("图片附件内容无效");
         res.setHeader("Cache-Control", "no-store");
         res.type(attachment.type).send(Buffer.from(data, "base64"));
     }));
     app.get("/agent/message-assets/:messageKey/:assetFile", route(async (req, res) => {
-        const asset = await messageMetadataStoreForWorkspace(currentRuntime().workspace.workspacePath).readAsset(routeParam(req.params.messageKey), routeParam(req.params.assetFile));
+        const asset = await messageMetadataStoreForWorkspace(runtimeForRequest(req).workspace.workspacePath).readAsset(routeParam(req.params.messageKey), routeParam(req.params.assetFile));
         if (!asset) return void res.status(404).json({ ok: false, error: "message asset not found" });
         res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
         res.type(asset.contentType).send(asset.data);
     }));
     app.post("/agent/local-file/reveal", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        if (runtime.id !== "site") return res.status(403).json({ ok: false, error: "共享工作区不支持打开宿主机文件管理器" });
         const filePath = String(req.body?.path || "");
         if (!path.isAbsolute(filePath)) return res.status(400).json({ ok: false, error: "文件路径必须是绝对路径" });
         const file = await stat(filePath);
@@ -261,186 +282,211 @@ export function startHttpServer() {
         res.json({ ok: true });
     }));
     app.post("/agent/local-image", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
         const filePath = String(req.body?.path || "");
         if (!path.isAbsolute(filePath) || !/\.(?:avif|gif|jpe?g|png|webp)$/i.test(filePath)) return res.status(400).json({ ok: false, error: "图片路径无效" });
-        const file = await stat(filePath);
+        let targetPath = filePath;
+        if (runtime.id !== "site") {
+            const resolved = await resolveWorkspaceLocalFile(runtime.workspace.workspacePath, filePath);
+            if (!resolved) return res.status(403).json({ ok: false, error: "无权读取当前工作区之外的图片" });
+            targetPath = resolved;
+        }
+        const file = await stat(targetPath);
         if (!file.isFile()) return res.status(400).json({ ok: false, error: "图片文件无效" });
         res.setHeader("Cache-Control", "no-store");
-        res.type(path.extname(filePath)).send(await readFile(filePath));
+        res.type(path.extname(targetPath)).send(await readFile(targetPath));
     }));
-    app.post("/api/tools", route(async (req, res) => res.json({ ok: true, result: await session.callTool(req.body?.name, req.body?.input || {}) })));
-    app.get("/agent/codex/workspace", (_req, res) => {
-        const workspace = requestWorkspace(config, _req);
-        res.json({ ok: true, workspace, conversation: session.conversationStateSnapshot });
+    app.post("/api/tools", route(async (req, res) => res.json({ ok: true, result: await runtimeForRequest(req).session.callTool(req.body?.name, req.body?.input || {}) })));
+    app.get("/agent/codex/workspace", (req, res) => {
+        const workspace = requestWorkspace(config, req);
+        res.json({ ok: true, workspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot });
     });
     app.get("/agent/codex/models", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
         const workspace = requestWorkspace(config, req);
-        res.json({ ok: true, ...(await listCodexModels(emit, workspace.workspacePath)) });
+        res.json({ ok: true, ...(await listCodexModels(runtime.emit, workspace.workspacePath)) });
     }));
     app.get("/agent/codex/skills", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
         const workspace = requestWorkspace(config, req);
-        const result = await listCodexSkills(emit, workspace.workspacePath, String(req.query.forceReload || "") === "1");
-        res.json({ ok: true, data: result.skills.map((skill) => ({ ...skill, managed: skillStore.isManagedPath(skill.path) })), errors: result.errors });
+        const result = await listCodexSkills(runtime.emit, workspace.workspacePath, String(req.query.forceReload || "") === "1");
+        res.json({ ok: true, data: result.skills.map((skill) => ({ ...skill, managed: runtime.skillStore.isManagedPath(skill.path) })), errors: result.errors });
     }));
     app.post("/agent/:engine/skills/draft", piMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const engine = routeParam(req.params.engine);
         if (engine !== "codex" && engine !== "pi") return res.status(400).json({ ok: false, error: "不支持的引擎" });
         const workspace = requestWorkspace(config, req);
         const source = String(req.body?.source || "");
         if (source !== "conversation" && source !== "canvas") return res.status(400).json({ ok: false, error: "Skill 草稿来源无效" });
         const clientId = String(req.body?.clientId || "");
-        if (!clientId || !session.hasClient(clientId)) return res.status(409).json({ ok: false, error: "发起提炼的网页已断开，请重新连接后再试" });
+        if (!clientId || !runtimeForRequest(req).session.hasClient(clientId)) return res.status(409).json({ ok: false, error: "发起提炼的网页已断开，请重新连接后再试" });
         const model = String(req.body?.model || "") || undefined;
         const effort = reasoningEffort(req.body?.effort);
-        if (session.conversationStateSnapshot.engine !== engine) return res.status(409).json({ ok: false, error: "当前引擎已切换，请同步后重试" });
+        if (runtimeForRequest(req).session.conversationStateSnapshot.engine !== engine) return res.status(409).json({ ok: false, error: "当前引擎已切换，请同步后重试" });
         let input: SkillDraftSource;
         if (source === "conversation") {
             const threadId = String(req.body?.threadId || "");
             if (!threadId) return res.status(409).json({ ok: false, error: "当前没有可提炼的对话" });
             if (threadId !== (workspace.activeThreadId || "")) return res.status(409).json({ ok: false, error: "当前对话已在其他页面切换，请同步后重试" });
             if (engine === "codex") {
-                const history = await readCodexThread(emit, threadId, workspace.workspacePath);
+                const history = await readCodexThread(runtime.emit, threadId, workspace.workspacePath);
                 if (!history.messages.some((message) => message.role === "user" && message.turnId)) return res.status(409).json({ ok: false, error: "当前对话还没有可提炼的已完成内容" });
             }
             input = { source, threadId };
         } else {
-            const snapshot = session.canvasStateForClient(clientId);
+            const snapshot = runtimeForRequest(req).session.canvasStateForClient(clientId);
             if (!snapshot || (snapshot as Record<string, unknown>).hasCanvas === false) return res.status(409).json({ ok: false, error: "当前页面没有可提炼的画布" });
             input = { source, snapshot };
         }
-        const previousCodexState = session.codexStateSnapshot;
-        currentRuntime().skillDraftRunning = true;
+        const previousCodexState = runtimeForRequest(req).session.codexStateSnapshot;
+        runtime.skillDraftRunning = true;
         try {
-            session.setCodexState({ busy: true, threadId: workspace.activeThreadId || "", turnId: "" }, { preserveReplay: true });
+            runtimeForRequest(req).session.setCodexState({ busy: true, threadId: workspace.activeThreadId || "", turnId: "" }, { preserveReplay: true });
             const data = engine === "pi"
                 ? await generatePiSkillDraft(workspace.workspacePath, { ...input, model, effort })
-                : await generateCodexSkillDraft(emit, workspace.workspacePath, { ...input, model, effort });
-            if (!session.hasClient(clientId)) return res.status(409).json({ ok: false, error: "发起提炼的网页已断开，请重新连接后再试" });
+                : await generateCodexSkillDraft(runtime.emit, workspace.workspacePath, { ...input, model, effort });
+            if (!runtimeForRequest(req).session.hasClient(clientId)) return res.status(409).json({ ok: false, error: "发起提炼的网页已断开，请重新连接后再试" });
             return res.json({ ok: true, data });
         } finally {
-            currentRuntime().skillDraftRunning = false;
-            session.setCodexState(previousCodexState, { preserveReplay: true });
+            runtime.skillDraftRunning = false;
+            runtimeForRequest(req).session.setCodexState(previousCodexState, { preserveReplay: true });
         }
     }));
     app.get("/agent/skills/:name", route(async (req, res) => {
-        res.json({ ok: true, data: await skillStore.get(routeParam(req.params.name)) });
+        res.json({ ok: true, data: await runtimeForRequest(req).skillStore.get(routeParam(req.params.name)) });
     }));
     app.post("/agent/skills/import", piMutation(async (req, res) => {
-        const data = await skillStore.import(req.body?.files);
-        session.emitAll("skills_changed", { forceReload: true });
+        const data = await runtimeForRequest(req).skillStore.import(req.body?.files);
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.status(201).json({ ok: true, data });
     }));
     app.post("/agent/skills", piMutation(async (req, res) => {
-        const data = await skillStore.create(req.body);
-        session.emitAll("skills_changed", { forceReload: true });
+        const data = await runtimeForRequest(req).skillStore.create(req.body);
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.status(201).json({ ok: true, data });
     }));
     app.post("/agent/codex/skills/:name/enabled", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ ok: false, error: "Skill 启用状态无效" });
         const workspace = requestWorkspace(config, req);
         const selector = skillSelector(req.body);
         if (selector.name !== routeParam(req.params.name)) return res.status(400).json({ ok: false, error: "Skill 选择无效" });
-        const data = await configureCodexSkill(emit, workspace.workspacePath, selector, req.body.enabled);
-        session.emitAll("skills_changed", { forceReload: true });
+        const data = await configureCodexSkill(runtime.emit, workspace.workspacePath, selector, req.body.enabled);
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.json({ ok: true, data });
     }));
     app.post("/agent/skills/:name/delete", piMutation(async (req, res) => {
-        await skillStore.delete(routeParam(req.params.name), String(req.body?.expectedRevision || ""));
-        session.emitAll("skills_changed", { forceReload: true });
+        await runtimeForRequest(req).skillStore.delete(routeParam(req.params.name), String(req.body?.expectedRevision || ""));
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.json({ ok: true });
     }));
     app.post("/agent/skills/:name", piMutation(async (req, res) => {
-        const data = await skillStore.update(routeParam(req.params.name), req.body);
-        session.emitAll("skills_changed", { forceReload: true });
+        const data = await runtimeForRequest(req).skillStore.update(routeParam(req.params.name), req.body);
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.json({ ok: true, data });
     }));
     app.get("/agent/codex/threads", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
         const workspace = requestWorkspace(config, req);
-        const result = await listCodexThreads(emit, { cwd: workspace.workspacePath, searchTerm: String(req.query.searchTerm || "") });
-        res.json({ ok: true, workspace, conversation: session.conversationStateSnapshot, ...result });
+        const result = await listCodexThreads(runtime.emit, { cwd: workspace.workspacePath, searchTerm: String(req.query.searchTerm || "") });
+        res.json({ ok: true, workspace, conversation: runtime.session.conversationStateSnapshot, ...result });
     }));
     app.post("/agent/:engine/prepare", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const engine = routeParam(req.params.engine);
         if (engine !== "codex" && engine !== "pi") return res.status(400).json({ ok: false, error: "不支持的引擎" });
         const workspace = requestWorkspace(config, req);
         const clientId = String(req.body?.clientId || "");
-        const current = session.conversationStateSnapshot;
+        const current = runtimeForRequest(req).session.conversationStateSnapshot;
         if (current.engine === engine && current.threadId && ["ready", "warning", "running"].includes(current.status)) {
             return res.json({ ok: true, workspace, conversation: current });
         }
         const threadId = workspace.activeThreads?.[engine] || "";
-        session.beginConversation({ engine, threadId, sourceClientId: clientId });
+        runtimeForRequest(req).session.beginConversation({ engine, threadId, sourceClientId: clientId });
         try {
             if (engine === "pi") {
-                const store = new PiThreadStore(workspace.workspacePath);
+                const store = piThreadStoreFor(workspace.workspacePath);
                 const thread = threadId ? await store.read(threadId) : await store.create();
                 if (!thread) throw new Error("找不到该 Pi 会话，请新建会话");
-                session.completePiConversation(thread.id);
-                setActiveThread(thread.id, { sourceClientId: clientId }, true);
+                runtimeForRequest(req).session.completePiConversation(thread.id);
+                setActiveThreadFor(runtime, thread.id, { sourceClientId: clientId }, true);
             } else if (threadId) {
                 try {
-                    await prepareExistingThread(threadId, clientId, permissionMode(req.body?.permissionMode), workspace);
-                    setActiveThread(threadId, { sourceClientId: clientId }, true);
+                    await prepareExistingThreadFor(runtime, threadId, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);
+                    setActiveThreadFor(runtime, threadId, { sourceClientId: clientId }, true);
                 } catch (error) {
                     if (!isRecoverableThreadError(error)) throw error;
-                    session.beginConversation({ sourceClientId: clientId });
-                    setActiveThread("", { draftThread: true, sourceClientId: clientId }, true);
-                    await prepareDraftThread(clientId, permissionMode(req.body?.permissionMode), workspace);
+                    runtimeForRequest(req).session.beginConversation({ sourceClientId: clientId });
+                    setActiveThreadFor(runtime, "", { draftThread: true, sourceClientId: clientId }, true);
+                    await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);
                 }
             } else {
-                setActiveThread("", { draftThread: true, sourceClientId: clientId }, true);
-                await prepareDraftThread(clientId, permissionMode(req.body?.permissionMode), workspace);
+                setActiveThreadFor(runtime, "", { draftThread: true, sourceClientId: clientId }, true);
+                await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);
             }
-            res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: session.conversationStateSnapshot });
+            res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: runtimeForRequest(req).session.conversationStateSnapshot });
         } catch (error) {
-            failPreparedConversation(error, threadId, clientId);
+            failPreparedConversationFor(runtime, error, threadId, clientId);
             throw error;
         }
     }));
     app.post("/agent/codex/threads/new", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const clientId = String(req.body?.clientId || "");
-        session.beginConversation({ sourceClientId: clientId });
-        setActiveThread("", { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
-        const thread = await prepareDraftThread(clientId, permissionMode(req.body?.permissionMode), requestWorkspace(config, req));
-        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: session.conversationStateSnapshot, thread: summarizeCodexThread(thread), messages: [] });
+        runtimeForRequest(req).session.beginConversation({ sourceClientId: clientId });
+        setActiveThreadFor(runtime, "", { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
+        const thread = await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), requestWorkspace(config, req));
+        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: runtimeForRequest(req).session.conversationStateSnapshot, thread: summarizeCodexThread(thread), messages: [] });
     }));
     app.post("/agent/codex/threads/reset", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const clientId = String(req.body?.clientId || "");
-        session.beginConversation({ sourceClientId: clientId });
-        setActiveThread("", { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
-        await prepareDraftThread(clientId, permissionMode(req.body?.permissionMode), requestWorkspace(config, req));
-        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: session.conversationStateSnapshot });
+        runtimeForRequest(req).session.beginConversation({ sourceClientId: clientId });
+        setActiveThreadFor(runtime, "", { emptyThread: true, draftThread: true, sourceClientId: clientId }, true);
+        await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), requestWorkspace(config, req));
+        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: runtimeForRequest(req).session.conversationStateSnapshot });
     }));
     app.get("/agent/codex/threads/:threadId", route(async (req, res) => {
+        const runtime = runtimeForRequest(req);
         const workspace = requestWorkspace(config, req);
         const threadId = routeParam(req.params.threadId);
-        res.json({ ok: true, workspace, conversation: session.conversationStateSnapshot, ...(await readCodexThread(emit, threadId, workspace.workspacePath)) });
+        res.json({ ok: true, workspace, conversation: runtime.session.conversationStateSnapshot, ...(await readCodexThread(runtime.emit, threadId, workspace.workspacePath)) });
     }));
     app.post("/agent/codex/history/ack", (req, res) => {
         const threadId = String(req.body?.threadId || "");
         const turnIds = Array.isArray(req.body?.turnIds) ? req.body.turnIds.map(String) : [];
-        session.acknowledgeCodexHistory(threadId, turnIds);
+        runtimeForRequest(req).session.acknowledgeCodexHistory(threadId, turnIds);
         res.json({ ok: true });
     });
     app.post("/agent/codex/threads/:threadId/resume", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const threadId = routeParam(req.params.threadId);
         const clientId = String(req.body?.clientId || "");
         try {
-            const result = await prepareExistingThread(threadId, clientId, permissionMode(req.body?.permissionMode), requestWorkspace(config, req));
-            const nextWorkspace = setActiveThread(threadId, { sourceClientId: clientId }, true);
-            res.json({ ok: true, workspace: nextWorkspace, conversation: session.conversationStateSnapshot, ...result });
+            const result = await prepareExistingThreadFor(runtime, threadId, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), requestWorkspace(config, req));
+            const nextWorkspace = setActiveThreadFor(runtime, threadId, { sourceClientId: clientId }, true);
+            res.json({ ok: true, workspace: nextWorkspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot, ...result });
         } catch (error) {
-            failPreparedConversation(error, threadId, clientId);
+            failPreparedConversationFor(runtime, error, threadId, clientId);
             throw error;
         }
     }));
     app.post("/agent/codex/threads/:threadId/delete", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const workspace = requestWorkspace(config, req);
         const threadId = routeParam(req.params.threadId);
-        await archiveCodexThread(emit, threadId, workspace.workspacePath);
+        await archiveCodexThread(runtime.emit, threadId, workspace.workspacePath);
         await fileCenterFor(workspace.workspacePath).removeThread(threadId);
-        const nextWorkspace = setActiveThread(workspace.activeThreadId === threadId ? "" : workspace.activeThreadId || "", { sourceClientId: String(req.body?.clientId || "") });
-        res.json({ ok: true, workspace: nextWorkspace, conversation: session.conversationStateSnapshot });
+        const nextWorkspace = setActiveThreadFor(runtime, workspace.activeThreadId === threadId ? "" : workspace.activeThreadId || "", { sourceClientId: String(req.body?.clientId || "") });
+        res.json({ ok: true, workspace: nextWorkspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot });
     }));
     app.get("/agent/pi/models", route(async (_req, res) => {
         res.json({ ok: true, data: piModelOptions(await readPiChannels(true)) });
@@ -449,9 +495,9 @@ export function startHttpServer() {
         const workspace = requestWorkspace(config, req);
         const result = await loadPiSkills(workspace.workspacePath);
         const data = await Promise.all(piSkillSummaries(result.skills).map(async (skill) => {
-            const managed = skillStore.isManagedPath(skill.path);
+            const managed = runtimeForRequest(req).skillStore.isManagedPath(skill.path);
             if (managed) {
-                try { return { ...skill, managed, interface: (await skillStore.get(skill.name)).interface }; }
+                try { return { ...skill, managed, interface: (await runtimeForRequest(req).skillStore.get(skill.name)).interface }; }
                 catch (error) { result.errors.push({ path: skill.path, message: error instanceof Error ? error.message : "读取 Skill 元数据失败" }); }
             }
             return { ...skill, managed };
@@ -462,27 +508,27 @@ export function startHttpServer() {
         if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ ok: false, error: "Skill 启用状态无效" });
         const workspace = requestWorkspace(config, req);
         const data = await setPiSkillEnabled(workspace.workspacePath, routeParam(req.params.name), req.body.enabled);
-        session.emitAll("skills_changed", { forceReload: true });
+        runtimeForRequest(req).session.emitAll("skills_changed", { forceReload: true });
         res.json({ ok: true, data });
     }));
     app.get("/agent/pi/threads", route(async (req, res) => {
         const workspace = requestWorkspace(config, req);
-        res.json({ ok: true, workspace, conversation: session.conversationStateSnapshot, data: await new PiThreadStore(workspace.workspacePath).list() });
+        res.json({ ok: true, workspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot, data: await piThreadStoreFor(workspace.workspacePath).list() });
     }));
     app.get("/agent/pi/threads/:threadId", route(async (req, res) => {
         const workspace = requestWorkspace(config, req);
         const detail = await readPiThread(workspace.workspacePath, routeParam(req.params.threadId));
         if (!detail) return res.status(404).json({ ok: false, error: "找不到该 Pi 会话" });
-        res.json({ ok: true, workspace, conversation: session.conversationStateSnapshot, ...detail });
+        res.json({ ok: true, workspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot, ...detail });
     }));
     app.post("/agent/pi/threads/new", piMutation(async (req, res) => {
         const workspace = requestWorkspace(config, req);
         const clientId = String(req.body?.clientId || "");
-        session.bindClient(clientId);
-        const thread = await new PiThreadStore(workspace.workspacePath).create();
-        session.completePiConversation(thread.id);
-        setActiveThread(thread.id, { emptyThread: true, sourceClientId: clientId }, true);
-        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: session.conversationStateSnapshot, thread: { id: thread.id, preview: "", name: null, cwd: workspace.workspacePath, status: "idle", createdAt: thread.createdAt, updatedAt: thread.updatedAt }, messages: [] });
+        runtimeForRequest(req).session.bindClient(clientId);
+        const thread = await piThreadStoreFor(workspace.workspacePath).create();
+        runtimeForRequest(req).session.completePiConversation(thread.id);
+        setActiveThreadFor(runtimeForRequest(req), thread.id, { emptyThread: true, sourceClientId: clientId }, true);
+        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: runtimeForRequest(req).session.conversationStateSnapshot, thread: { id: thread.id, preview: "", name: null, cwd: workspace.workspacePath, status: "idle", createdAt: thread.createdAt, updatedAt: thread.updatedAt }, messages: [] });
     }));
     app.post("/agent/pi/threads/:threadId/resume", piMutation(async (req, res) => {
         const workspace = requestWorkspace(config, req);
@@ -490,31 +536,33 @@ export function startHttpServer() {
         const clientId = String(req.body?.clientId || "");
         const detail = await readPiThread(workspace.workspacePath, threadId);
         if (!detail) return res.status(404).json({ ok: false, error: "找不到该 Pi 会话" });
-        session.bindClient(clientId);
-        session.completePiConversation(threadId);
-        setActiveThread(threadId, { sourceClientId: clientId }, true);
-        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: session.conversationStateSnapshot, ...detail });
+        runtimeForRequest(req).session.bindClient(clientId);
+        runtimeForRequest(req).session.completePiConversation(threadId);
+        setActiveThreadFor(runtimeForRequest(req), threadId, { sourceClientId: clientId }, true);
+        res.json({ ok: true, workspace: requestWorkspace(config, req), conversation: runtimeForRequest(req).session.conversationStateSnapshot, ...detail });
     }));
     app.post("/agent/pi/threads/:threadId/delete", piMutation(async (req, res) => {
         const workspace = requestWorkspace(config, req);
         const threadId = routeParam(req.params.threadId);
-        await new PiThreadStore(workspace.workspacePath).remove(threadId);
+        await piThreadStoreFor(workspace.workspacePath).remove(threadId);
         releasePiRuntime(workspace.workspacePath, threadId);
         await fileCenterFor(workspace.workspacePath).removeThread(threadId);
-        const nextWorkspace = setActiveThread(workspace.activeThreadId === threadId ? "" : workspace.activeThreadId || "", { sourceClientId: String(req.body?.clientId || "") });
-        if (!nextWorkspace.activeThreadId) session.completePiConversation("");
-        res.json({ ok: true, workspace: nextWorkspace, conversation: session.conversationStateSnapshot });
+        const nextWorkspace = setActiveThreadFor(runtimeForRequest(req), workspace.activeThreadId === threadId ? "" : workspace.activeThreadId || "", { sourceClientId: String(req.body?.clientId || "") });
+        if (!nextWorkspace.activeThreadId) runtimeForRequest(req).session.completePiConversation("");
+        res.json({ ok: true, workspace: nextWorkspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot });
     }));
     app.post("/agent/pi/turn", piMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const attachments = Array.isArray(req.body?.attachments) ? (req.body.attachments as AgentAttachment[]) : [];
         const workspace = requestWorkspace(config, req);
         const prompt = String(req.body?.prompt || "");
         if (!prompt.trim()) return res.status(400).json({ ok: false, error: "请输入任务内容" });
         const clientId = String(req.body?.clientId || "");
-        if (!session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
+        if (!runtimeForRequest(req).session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
         const requestedThreadId = String(req.body?.threadId || "");
         const activeThreadId = workspace.activeThreadId || "";
-        const conversation = session.conversationStateSnapshot;
+        const conversation = runtimeForRequest(req).session.conversationStateSnapshot;
         const connectionId = String(req.body?.connectionId || "");
         const conversationId = String(req.body?.conversationId || "");
         const revision = Number(req.body?.expectedRevision);
@@ -528,18 +576,26 @@ export function startHttpServer() {
         const messageId = String(req.body?.messageId || Date.now());
         const messageText = String(req.body?.messageText || prompt || `发送了 ${attachments.length} 张图片`);
         const messageMetadata = await messageMetadataStoreForWorkspace(workspace.workspacePath).recordPending(messageId, req.body?.messageMetadata);
-        if (!session.isTurnAdmissionCurrent(clientId, connectionId, conversationId, revision)) {
+        if (!runtimeForRequest(req).session.isTurnAdmissionCurrent(clientId, connectionId, conversationId, revision)) {
             await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch(() => undefined);
-            return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接在任务准备期间已更换，请确认后重试", state: session.conversationStateSnapshot });
+            return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接在任务准备期间已更换，请确认后重试", state: runtimeForRequest(req).session.conversationStateSnapshot });
+        }
+        const controller = new AbortController();
+        let reservation: ReturnType<typeof reservePiSlot>;
+        try {
+            reservation = reservePiSlot(workspace.workspacePath, controller.signal);
+        } catch (error) {
+            await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch(() => undefined);
+            throw error;
         }
         logger.info("Pi turn accepted", { threadId: activeThreadId, model: req.body?.model || "default", promptLength: prompt.length, attachmentCount: attachments.length });
         // Pi 工具仍然回浏览器执行，因此和 Codex 一样把整轮绑定到发起页面。
-        session.bindClient(clientId);
-        session.markConversationRunning(activeThreadId);
-        session.setCodexState({ busy: true, threadId: activeThreadId, turnId: "" });
+        runtimeForRequest(req).session.bindClient(clientId);
+        runtimeForRequest(req).session.markConversationRunning(activeThreadId);
+        runtimeForRequest(req).session.setCodexState({ busy: true, threadId: activeThreadId, turnId: "" });
         try {
-            const attachmentRefs = session.setTurnAttachments(clientId, attachments);
-            session.emitThread("chat_message", activeThreadId, {
+            const attachmentRefs = runtimeForRequest(req).session.setTurnAttachments(clientId, attachments);
+            runtimeForRequest(req).session.emitThread("chat_message", activeThreadId, {
                 sourceClientId: clientId,
                 message: { id: `${activeThreadId}:pending:synthetic:user`, itemId: "synthetic:user", clientMessageId: messageId, threadId: activeThreadId, turnId: "", role: "user", text: messageText, ...messageMetadata },
             });
@@ -548,7 +604,7 @@ export function startHttpServer() {
                 const value = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : { value: payload };
                 const eventThreadId = String(value.threadId || value.thread_id || activeThreadId);
                 const eventTurnId = String(value.turnId || value.turn_id || turnId);
-                session.emitThread(type, eventThreadId, {
+                runtimeForRequest(req).session.emitThread(type, eventThreadId, {
                     ...value,
                     threadId: eventThreadId,
                     thread_id: eventThreadId,
@@ -559,39 +615,43 @@ export function startHttpServer() {
             void runPiTurn(withAttachmentContext(prompt, attachmentRefs), lifecycleEmit, attachments, {
                 threadId: activeThreadId,
                 cwd: workspace.workspacePath,
-                session,
+                session: runtime.session,
+                reservation,
+                controller,
                 model: String(req.body?.model || "") || undefined,
                 effort: req.body?.effort === "none" ? "none" : reasoningEffort(req.body?.effort),
                 ...(req.body?.skill ? { skill: req.body.skill as { name?: unknown; path?: unknown } } : {}),
                 messageText,
-                onStart: () => session.bindClient(clientId),
+                onStart: () => runtime.session.bindClient(clientId),
                 onThread: (actualThreadId) => {
-                    session.markConversationRunning(actualThreadId);
-                    session.setCodexState({ busy: true, threadId: actualThreadId, turnId: "" });
+                    runtimeForRequest(req).session.markConversationRunning(actualThreadId);
+                    runtimeForRequest(req).session.setCodexState({ busy: true, threadId: actualThreadId, turnId: "" });
                 },
                 onTurn: (actualTurnId) => {
                     turnId = actualTurnId;
-                    session.emitThread("chat_message", activeThreadId, {
+                    runtimeForRequest(req).session.emitThread("chat_message", activeThreadId, {
                         turnId,
                         sourceClientId: clientId,
                         message: { id: `${activeThreadId}:${turnId}:synthetic:user`, itemId: "synthetic:user", clientMessageId: messageId, threadId: activeThreadId, turnId, role: "user", text: messageText, ...messageMetadata },
                     });
                     void messageMetadataStoreForWorkspace(workspace.workspacePath).bindTurn(messageId, activeThreadId, turnId).catch((error) => logger.warn("Failed to bind pi message metadata to turn", { clientMessageId: messageId, threadId: activeThreadId, turnId, error }));
-                    session.setCodexState({ busy: true, threadId: activeThreadId, turnId });
+                    runtimeForRequest(req).session.setCodexState({ busy: true, threadId: activeThreadId, turnId });
                 },
                 onFinish: () => {
-                    session.clearTurnAttachments(clientId);
-                    if (clientId) session.releaseClient(clientId);
-                    session.setCodexState({ busy: false, threadId: activeThreadId, turnId });
-                    session.finishConversationRun(activeThreadId);
+                    if (!turnId) void messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch((error) => logger.warn("Failed to remove unbound pi message metadata", { clientMessageId: messageId, error }));
+                    runtimeForRequest(req).session.clearTurnAttachments(clientId);
+                    if (clientId) runtimeForRequest(req).session.releaseClient(clientId);
+                    runtimeForRequest(req).session.setCodexState({ busy: false, threadId: activeThreadId, turnId });
+                    runtimeForRequest(req).session.finishConversationRun(activeThreadId);
                 },
             });
             res.json({ ok: true, threadId: activeThreadId });
         } catch (error) {
+            reservation.cancel();
             await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch(() => undefined);
-            session.releaseClient(clientId);
-            session.setCodexState({ busy: false, threadId: activeThreadId, turnId: "" });
-            session.finishConversationRun(activeThreadId);
+            runtimeForRequest(req).session.releaseClient(clientId);
+            runtimeForRequest(req).session.setCodexState({ busy: false, threadId: activeThreadId, turnId: "" });
+            runtimeForRequest(req).session.finishConversationRun(activeThreadId);
             throw error;
         }
     }));
@@ -603,34 +663,36 @@ export function startHttpServer() {
         const workspace = requestWorkspace(config, req);
         const clientId = String(req.body?.clientId || "");
         const threadId = String(req.body?.threadId || "");
-        const conversation = session.conversationStateSnapshot;
-        if (!session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
+        const conversation = runtimeForRequest(req).session.conversationStateSnapshot;
+        if (!runtimeForRequest(req).session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
         if (!threadId || threadId !== workspace.activeThreadId || conversation.engine !== "pi" || conversation.threadId !== threadId || req.body?.conversationId !== conversation.conversationId || req.body?.expectedRevision !== conversation.revision) {
             return res.status(409).json({ ok: false, code: "CONVERSATION_STALE", error: "当前 Pi 会话已切换，请确认后重试", state: conversation });
         }
         if (!["ready", "warning"].includes(conversation.status)) return res.status(409).json({ ok: false, code: "CONVERSATION_NOT_READY", error: "当前对话无法压缩，请等待任务结束" });
-        session.bindClient(clientId);
-        session.markConversationRunning(threadId);
-        session.setCodexState({ busy: true, threadId, turnId: "" });
+        runtimeForRequest(req).session.bindClient(clientId);
+        runtimeForRequest(req).session.markConversationRunning(threadId);
+        runtimeForRequest(req).session.setCodexState({ busy: true, threadId, turnId: "" });
         try {
             await compactPiThread({ cwd: workspace.workspacePath, threadId, model: String(req.body?.model || "") || undefined, effort: req.body?.effort === "none" ? "none" : reasoningEffort(req.body?.effort) });
             res.json({ ok: true, threadId });
         } finally {
-            session.releaseClient(clientId);
-            session.setCodexState({ busy: false, threadId, turnId: "" });
-            session.finishConversationRun(threadId);
+            runtimeForRequest(req).session.releaseClient(clientId);
+            runtimeForRequest(req).session.setCodexState({ busy: false, threadId, turnId: "" });
+            runtimeForRequest(req).session.finishConversationRun(threadId);
         }
     }));
     app.post("/agent/codex/turn", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const attachments = Array.isArray(req.body?.attachments) ? (req.body.attachments as AgentAttachment[]) : [];
         const workspace = requestWorkspace(config, req);
         const prompt = String(req.body?.prompt || "");
         if (!prompt.trim()) return res.status(400).json({ ok: false, error: "请输入任务内容" });
         const clientId = String(req.body?.clientId || "");
-        if (!session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
+        if (!runtimeForRequest(req).session.isClientReady(clientId, String(req.body?.connectionId || ""))) return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接已更换或状态尚未上报，请重新连接后再试" });
         const requestedThreadId = String(req.body?.threadId || "");
         const activeThreadId = workspace.activeThreadId || "";
-        const conversation = session.conversationStateSnapshot;
+        const conversation = runtimeForRequest(req).session.conversationStateSnapshot;
         const requestedConversationId = String(req.body?.conversationId || "");
         const expectedRevision = Number(req.body?.expectedRevision || 0);
         const connectionId = String(req.body?.connectionId || "");
@@ -642,25 +704,37 @@ export function startHttpServer() {
         }
         const model = String(req.body?.model || "") || undefined;
         const effort = reasoningEffort(req.body?.effort);
-        const skill = req.body?.skill === undefined ? undefined : await resolveCodexSkill(emit, workspace.workspacePath, skillSelector(req.body.skill), true);
+        const skill = req.body?.skill === undefined ? undefined : await resolveCodexSkill(runtime.emit, workspace.workspacePath, skillSelector(req.body.skill), true);
         const messageId = String(req.body?.messageId || Date.now());
         const messageText = String(req.body?.messageText || prompt || `发送了 ${attachments.length} 张图片`);
-        // 先绑定本轮文件再记录元数据：绑定失败时直接拒绝，不留下指向失效文件的记录。
-        const fileRefs = await fileCenterFor(workspace.workspacePath).bind(attachments.flatMap((item) => (item.fileId ? [item.fileId] : [])), activeThreadId);
-        const messageMetadata = await messageMetadataStoreForWorkspace(workspace.workspacePath).recordPending(messageId, req.body?.messageMetadata);
-        if (!session.isTurnAdmissionCurrent(clientId, connectionId, requestedConversationId, expectedRevision)) {
+        const controller = new AbortController();
+        // 先预约并发槽位，队列满时直接 429 拒绝，避免污染文件归属或留下无效待绑定元数据。
+        const reservation = reserveCodexSlot(workspace.workspacePath, controller.signal);
+        let fileRefs: Awaited<ReturnType<ReturnType<typeof fileCenterFor>["bind"]>>;
+        let messageMetadata: Awaited<ReturnType<ReturnType<typeof messageMetadataStoreForWorkspace>["recordPending"]>>;
+        try {
+            // 先绑定本轮文件再记录元数据：绑定失败时直接拒绝，不留下指向失效文件的记录。
+            fileRefs = await fileCenterFor(workspace.workspacePath).bind(attachments.flatMap((item) => (item.fileId ? [item.fileId] : [])), activeThreadId);
+            messageMetadata = await messageMetadataStoreForWorkspace(workspace.workspacePath).recordPending(messageId, req.body?.messageMetadata);
+            if (!runtimeForRequest(req).session.isTurnAdmissionCurrent(clientId, connectionId, requestedConversationId, expectedRevision)) {
+                reservation.cancel();
+                await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch(() => undefined);
+                return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接在任务准备期间已更换，请确认后重试", state: runtimeForRequest(req).session.conversationStateSnapshot });
+            }
+        } catch (error) {
+            reservation.cancel();
             await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, activeThreadId).catch(() => undefined);
-            return res.status(409).json({ ok: false, code: "CONNECTION_STALE", error: "画布连接在任务准备期间已更换，请确认后重试", state: session.conversationStateSnapshot });
+            throw error;
         }
         let threadId = activeThreadId;
         logger.info("Codex turn accepted", { threadId: req.body?.threadId, model: model || "default", reasoningEffort: effort || "default", promptLength: prompt.length, attachmentCount: attachments.length, fileCount: fileRefs.length });
-        session.bindClient(clientId);
-        session.markConversationRunning(threadId);
-        session.setCodexState({ busy: true, threadId, turnId: "" });
+        runtimeForRequest(req).session.bindClient(clientId);
+        runtimeForRequest(req).session.markConversationRunning(threadId);
+        runtimeForRequest(req).session.setCodexState({ busy: true, threadId, turnId: "" });
         try {
             let turnId = "";
-            const attachmentRefs = session.setTurnAttachments(clientId, attachments);
-            session.emitThread("chat_message", threadId, {
+            const attachmentRefs = runtimeForRequest(req).session.setTurnAttachments(clientId, attachments);
+            runtimeForRequest(req).session.emitThread("chat_message", threadId, {
                 sourceClientId: clientId,
                 message: { id: `${threadId}:pending:synthetic:user`, itemId: "synthetic:user", clientMessageId: messageId, threadId, turnId: "", role: "user", text: messageText, ...messageMetadata },
             });
@@ -671,7 +745,7 @@ export function startHttpServer() {
                 const eventThreadId = String(value.threadId || value.thread_id || threadId);
                 const eventTurnId = String(value.turnId || value.turn_id || turnId);
                 const sourceClientId = String(value.sourceClientId || clientId);
-                session.emitThread(type, eventThreadId, {
+                runtimeForRequest(req).session.emitThread(type, eventThreadId, {
                     ...value,
                     threadId: eventThreadId,
                     thread_id: eventThreadId,
@@ -682,24 +756,26 @@ export function startHttpServer() {
             void runCodexTurn(withAttachmentContext(prompt, attachmentRefs, fileRefs), lifecycleEmit, attachments, {
                 threadId,
                 cwd: workspace.workspacePath,
-                permissionMode: permissionMode(req.body?.permissionMode),
+                permissionMode: permissionModeForRuntime(req.body?.permissionMode, runtime.id),
                 model,
                 effort,
                 ...(skill ? { skill: { name: skill.name, path: skill.path } } : {}),
                 messageText,
-                appEmit: emit,
-                onStart: () => session.bindClient(clientId),
+                appEmit: runtime.emit,
+                reservation,
+                controller,
+                onStart: () => runtime.session.bindClient(clientId),
                 onThread: (actualThreadId) => {
                     const threadChanged = actualThreadId !== threadId;
                     void messageMetadataStoreForWorkspace(workspace.workspacePath).bindThread(messageId, actualThreadId).catch((error) => logger.warn("Failed to bind message metadata to thread", { clientMessageId: messageId, threadId: actualThreadId, error }));
                     if (actualThreadId !== threadId) {
                         threadId = actualThreadId;
-                        setActiveThread(threadId, { emptyThread: true, sourceClientId: clientId });
+                        setActiveThreadFor(runtime, threadId, { emptyThread: true, sourceClientId: clientId });
                     }
-                    session.markConversationRunning(threadId);
-                    session.setCodexState({ busy: true, threadId, turnId: "" });
+                    runtimeForRequest(req).session.markConversationRunning(threadId);
+                    runtimeForRequest(req).session.setCodexState({ busy: true, threadId, turnId: "" });
                     if (threadChanged) {
-                        session.emitThread("chat_message", threadId, {
+                        runtimeForRequest(req).session.emitThread("chat_message", threadId, {
                             sourceClientId: clientId,
                             message: { id: `${threadId}:pending:synthetic:user`, itemId: "synthetic:user", clientMessageId: messageId, threadId, turnId: "", role: "user", text: messageText, ...messageMetadata },
                         });
@@ -710,34 +786,37 @@ export function startHttpServer() {
                     void messageMetadataStoreForWorkspace(workspace.workspacePath).bindTurn(messageId, threadId, turnId).catch((error) => logger.warn("Failed to bind message metadata to turn", { clientMessageId: messageId, threadId, turnId, error }));
                     if (chatTurnId !== turnId) {
                         chatTurnId = turnId;
-                        session.emitThread("chat_message", threadId, {
+                        runtimeForRequest(req).session.emitThread("chat_message", threadId, {
                             turnId,
                             sourceClientId: clientId,
                             message: { id: `${threadId}:${turnId}:synthetic:user`, itemId: "synthetic:user", clientMessageId: messageId, threadId, turnId, role: "user", text: messageText, ...messageMetadata },
                         });
                     }
                     logger.info("Codex turn started", { threadId, turnId, model: model || "default", reasoningEffort: effort || "default" });
-                    session.setCodexState({ busy: true, threadId, turnId });
+                    runtimeForRequest(req).session.setCodexState({ busy: true, threadId, turnId });
                 },
                 onFinish: () => {
                     logger.info("Codex turn finished", { threadId, turnId });
                     if (!turnId) void messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, threadId).catch((error) => logger.warn("Failed to remove unbound message metadata", { clientMessageId: messageId, error }));
-                    session.clearTurnAttachments(clientId);
-                    if (clientId) session.releaseClient(clientId);
-                    session.setCodexState({ busy: false, threadId, turnId });
-                    session.finishConversationRun(threadId);
+                    runtimeForRequest(req).session.clearTurnAttachments(clientId);
+                    if (clientId) runtimeForRequest(req).session.releaseClient(clientId);
+                    runtimeForRequest(req).session.setCodexState({ busy: false, threadId, turnId });
+                    runtimeForRequest(req).session.finishConversationRun(threadId);
                 },
             });
             res.json({ ok: true, threadId });
         } catch (error) {
+            reservation.cancel();
             await messageMetadataStoreForWorkspace(workspace.workspacePath).remove(messageId, threadId).catch((metadataError) => logger.warn("Failed to remove rejected message metadata", { clientMessageId: messageId, error: metadataError }));
-            session.releaseClient(clientId);
-            session.setCodexState({ busy: false, threadId, turnId: "" });
-            session.finishConversationRun(threadId);
+            runtimeForRequest(req).session.releaseClient(clientId);
+            runtimeForRequest(req).session.setCodexState({ busy: false, threadId, turnId: "" });
+            runtimeForRequest(req).session.finishConversationRun(threadId);
             throw error;
         }
     }));
     app.post("/agent/codex/compact", codexMutation(async (req, res) => {
+        const runtime = runtimeForRequest(req);
+        const session = runtime.session;
         const workspace = requestWorkspace(config, req);
         const clientId = String(req.body?.clientId || "");
         const requestedThreadId = String(req.body?.threadId || "");
@@ -754,7 +833,7 @@ export function startHttpServer() {
         session.markConversationRunning(activeThreadId);
         session.setCodexState({ busy: true, threadId: activeThreadId, turnId: "" });
         try {
-            await compactCodexThread(emit, activeThreadId, workspace.workspacePath, (turnId) => session.setCodexState({ busy: true, threadId: activeThreadId, turnId }));
+            await compactCodexThread(runtime.emit, activeThreadId, workspace.workspacePath, (turnId) => session.setCodexState({ busy: true, threadId: activeThreadId, turnId }));
             res.json({ ok: true, threadId: activeThreadId });
         } finally {
             session.releaseClient(clientId);
@@ -766,6 +845,7 @@ export function startHttpServer() {
     /** 将 Codex 写操作串行化，避免多窗口在异步请求期间交叉修改会话。 */
     function codexMutation(handler: (req: Request, res: Response) => unknown | Promise<unknown>) {
         return route(async (req, res) => {
+            const session = runtimeForRequest(req).session;
             if (!session.beginCodexMutation()) return res.status(409).json({ ok: false, code: "CONVERSATION_BUSY", error: "Codex 正在运行或正在切换会话，请稍后重试", state: session.conversationStateSnapshot });
             try {
                 return await handler(req, res);
@@ -777,6 +857,7 @@ export function startHttpServer() {
     /** Pi 引擎与 Codex 共用同一把会话互斥锁，避免两个引擎同时切换线程。 */
     function piMutation(handler: (req: Request, res: Response) => unknown | Promise<unknown>) {
         return route(async (req, res) => {
+            const session = runtimeForRequest(req).session;
             if (!session.beginCodexMutation()) return res.status(409).json({ ok: false, code: "CONVERSATION_BUSY", error: "Agent 正在运行或正在切换会话，请稍后重试", state: session.conversationStateSnapshot });
             try {
                 return await handler(req, res);
@@ -788,21 +869,23 @@ export function startHttpServer() {
     app.post("/agent/codex/approval", route(async (req, res) => {
         const decision = String(req.body?.decision || "");
         if (!["accept", "acceptForSession", "decline", "cancel"].includes(decision)) return res.status(400).json({ ok: false, error: "无效的审批决定" });
-        const ok = await resolveCodexApproval(String(req.body?.requestId || ""), decision, currentRuntime().workspace.workspacePath);
+        const ok = await resolveCodexApproval(String(req.body?.requestId || ""), decision, runtimeForRequest(req).workspace.workspacePath);
         res.status(ok ? 200 : 409).json({ ok, ...(ok ? {} : { error: "审批请求已失效" }) });
     }));
     app.post("/agent/codex/interrupt", route(async (req, res) => {
-        const ok = await interruptCodexTurn(currentRuntime().skillDraftRunning ? undefined : String(req.body?.threadId || ""));
+        const runtime = runtimeForRequest(req);
+        const ok = await interruptCodexTurn(runtime.skillDraftRunning ? undefined : String(req.body?.threadId || ""), runtime.workspace.workspacePath);
         res.status(ok ? 200 : 409).json({ ok, ...(ok ? {} : { error: "当前没有可停止的任务" }) });
     }));
     app.post("/agent/claude/turn", (req, res) => {
-        runClaudeTurn(String(req.body?.prompt || ""), emit);
+        runClaudeTurn(String(req.body?.prompt || ""), runtimeForRequest(req).emit);
         res.json({ ok: true });
     });
     app.use((_req, res) => res.status(404).json({ ok: false, error: "not found" }));
     app.use((error: Error, req: Request, res: Response, _next: NextFunction) => {
         logger.error("HTTP request failed", { method: req.method, path: req.path, error });
         if (req.path === "/agent/skills/import" && (error as { type?: string }).type === "entity.too.large") return void res.status(413).json({ ok: false, error: "导入内容超出 Agent 现有请求大小上限" });
+        if (error instanceof AgentConcurrencyError) return void res.status(error.statusCode).json({ ok: false, code: "AGENT_BUSY", error: error.message });
         if (error instanceof FileCenterError) return void res.status(error.statusCode).json({ ok: false, error: error.message });
         if (error instanceof SkillStoreError || error instanceof CodexSkillLookupError || error instanceof PiSkillError) return void res.status(error.statusCode).json({ ok: false, error: error.message });
         res.status(500).json({ ok: false, error: error.message });
@@ -819,13 +902,13 @@ export function startHttpServer() {
         if (logger.enabled) console.log(`Debug log: ${logger.filePath}`);
         logger.info("Canvas Agent started", { url: config.url, workspace: ensureSiteWorkspace(config).workspacePath, debugLog: logger.filePath });
         const activeThreadId = initialWorkspace.activeThreadId || "";
-        if (activeThreadId && initialWorkspace.engine !== "pi" && session.beginCodexMutation()) {
-            void prepareExistingThread(activeThreadId).catch(async (error) => {
-                if (!isRecoverableThreadError(error)) return failPreparedConversation(error, activeThreadId);
-                session.beginConversation();
-                setActiveThread("", { emptyThread: true, draftThread: true }, true);
-                await prepareDraftThread("", "request");
-            }).finally(() => session.endCodexMutation()).catch(() => undefined);
+        if (activeThreadId && initialWorkspace.engine !== "pi" && initialRuntime.session.beginCodexMutation()) {
+            void prepareExistingThreadFor(initialRuntime, activeThreadId).catch(async (error) => {
+                if (!isRecoverableThreadError(error)) return failPreparedConversationFor(initialRuntime, error, activeThreadId);
+                initialRuntime.session.beginConversation();
+                setActiveThreadFor(initialRuntime, "", { emptyThread: true, draftThread: true }, true);
+                await prepareDraftThreadFor(initialRuntime, "", "request");
+            }).finally(() => initialRuntime.session.endCodexMutation()).catch(() => undefined);
         }
     });
 }
@@ -842,6 +925,26 @@ function routeParam(value: string | string[]) {
 
 function permissionMode(value: unknown): AgentPermissionMode {
     return value === "automatic" || value === "full" ? value : "request";
+}
+
+/** 共享工作区默认禁止 danger-full-access，防止普通写权限突破用户沙箱。 */
+export function permissionModeForRuntime(value: unknown, runtimeId: string): AgentPermissionMode {
+    const mode = permissionMode(value);
+    if (mode === "full" && runtimeId !== "site" && process.env.CANVAS_AGENT_ALLOW_FULL_PERMISSION !== "1") return "automatic";
+    return mode;
+}
+
+/** 通过 realpath 校验目标文件严格位于当前用户工作区目录内。 */
+export async function resolveWorkspaceLocalFile(workspacePath: string, filePath: string): Promise<string | null> {
+    if (!path.isAbsolute(filePath)) return null;
+    try {
+        const [realRoot, realTarget] = await Promise.all([realpath(workspacePath), realpath(filePath)]);
+        const relative = path.relative(realRoot, realTarget);
+        if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+        return realTarget;
+    } catch {
+        return null;
+    }
 }
 
 function reasoningEffort(value: unknown): CodexReasoningEffort | undefined {
@@ -895,12 +998,15 @@ function requestUrl(req: Request, config: CanvasAgentConfig) {
 }
 
 function requestWorkspace(config: CanvasAgentConfig, req: Request) {
-    return ensureRequestWorkspace(config, runtimeWorkspaceId(req));
+    const scope = runtimeScope(req);
+    return scope.workspaceId ? ensureRequestWorkspace(config, scope.workspaceId, scope.userId) : ensureSiteWorkspace(config);
 }
 
 /** 画布回执和连接代次路由共用一份校验，测试可用隔离 HTTP 服务验证实际状态码。 */
-export function registerCanvasConnectionRoutes(app: express.Express, session: CanvasSession) {
+export function registerCanvasConnectionRoutes(app: express.Express, sessionForRequest: CanvasSession | ((req: Request) => CanvasSession)) {
+    const getSession = (req: Request) => typeof sessionForRequest === "function" ? sessionForRequest(req) : sessionForRequest;
     app.post("/canvas/state", (req, res) => {
+        const session = getSession(req);
         const clientId = String(req.query.clientId || "");
         const connectionId = String(req.query.connectionId || "");
         const ok = session.updateState(req.body, clientId, connectionId, Number(req.query.stateRevision));
@@ -908,15 +1014,18 @@ export function registerCanvasConnectionRoutes(app: express.Express, session: Ca
         res.status(ok ? 200 : 409).json({ ok, ...(current || {}), ...(ok ? {} : { code: current ? "STATE_SUPERSEDED" : "CONNECTION_STALE", error: "画布连接已更换或状态上报顺序已过期" }) });
     });
     app.post("/canvas/activate", (req, res) => {
+        const session = getSession(req);
         const ok = session.activateClient(String(req.query.clientId || ""), String(req.query.connectionId || ""));
         res.status(ok ? 200 : 409).json({ ok });
     });
     app.post("/canvas/result", (req, res) => {
+        const session = getSession(req);
         if (typeof req.body?.connectionId !== "string" || !req.body.connectionId) return res.status(409).json({ ok: false, error: "缺少工具请求连接代次" });
         const ok = session.resolveResult(String(req.query.clientId || ""), req.body);
         res.status(ok ? 200 : 409).json({ ok });
     });
     app.get("/canvas/result", (req, res) => {
+        const session = getSession(req);
         const clientId = String(req.query.clientId || "");
         const connectionId = String(req.query.connectionId || "");
         const requestId = String(req.query.requestId || "");
@@ -926,9 +1035,16 @@ export function registerCanvasConnectionRoutes(app: express.Express, session: Ca
 }
 
 /** 为一次请求选择工作区；缺省请求始终属于站点工作区。 */
+export function runtimeScope(req: Pick<Request, "headers" | "query">) {
+    const rawWorkspace = String(req.headers["x-infinite-canvas-workspace"] || req.query.workspaceId || "").trim();
+    const rawUser = String(req.headers["x-infinite-canvas-user"] || "").trim();
+    const workspaceId = normalizeUuid(rawWorkspace) || undefined;
+    const userId = workspaceId ? (normalizeUuid(rawUser) || undefined) : undefined;
+    return { id: workspaceId ? (userId ? `${workspaceId}:${userId}` : workspaceId) : "site", ...(workspaceId ? { workspaceId } : {}), ...(userId ? { userId } : {}) };
+}
+
 export function runtimeWorkspaceId(req: Pick<Request, "headers" | "query">) {
-    const id = String(req.headers["x-infinite-canvas-workspace"] || req.query.workspaceId || "").trim();
-    return /^[0-9a-f-]{36}$/i.test(id) ? id : "site";
+    return runtimeScope(req).workspaceId || "site";
 }
 
 /** 设置跨域响应头并记录通过 token 授权的来源。 */

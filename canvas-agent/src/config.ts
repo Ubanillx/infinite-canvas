@@ -31,15 +31,18 @@ export type AgentEngine = "codex" | "pi";
 export type SiteWorkspaceConfig = { workspacePath: string; activeThreadId?: string; engine?: AgentEngine; activeThreads?: Partial<Record<AgentEngine, string>>; pinnedThreadIds?: string[] };
 export type CanvasAgentConfig = { url: string; token: string; origins?: string[]; workspace?: SiteWorkspaceConfig; workspaces?: Record<string, SiteWorkspaceConfig> };
 
-/** 读取本地 Canvas Agent 配置，不存在时生成默认配置。 */
-export function loadConfig(create = false): CanvasAgentConfig {
+/** 读取本地 Canvas Agent 配置，仅在文件不存在时生成默认配置。 */
+export function loadConfig(create = false, configFile = CONFIG_FILE, configDir = CONFIG_DIR): CanvasAgentConfig {
+    let raw: string;
     try {
-        return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) as CanvasAgentConfig;
-    } catch {
+        raw = fs.readFileSync(configFile, "utf8");
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
         const config = { url: `http://127.0.0.1:${Number(process.env.PORT) || DEFAULT_PORT}`, token: crypto.randomBytes(18).toString("hex") };
-        if (create) saveConfig(config);
+        if (create) writeConfigFile(configDir, configFile, config);
         return config;
     }
+    return JSON.parse(raw) as CanvasAgentConfig;
 }
 
 /** 将 Canvas Agent 配置写入用户配置目录。 */
@@ -50,9 +53,16 @@ export function saveConfig(config: CanvasAgentConfig) {
 /** 写入配置并强制目录 0700、文件 0600，包括纠正已有宽松权限。 */
 export function writeConfigFile(dir: string, file: string, config: CanvasAgentConfig) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify(config, null, 2), { mode: 0o600 });
-    fs.chmodSync(dir, 0o700);
-    fs.chmodSync(file, 0o600);
+    const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+        fs.writeFileSync(temporary, JSON.stringify(config, null, 2), { mode: 0o600 });
+        fs.chmodSync(temporary, 0o600);
+        fs.renameSync(temporary, file);
+        fs.chmodSync(dir, 0o700);
+        fs.chmodSync(file, 0o600);
+    } finally {
+        try { fs.unlinkSync(temporary); } catch { /* The rename moved it or no file was created. */ }
+    }
 }
 
 /** 确保站点级 Codex 工作空间存在并已初始化。 */
@@ -64,37 +74,45 @@ export function ensureSiteWorkspace(config: CanvasAgentConfig): SiteWorkspaceCon
         return { ...current, workspacePath };
     }
     const workspacePath = path.join(CONFIG_DIR, "codex-workspaces", "site");
-    config.workspace = { workspacePath };
+    const next = { workspacePath };
     initializeWorkspace(workspacePath);
-    saveConfig(config);
+    saveConfig({ ...config, workspace: next });
+    config.workspace = next;
     return { workspacePath };
 }
 
 /** 为已通过站点网关认证的工作区请求返回独立的 Codex 工作目录。 */
-export function ensureRequestWorkspace(config: CanvasAgentConfig, workspaceId?: string): SiteWorkspaceConfig {
-    const normalized = String(workspaceId || "").trim();
-    if (!/^[0-9a-f-]{36}$/i.test(normalized)) return ensureSiteWorkspace(config);
-    const current = requestWorkspaceStates.get(normalized);
+export function ensureRequestWorkspace(config: CanvasAgentConfig, workspaceId?: string, userId?: string): SiteWorkspaceConfig {
+    const normalized = validUuid(workspaceId);
+    if (!normalized) return ensureSiteWorkspace(config);
+    const normalizedUser = validUuid(userId);
+    const scopeId = normalizedUser ? `${normalized}:${normalizedUser}` : normalized;
+    const current = requestWorkspaceStates.get(scopeId);
     if (current) {
         initializeWorkspace(current.workspacePath);
         return current;
     }
-    const workspacePath = path.join(CONFIG_DIR, "codex-workspaces", normalized);
-    const workspace: SiteWorkspaceConfig = { ...config.workspaces?.[normalized], workspacePath };
-    requestWorkspaceStates.set(normalized, workspace);
+    const workspacePath = normalizedUser
+        ? path.join(CONFIG_DIR, "codex-workspaces", normalized, "users", normalizedUser)
+        : path.join(CONFIG_DIR, "codex-workspaces", normalized);
+    const workspace: SiteWorkspaceConfig = { ...config.workspaces?.[scopeId], workspacePath };
+    requestWorkspaceStates.set(scopeId, workspace);
     initializeWorkspace(workspacePath);
     return workspace;
 }
 
 /** 更新指定请求工作区的活跃线程，不污染全局站点配置。 */
-export function updateRequestWorkspace(config: CanvasAgentConfig, workspaceId: string, patch: Partial<SiteWorkspaceConfig>) {
-    const normalized = String(workspaceId || "").trim();
-    if (!/^[0-9a-f-]{36}$/i.test(normalized)) return updateSiteWorkspace(config, patch);
-    const current = ensureRequestWorkspace(config, normalized);
+export function updateRequestWorkspace(config: CanvasAgentConfig, workspaceId: string, patch: Partial<SiteWorkspaceConfig>, userId?: string) {
+    const normalized = validUuid(workspaceId);
+    if (!normalized) return updateSiteWorkspace(config, patch);
+    const normalizedUser = validUuid(userId);
+    const scopeId = normalizedUser ? `${normalized}:${normalizedUser}` : normalized;
+    const current = ensureRequestWorkspace(config, normalized, normalizedUser);
     const next = { ...current, ...patch, workspacePath: current.workspacePath };
-    requestWorkspaceStates.set(normalized, next);
-    config.workspaces = { ...config.workspaces, [normalized]: next };
-    saveConfig(config);
+    const nextWorkspaces = { ...config.workspaces, [scopeId]: next };
+    saveConfig({ ...config, workspaces: nextWorkspaces });
+    config.workspaces = nextWorkspaces;
+    requestWorkspaceStates.set(scopeId, next);
     initializeWorkspace(next.workspacePath);
     return next;
 }
@@ -104,13 +122,25 @@ export function updateSiteWorkspace(config: CanvasAgentConfig, patch: Partial<Si
     const current = ensureSiteWorkspace(config);
     const workspacePath = patch.workspacePath ? resolveWorkspacePath(patch.workspacePath) : current.workspacePath;
     const next = { ...current, ...patch, workspacePath };
-    config.workspace = next;
     initializeWorkspace(workspacePath);
-    saveConfig(config);
+    saveConfig({ ...config, workspace: next });
+    config.workspace = next;
     return config.workspace;
 }
 
-/** 创建工作空间目录并写入默认 AGENTS.md。 */
+const STRICT_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** 严格校验并小写规范化 UUID，避免大小写分叉产生重复运行时。 */
+export function normalizeUuid(value?: string) {
+    const normalized = String(value || "").trim();
+    return STRICT_UUID.test(normalized) ? normalized.toLowerCase() : "";
+}
+
+function validUuid(value?: string) {
+    return normalizeUuid(value);
+}
+
+
 function initializeWorkspace(workspacePath: string) {
     if (initializedWorkspaces.has(workspacePath)) return;
     fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });

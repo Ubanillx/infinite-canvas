@@ -7,15 +7,36 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import { toolNames } from "../canvas/schemas.js";
 import { SHARED_AGENT_PROMPT } from "../config.js";
-import { createMcpServer } from "./mcp.js";
+import { createMcpServer, resolveMcpScope } from "./mcp.js";
+
+const workspaceId = "11111111-1111-4111-8111-111111111111";
+const userId = "22222222-2222-4222-8222-222222222222";
+
+test("MCP runtime scope prefers arguments, then environment, then cwd", () => {
+    assert.deepEqual(resolveMcpScope(["node", "mcp", "--workspace", workspaceId, "--user", userId], {}, "D:/site"), { workspaceId, userId });
+    assert.deepEqual(resolveMcpScope([], { INFINITE_CANVAS_WORKSPACE_ID: workspaceId, INFINITE_CANVAS_USER_ID: userId }, "D:/site"), { workspaceId, userId });
+    assert.deepEqual(resolveMcpScope([], {}, `D:/codex-workspaces/${workspaceId}/users/${userId}`), { workspaceId, userId });
+});
+
+test("MCP scope normalizes uppercase UUIDs and rejects invalid or incomplete user scope", () => {
+    const uppercaseWorkspace = "11111111-1111-4111-8111-AAAAAAAAAAAA";
+    const uppercaseUser = "22222222-2222-4222-8222-BBBBBBBBBBBB";
+    assert.deepEqual(resolveMcpScope(["node", "mcp", "--workspace", uppercaseWorkspace, "--user", uppercaseUser], {}, "D:/site"), {
+        workspaceId: "11111111-1111-4111-8111-aaaaaaaaaaaa",
+        userId: "22222222-2222-4222-8222-bbbbbbbbbbbb",
+    });
+    assert.throws(() => resolveMcpScope(["node", "mcp", "--user", "------------------------------------"], {}, "D:/site"), /用户作用域标识无效/);
+    assert.throws(() => resolveMcpScope([], { INFINITE_CANVAS_USER_ID: "------------------------------------" }, "D:/site"), /用户作用域标识无效/);
+    assert.throws(() => resolveMcpScope(["node", "mcp", "--user", userId], {}, "D:/site"), /缺少工作区作用域标识/);
+});
 
 test("MCP 真实列出管理工具、校验目标，并返回结构化提交结果与错误", async (t) => {
-    const received: Array<{ token: string | string[] | undefined; body: Record<string, unknown> }> = [];
+    const received: Array<{ token: string | string[] | undefined; workspace: string | string[] | undefined; user: string | string[] | undefined; body: Record<string, unknown> }> = [];
     const upstream = createServer(async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const body = JSON.parse(Buffer.concat(chunks).toString()) as { name: string; input: Record<string, unknown> };
-        received.push({ token: req.headers["x-canvas-agent-token"], body });
+        received.push({ token: req.headers["x-canvas-agent-token"], workspace: req.headers["x-infinite-canvas-workspace"], user: req.headers["x-infinite-canvas-user"], body });
         res.setHeader("content-type", "application/json");
         if (body.name === "prompts_delete") {
             res.statusCode = 409;
@@ -28,6 +49,16 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     t.after(() => { upstream.closeAllConnections(); upstream.close(); });
     const url = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
     const token = "mcp-integration-fixture";
+    const previousWorkspaceId = process.env.INFINITE_CANVAS_WORKSPACE_ID;
+    const previousUserId = process.env.INFINITE_CANVAS_USER_ID;
+    process.env.INFINITE_CANVAS_WORKSPACE_ID = workspaceId;
+    process.env.INFINITE_CANVAS_USER_ID = userId;
+    t.after(() => {
+        if (previousWorkspaceId === undefined) delete process.env.INFINITE_CANVAS_WORKSPACE_ID;
+        else process.env.INFINITE_CANVAS_WORKSPACE_ID = previousWorkspaceId;
+        if (previousUserId === undefined) delete process.env.INFINITE_CANVAS_USER_ID;
+        else process.env.INFINITE_CANVAS_USER_ID = previousUserId;
+    });
     const server = createMcpServer({ url, token });
     const client = new Client({ name: "platform-test", version: "1" });
     const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
@@ -69,6 +100,8 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     const result = await client.callTool({ name: "canvas_create_project", arguments: { workspaceId: "workspace-a", title: "New" } });
     assert.deepEqual(result.structuredContent, { status: "committed", workspaceId: "workspace-a", revision: 9, id: "new-project" });
     assert.equal(received[0].token, token);
+    assert.equal(received[0].workspace, workspaceId);
+    assert.equal(received[0].user, userId);
     assert.deepEqual(received[0].body, { name: "canvas_create_project", input: { workspaceId: "workspace-a", title: "New" } });
     const invalidTemplate = await client.callTool({ name: "templates_insert", arguments: { templateId: "template", projectId: "project" } });
     assert.equal(invalidTemplate.isError, true);

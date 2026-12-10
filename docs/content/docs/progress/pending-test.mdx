@@ -5,6 +5,14 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## AI 助手多用户并发隔离、网关连接池与对话创作首屏加载
+
+- 在同一共享工作区使用两个不同账号同时打开 AI 助手并发起 Codex / Pi 对话，确认两人的线程列表、SSE 实时输出、MCP 画布工具回执、附件文件、消息元数据与中断操作完全隔离且并发执行，不串线也不互相阻塞；尝试用另一用户的 Codex 线程 ID 恢复或读取时在发出恢复前即被拒绝。
+- 验证共享工作区下 Codex 默认不启用 `danger-full-access`、本地图片接口拒绝工作区外路径、宿主机文件管理器定位接口被禁用；未认证 `/health` 探活不创建目录或常驻运行时。
+- 保持多条 `/events` SSE 长连接在线期间，持续发起中断、状态上报和工具回执，确认独立连接池不阻塞短请求；观察长时间空闲后 Codex 子进程与 Pi 运行时自动回收且再次续聊可从磁盘恢复。
+- 验证 PostgreSQL 会话读取在 5 分钟节流窗口内不再每次请求写入 `sessions.last_seen_at`，过窗口后并发请求仅更新一次。
+- 打开「对话创作」空白页与已有历史记录页：确认冷启动进入 `/create` 立即渲染界面框架、不再整页白屏；在网络面板确认任务列表合并为 1 次 `GET /api/generation-tasks?source=workbench`，切出再切回 `/create` 秒开且后台静默刷新，历史缺失回执与脚本结果仅在打开对应会话时按需补查。
+
 ## Image generation multipart filenames, empty-image retries, and worker logs
 
 - On the canvas, run an edit or mask-inpaint generation referencing an image node whose title spans multiple lines (containing `\n` or quotes/slashes) under the Bun runtime. Confirm the multipart request is accepted by OpenAI-compatible providers instead of failing with HTTP 400 on attempt 1.

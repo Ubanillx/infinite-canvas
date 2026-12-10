@@ -89,6 +89,11 @@ export class CanvasSession {
         return { ok: true, protocolVersion: AGENT_PROTOCOL_VERSION, hasCanvas: Boolean(this.canvasState), clients: this.clients.size, codexBusy: this.codexState.busy, conversation: this.conversationStateSnapshot };
     }
 
+    /** 是否没有任何活跃连接、待处理工具或运行中任务，可供空闲回收。 */
+    isIdleForEviction() {
+        return this.clients.size === 0 && !this.codexState.busy && !this.codexMutationBusy && this.pending.size === 0;
+    }
+
     /** 返回 Codex 是否正在执行任务。 */
     get codexBusy() {
         return this.codexState.busy;

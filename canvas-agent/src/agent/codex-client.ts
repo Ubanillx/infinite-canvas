@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createAgentLogWriter } from "../utils/agent-runtime.js";
-import { CODEX_AGENT_PROMPT, VERSION } from "../config.js";
+import { CODEX_AGENT_PROMPT, normalizeUuid, VERSION } from "../config.js";
 import { logger } from "../utils/logger.js";
 import { field, type JsonRecord } from "../utils/value.js";
 import { codexEventHistory, type CodexEventHistory } from "./codex-event-history.js";
@@ -22,6 +22,18 @@ type ApprovalRequest = { id: number; method: string; params: JsonRecord; decisio
 type PendingTurnStart = { threadId: string; prompt: string; messageText?: string; turnId?: string; onTurn?: (turnId: string) => void };
 type PendingCompaction = { turnId?: string; onTurn?: (turnId: string) => void; resolve: () => void; reject: (error: Error) => void };
 
+export type CodexWorkspaceScope = { workspaceId?: string; userId?: string };
+
+export function runtimeScopeFromCwd(cwd?: string): CodexWorkspaceScope {
+    const parts = path.resolve(cwd || process.cwd()).split(path.sep).filter(Boolean);
+    const last = normalizeUuid(parts.at(-1));
+    if (parts.length >= 3 && parts.at(-2)?.toLowerCase() === "users") {
+        const workspaceId = normalizeUuid(parts.at(-3));
+        if (workspaceId && last) return { workspaceId, userId: last };
+    }
+    return last ? { workspaceId: last } : {};
+}
+
 const canvasAgentMcp = canvasAgentMcpCommand();
 const require = createRequire(import.meta.url);
 const STREAM_UPDATE_INTERVAL_MS = 40;
@@ -35,6 +47,8 @@ export class CodexReportedError extends Error {
 
 /** 封装 Codex app-server 的 JSON-RPC 通信与事件转换。 */
 export class CodexAppClient {
+    lastActiveAt = Date.now();
+    scope: CodexWorkspaceScope = {};
     private nextId = 1;
     private buffer = "";
     private currentThreadId = "";
@@ -65,6 +79,7 @@ export class CodexAppClient {
     private preheatingThreadIds = new Set<string>();
     private failing = false;
     private closing = false;
+    private activeLeases = 0;
     private failureMessage = "";
     private runtimeConfig: JsonRecord = {};
     private stopCallback?: () => void;
@@ -75,21 +90,31 @@ export class CodexAppClient {
     private constructor(private child: ChildProcess, private emit: AgentEmit, private eventHistory: Pick<CodexEventHistory, "record" | "recordTurn"> = codexEventHistory) {}
 
     /** 启动并初始化 Codex app-server。 */
-    static async start(emit: AgentEmit, onExit: () => void, eventHistory: Pick<CodexEventHistory, "record" | "recordTurn"> = codexEventHistory, workspaceId?: string) {
+    static async start(emit: AgentEmit, onExit: (client: CodexAppClient) => void, eventHistory: Pick<CodexEventHistory, "record" | "recordTurn"> = codexEventHistory, scopeOrWorkspaceId?: string | CodexWorkspaceScope) {
+        const rawScope = typeof scopeOrWorkspaceId === "string" ? { workspaceId: scopeOrWorkspaceId } : scopeOrWorkspaceId || {};
+        const workspaceId = normalizeUuid(rawScope.workspaceId);
+        const userId = normalizeUuid(rawScope.userId);
+        const scope: CodexWorkspaceScope = { ...(workspaceId ? { workspaceId } : {}), ...(userId ? { userId } : {}) };
         logger.info("Starting Codex app-server", { executable: process.execPath, codex: codexBin() });
+        const parentEnv = { ...process.env };
+        delete parentEnv.INFINITE_CANVAS_WORKSPACE_ID;
+        delete parentEnv.INFINITE_CANVAS_USER_ID;
         const child = spawn(process.execPath, [codexBin(), "app-server", "--stdio"], {
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
-            env: workspaceId
-                ? { ...process.env, INFINITE_CANVAS_WORKSPACE_ID: workspaceId }
-                : process.env,
+            env: {
+                ...parentEnv,
+                ...(scope.workspaceId ? { INFINITE_CANVAS_WORKSPACE_ID: scope.workspaceId } : {}),
+                ...(scope.userId ? { INFINITE_CANVAS_USER_ID: scope.userId } : {}),
+            },
         });
         const client = new CodexAppClient(child, emit, eventHistory);
+        client.scope = scope;
         let stopped = false;
         const stop = () => {
             if (stopped) return;
             stopped = true;
-            onExit();
+            onExit(client);
         };
         client.stopCallback = stop;
         child.stdout?.on("data", (chunk) => client.read(chunk.toString()));
@@ -124,18 +149,41 @@ export class CodexAppClient {
             stop();
             emit("agent_log", { text: `Codex app-server exited: ${code ?? 0}` });
         });
-        await client.request("initialize", { clientInfo: { name: "canvas-agent", title: "Infinite Canvas Agent", version: VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } });
-        client.notify("initialized");
-        const { config } = await client.request("config/read", { includeLayers: false });
-        client.runtimeConfig = codexRuntimeConfig(config);
-        client.watchedConfigFiles = codexConfigWatchPaths(config);
-        client.configSignature = await readFileSignature(client.watchedConfigFiles);
-        logger.debug("Codex runtime overrides selected", { keys: Object.keys(client.runtimeConfig) });
-        return client;
+        try {
+            await client.request("initialize", { clientInfo: { name: "canvas-agent", title: "Infinite Canvas Agent", version: VERSION }, capabilities: { experimentalApi: true, requestAttestation: false } });
+            client.notify("initialized");
+            const { config } = await client.request("config/read", { includeLayers: false });
+            client.runtimeConfig = codexRuntimeConfig(config);
+            client.watchedConfigFiles = codexConfigWatchPaths(config);
+            client.configSignature = await readFileSignature(client.watchedConfigFiles);
+            if (client.isClosed()) throw new CodexReportedError("Codex app-server 在初始化完成前已退出");
+            logger.debug("Codex runtime overrides selected", { keys: Object.keys(client.runtimeConfig) });
+            return client;
+        } catch (error) {
+            client.close();
+            throw error;
+        }
     }
 
-    /** 当前是否存在未完成请求、运行中 turn、审批或预热，用于判断是否可安全重载。 */
-    isBusy() {
+    /** 借出实例租约，防止异步检查配置或准备调用期间被 TTL/LRU 回收。 */
+    acquireLease() {
+        this.activeLeases += 1;
+        this.lastActiveAt = Date.now();
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            this.activeLeases = Math.max(0, this.activeLeases - 1);
+        };
+    }
+
+    /** 实例是否已关闭或失败退出。 */
+    isClosed() {
+        return this.closing || this.failing;
+    }
+
+    /** 当前是否存在未完成请求、运行中 turn、审批或预热（不含借出租约）。 */
+    hasActiveWork() {
         return Boolean(
             this.activeTurns.size
             || this.pendingCompactions.size
@@ -148,16 +196,22 @@ export class CodexAppClient {
         );
     }
 
+    /** 当前是否存在未完成工作或活动借出租约，用于判断是否可安全回收。 */
+    isBusy() {
+        return this.activeLeases > 0 || this.hasActiveWork();
+    }
+
     /** 检查 Codex 配置或模型目录文件是否已更新。 */
     async hasConfigChanged() {
         if (!this.watchedConfigFiles.length) return false;
         return (await readFileSignature(this.watchedConfigFiles)) !== this.configSignature;
     }
 
-    /** 静默关闭空闲的 app-server 子进程，供下次请求加载最新配置。 */
+    /** 静默关闭 app-server 子进程，并拒绝所有未完成 RPC 避免调用方永久挂起。 */
     close() {
         if (this.closing) return;
         this.closing = true;
+        this.failAll("Codex app-server 已关闭", true);
         this.stopCallback?.();
         this.child.kill();
     }
@@ -167,7 +221,7 @@ export class CodexAppClient {
         if (preheat) this.pendingPreheatThreadStarts += 1;
         let threadId = "";
         try {
-            const settings = threadSettings(permissionMode);
+            const settings = threadSettings(permissionMode, this.scope);
             const { thread } = await this.request("thread/start", { ...settings, config: { ...settings.config, ...this.runtimeConfig }, ...(cwd ? { cwd } : {}), threadSource: "user" });
             if (!thread.id) throw new Error("Codex app-server 没有返回 thread id");
             threadId = thread.id;
@@ -199,7 +253,7 @@ export class CodexAppClient {
         if (preheat) this.pendingPreheatThreadStarts += 1;
         try {
             if (preheat) this.preheatingThreadIds.add(threadId);
-            const settings = threadSettings(permissionMode);
+            const settings = threadSettings(permissionMode, this.scope);
             const { thread } = await this.request("thread/resume", { threadId, ...settings, config: { ...settings.config, ...this.runtimeConfig }, ...(cwd ? { cwd } : {}), excludeTurns: true });
             if (!thread.id) throw new Error("Codex app-server 没有返回 thread id");
             if (preheat) await this.completeMcpPreheat(thread.id);
@@ -323,12 +377,18 @@ export class CodexAppClient {
     }
 
     /** 启动一个 Codex turn 并等待完成通知。 */
-    async startTurn(threadId: string, prompt: string, images: string[], permissionMode: AgentPermissionMode, model?: string, effort?: CodexReasoningEffort, onTurn?: (turnId: string) => void, skill?: CodexSkillSelector, messageText?: string, outputSchema?: JsonRecord) {
+    async startTurn(threadId: string, prompt: string, images: string[], permissionMode: AgentPermissionMode, model?: string, effort?: CodexReasoningEffort, onTurn?: (turnId: string) => void, skill?: CodexSkillSelector, messageText?: string, outputSchema?: JsonRecord, signal?: AbortSignal) {
+        if (signal?.aborted) throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+        this.lastActiveAt = Date.now();
         this.preheatingThreadIds.delete(threadId);
         this.currentThreadId = threadId;
         this.currentTurnId = "";
         const pendingStart: PendingTurnStart = { threadId, prompt, messageText, onTurn };
         this.pendingTurnStart = pendingStart;
+        const onAbort = () => {
+            if (this.currentThreadId === threadId && this.currentTurnId) void this.interruptCurrentTurn(threadId);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
         try {
             const { turn } = await this.request("turn/start", { threadId, input: codexInput(prompt, images, skill), ...(outputSchema ? skillDraftTurnSettings() : turnSettings(permissionMode)), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(outputSchema ? { outputSchema } : {}) }, Boolean(outputSchema));
             const turnId = turn.id;
@@ -347,11 +407,14 @@ export class CodexAppClient {
                 if (completed) throw completed;
                 return result;
             }
-            return await new Promise((resolve, reject) => this.activeTurns.set(turnKey, { resolve, reject, threadId, turnId, prompt, messageText }));
+            const activePromise = new Promise((resolve, reject) => this.activeTurns.set(turnKey, { resolve, reject, threadId, turnId, prompt, messageText }));
+            if (signal?.aborted) void this.interruptCurrentTurn(threadId);
+            return await activePromise;
         } catch (error) {
             if (!this.currentTurnId) this.currentThreadId = "";
             throw error;
         } finally {
+            signal?.removeEventListener("abort", onAbort);
             if (this.pendingTurnStart === pendingStart) this.pendingTurnStart = undefined;
             if (pendingStart.turnId) this.startedTurnKeys.delete(turnCacheKey(threadId, pendingStart.turnId));
         }
@@ -419,7 +482,8 @@ export class CodexAppClient {
 
     /** 发送 JSON-RPC 请求并保存待处理 Promise。 */
     private request<Method extends CodexRequestMethod>(method: Method, params: CodexRequestParams<Method>, silent = false) {
-        if (this.failing) return Promise.reject(new CodexReportedError(this.failureMessage || "Codex app-server 已停止")) as Promise<CodexRequestResult<Method>>;
+        this.lastActiveAt = Date.now();
+        if (this.failing || this.closing) return Promise.reject(new CodexReportedError(this.failureMessage || "Codex app-server 已停止")) as Promise<CodexRequestResult<Method>>;
         const id = this.nextId++;
         this.write({ id, method, params }, silent);
         return new Promise<CodexRequestResult<Method>>((resolve, reject) => this.pending.set(id, { resolve: (result) => resolve(result as CodexRequestResult<Method>), reject, silent }));
@@ -473,6 +537,7 @@ export class CodexAppClient {
 
     /** 转换并广播 app-server 通知。 */
     private handleNotification(method: string, params: JsonRecord) {
+        this.lastActiveAt = Date.now();
         if (this.handleSilentNotification(method, params)) return;
         if (method === "skills/changed") {
             this.emit("skills_changed", {});
@@ -685,6 +750,7 @@ export class CodexAppClient {
 
     /** 补充历史落盘后再广播 turn 终态，确保界面完成状态可跨 Agent 重启恢复。 */
     private completeTurn(event: AgentEvent, params: JsonRecord, eventScope: ReturnType<typeof codexEventScope>) {
+        this.lastActiveAt = Date.now();
         const turn = (params as unknown as CodexNotificationParams<"turn/completed">).turn;
         const turnId = turn.id;
         const threadId = String(field(params, "threadId") || field(event, "thread_id") || "");
@@ -965,12 +1031,12 @@ export function codexRuntimeConfig(config: JsonRecord, platform = process.platfo
 }
 
 /** 生成 Codex app-server 使用的 MCP 配置。 */
-function codexConfig(permissionMode: AgentPermissionMode) {
-    return { model_reasoning_summary: "auto", ...(permissionMode === "automatic" ? { approvals_reviewer: "auto_review" } : {}), mcp_servers: { "infinite-canvas": { command: canvasAgentMcp.command, args: canvasAgentMcp.args, default_tools_approval_mode: "approve", startup_timeout_sec: 20, tool_timeout_sec: 90 } } };
+export function codexConfig(permissionMode: AgentPermissionMode, scope: CodexWorkspaceScope = {}) {
+    return { model_reasoning_summary: "auto", ...(permissionMode === "automatic" ? { approvals_reviewer: "auto_review" } : {}), mcp_servers: { "infinite-canvas": { command: canvasAgentMcp.command, args: [...canvasAgentMcp.args, ...(scope.workspaceId ? ["--workspace", scope.workspaceId] : []), ...(scope.userId ? ["--user", scope.userId] : [])], default_tools_approval_mode: "approve", startup_timeout_sec: 20, tool_timeout_sec: 90 } } };
 }
 
-function threadSettings(permissionMode: AgentPermissionMode) {
-    return { approvalPolicy: permissionMode === "full" ? "never" as const : "on-request" as const, sandbox: permissionMode === "full" ? "danger-full-access" as const : "workspace-write" as const, config: codexConfig(permissionMode), developerInstructions: CODEX_AGENT_PROMPT };
+function threadSettings(permissionMode: AgentPermissionMode, scope: CodexWorkspaceScope = {}) {
+    return { approvalPolicy: permissionMode === "full" ? "never" as const : "on-request" as const, sandbox: permissionMode === "full" ? "danger-full-access" as const : "workspace-write" as const, config: codexConfig(permissionMode, scope), developerInstructions: CODEX_AGENT_PROMPT };
 }
 
 function skillDraftThreadSettings(cwd: string) {

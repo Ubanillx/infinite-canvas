@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { normalizeContext, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
@@ -10,10 +11,11 @@ import { PI_AGENT_PROMPT } from "../../config.js";
 import { canvasPrivateValues, parseSkillDraft, skillDraftPrompt, SKILL_DRAFT_OUTPUT_SCHEMA, type SkillDraftSource } from "../../skills/draft.js";
 import { logger } from "../../utils/logger.js";
 import { errorMessage } from "../../utils/value.js";
+import { envPositiveInt, KeyedConcurrencyPool } from "../../utils/concurrency.js";
 import type { AgentAttachment, AgentEmit } from "../types.js";
 import { readPiChannels, resolvePiModel, streamFor } from "./model.js";
 import { createReadSkillTool, loadPiSkills, resolveExplicitSkill, skillsFingerprint, skillsPromptBlock, type PiSkillSummary } from "./skills.js";
-import { PiThreadStore, type PiDisplayMessage, type PiStoredTurn } from "./store.js";
+import { piThreadStoreFor, type PiDisplayMessage, type PiStoredTurn, type PiThreadStore } from "./store.js";
 import { buildPiTools } from "./tools.js";
 
 export type PiRunOptions = {
@@ -28,29 +30,68 @@ export type PiRunOptions = {
     onThread?: (threadId: string) => void;
     onTurn?: (turnId: string) => void;
     onFinish?: () => void;
+    reservation?: ReturnType<KeyedConcurrencyPool["reserve"]>;
+    controller?: AbortController;
 };
 
-type PiRuntime = { agent: Agent; threadId: string; skillsFingerprint: string; contextWindow?: number };
+type PiRuntime = { agent: Agent; threadId: string; cwdKey: string; lastActiveAt: number; skillsFingerprint: string; contextWindow?: number };
 
 const runtimes = new Map<string, PiRuntime>();
 const skillDrafts = new Map<string, AbortController>();
 /** 每轮从受理开始登记停止信号，覆盖准备运行时和等待首个 token 的阶段。 */
-const activeTurns = new Map<string, AbortController>();
+const activeTurns = new Map<string, Set<AbortController>>();
 const activeCompactions = new Map<string, AbortController>();
-let piQueue: Promise<unknown> = Promise.resolve();
+const pool = new KeyedConcurrencyPool({ name: "pi", maxConcurrency: envPositiveInt("CANVAS_AGENT_PI_MAX_CONCURRENCY", 20), maxQueue: envPositiveInt("CANVAS_AGENT_PI_MAX_QUEUE", 50) });
+const piMaxRuntimes = envPositiveInt("CANVAS_AGENT_PI_MAX_RUNTIMES", 50);
+const piIdleTtlMs = envPositiveInt("CANVAS_AGENT_PI_IDLE_TTL_MS", 30 * 60 * 1000);
+
+export function reservePiSlot(cwd: string, signal?: AbortSignal) {
+    return pool.reserve(normalizeCwd(cwd), signal);
+}
+
+export function piRuntimeCount() { return runtimes.size; }
+
+export function sweepIdlePiRuntimes(now = Date.now(), ttlMs = piIdleTtlMs, maxRuntimes = piMaxRuntimes) {
+    const idle = () => [...runtimes.entries()].filter(([, runtime]) => !activeTurns.has(runtime.cwdKey) && !activeCompactions.has(runtime.cwdKey) && !runtime.agent.signal);
+    for (const [key, runtime] of idle()) {
+        if (now - runtime.lastActiveAt >= ttlMs) runtimes.delete(key);
+    }
+    if (runtimes.size <= maxRuntimes) return;
+    for (const [key] of idle().sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt)) {
+        if (runtimes.size <= maxRuntimes) break;
+        runtimes.delete(key);
+    }
+}
+
+setInterval(() => sweepIdlePiRuntimes(), 60_000).unref();
 
 /** 串行执行一次 pi turn，事件形状与 Codex 引擎保持一致。 */
 export async function runPiTurn(prompt: string, emit: AgentEmit, attachments: AgentAttachment[], options: PiRunOptions) {
-    if (!prompt.trim()) return;
-    const controller = new AbortController();
+    const reservation = options.reservation;
+    if (!prompt.trim()) {
+        reservation?.cancel();
+        return;
+    }
+    const controller = options.controller || new AbortController();
     const key = normalizeCwd(options.cwd);
-    activeTurns.set(key, controller);
-    const queued = piQueue.catch(() => undefined).then(() => runPiTurnNow(prompt, emit, attachments, options, controller));
-    piQueue = queued;
+    const turns = activeTurns.get(key) || new Set<AbortController>();
+    turns.add(controller);
+    activeTurns.set(key, turns);
+    if (reservation) {
+        if (controller.signal.aborted) reservation.cancel();
+        else controller.signal.addEventListener("abort", reservation.cancel, { once: true });
+    }
     try {
-        await queued;
+        const task = () => runPiTurnNow(prompt, emit, attachments, options, controller);
+        await (reservation ? reservation.run(task) : pool.run(key, task, controller.signal));
+    } catch (error) {
+        if ((error as Error)?.name === "AbortError") options.onFinish?.();
+        else throw error;
     } finally {
-        if (activeTurns.get(key) === controller) activeTurns.delete(key);
+        if (reservation) controller.signal.removeEventListener("abort", reservation.cancel);
+        turns.delete(controller);
+        if (!turns.size) activeTurns.delete(key);
+        if (runtimes.size > piMaxRuntimes) sweepIdlePiRuntimes();
     }
 }
 
@@ -60,9 +101,9 @@ export async function compactPiThread(options: { cwd: string; threadId: string; 
     if (activeCompactions.has(key)) throw new Error("Pi 上下文正在压缩，请等待完成");
     const controller = new AbortController();
     activeCompactions.set(key, controller);
-    const queued = piQueue.catch(() => undefined).then(async () => {
+    const task = async () => {
         controller.signal.throwIfAborted();
-        const store = new PiThreadStore(options.cwd);
+        const store = piThreadStoreFor(options.cwd);
         const thread = await store.read(options.threadId);
         if (!thread || !thread.turns.some((turn) => turn.status === "completed") || !thread.transcript.some((message) => message.role !== "system")) throw new Error("Pi 会话不存在或没有可压缩的已完成对话");
         const resolved = resolvePiModel(await readPiChannels(), options.model || "");
@@ -80,11 +121,13 @@ export async function compactPiThread(options: { cwd: string; threadId: string; 
         const images = messages.filter((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((item) => item.type === "image"));
         const compacted: AgentMessage[] = [{ role: "user", content: `以下是已完成对话的上下文摘要，请在后续请求中继续遵守其中目标和约束：\n${text.trim()}`, timestamp: Date.now() }, ...images];
         await store.replaceTranscript(options.threadId, compacted);
-        if (runtime) runtime.agent.state.messages = [...runtime.agent.state.messages.filter((message) => message.role === "system"), ...compacted];
+        if (runtime) {
+            runtime.agent.state.messages = [...runtime.agent.state.messages.filter((message) => message.role === "system"), ...compacted];
+            runtime.lastActiveAt = Date.now();
+        }
         return { threadId: options.threadId };
-    });
-    piQueue = queued;
-    try { return await queued; }
+    };
+    try { return await pool.run(key, task, controller.signal); }
     finally { if (activeCompactions.get(key) === controller) activeCompactions.delete(key); }
 }
 
@@ -93,13 +136,13 @@ export async function generatePiSkillDraft(cwd: string, input: SkillDraftSource 
     const key = normalizeCwd(cwd);
     const controller = new AbortController();
     skillDrafts.set(key, controller);
-    const queued = piQueue.catch(() => undefined).then(async () => {
+    const task = async () => {
         controller.signal.throwIfAborted();
         const resolved = resolvePiModel(await readPiChannels(), input.model || "");
         let prompt = skillDraftPrompt(input);
         let privateValues = input.source === "canvas" ? canvasPrivateValues(input.snapshot) : [];
         if (input.source === "conversation") {
-            const thread = await new PiThreadStore(cwd).read(input.threadId);
+            const thread = await piThreadStoreFor(cwd).read(input.threadId);
             const turns = thread?.turns.filter((turn) => turn.status === "completed") || [];
             if (!turns.length) throw new Error("当前对话还没有可提炼的已完成内容");
             const messages = turns.flatMap((turn) => turn.messages.filter((message) => message.role === "user" || message.role === "assistant").map(({ role, text }) => ({ role, text })));
@@ -123,9 +166,8 @@ export async function generatePiSkillDraft(cwd: string, input: SkillDraftSource 
             catch { throw new Error("Pi 返回的 Skill 草稿不是有效 JSON"); }
         }
         return parseSkillDraft(value, "Pi", privateValues);
-    });
-    piQueue = queued;
-    try { return await queued; }
+    };
+    try { return await pool.run(key, task, controller.signal); }
     catch (error) {
         if (controller.signal.aborted) throw new Error("Skill 草稿生成已取消");
         throw error;
@@ -135,21 +177,19 @@ export async function generatePiSkillDraft(cwd: string, input: SkillDraftSource 
 
 /** 中断指定工作区正在运行的 pi turn。 */
 export function interruptPiTurn(cwd?: string) {
-    const prefix = cwd ? `${normalizeCwd(cwd)}\0` : "";
+    const key = cwd ? normalizeCwd(cwd) : undefined;
     // 聊天 turn 优先于 Skill 草稿，避免停止按钮只取消了另一项任务。
-    const active = [...runtimes.entries()].find(([key, runtime]) => key.startsWith(prefix) && Boolean(runtime.agent.signal));
-    const activeTurn = cwd ? activeTurns.get(normalizeCwd(cwd)) : activeTurns.values().next().value;
-    if (active || activeTurn) {
-        activeTurn?.abort();
-        active?.[1].agent.abort();
+    const turns = key ? activeTurns.get(key) : activeTurns.values().next().value;
+    if (turns) {
+        for (const controller of turns) controller.abort();
         return true;
     }
-    const compaction = cwd ? activeCompactions.get(normalizeCwd(cwd)) : activeCompactions.values().next().value;
+    const compaction = key ? activeCompactions.get(key) : activeCompactions.values().next().value;
     if (compaction) {
         compaction.abort();
         return true;
     }
-    const draft = cwd ? skillDrafts.get(normalizeCwd(cwd)) : skillDrafts.values().next().value;
+    const draft = key ? skillDrafts.get(key) : skillDrafts.values().next().value;
     if (!draft) return false;
     draft.abort();
     return true;
@@ -164,7 +204,7 @@ async function runPiTurnNow(prompt: string, emit: AgentEmit, attachments: AgentA
     const turnId = crypto.randomUUID();
     const display: PiDisplayMessage[] = [{ itemId: "synthetic:user", turnId, role: "user", text: options.messageText || prompt }];
     const turn: PiStoredTurn = { turnId, userText: options.messageText || prompt, startedAt: Date.now(), status: "running", messages: display };
-    const store = new PiThreadStore(options.cwd);
+    const store = piThreadStoreFor(options.cwd);
     let runtime: PiRuntime | undefined;
     let threadId = options.threadId || "";
     try {
@@ -201,12 +241,16 @@ async function runPiTurnNow(prompt: string, emit: AgentEmit, attachments: AgentA
             }
             handleAgentEvent(event, { emit, threadId: owner.threadId, turnId, display, seq, contextWindow: owner.contextWindow });
         });
+        const abort = () => owner.agent.abort();
+        controller.signal.addEventListener("abort", abort, { once: true });
         try {
             owner.agent.state.tools = [...buildPiTools(options.session), createReadSkillTool(skills)];
             await owner.agent.prompt(promptMessage(explicit ? `${explicit}\n\n---\n\n${prompt}` : prompt, attachments));
             await owner.agent.waitForIdle();
+            controller.signal.throwIfAborted();
             if (terminalError) throw terminalError;
         } finally {
+            controller.signal.removeEventListener("abort", abort);
             unsubscribe();
         }
         turn.status = "completed";
@@ -220,10 +264,25 @@ async function runPiTurnNow(prompt: string, emit: AgentEmit, attachments: AgentA
             emit("agent_event", { agent: "pi", type: "error", message, thread_id: threadId, turn_id: turnId });
         }
     } finally {
+        if (runtime) runtime.lastActiveAt = Date.now();
         turn.finishedAt = Date.now();
         if (threadId) {
             const transcript = runtime?.agent.state.messages || (await store.read(threadId))?.transcript;
-            if (transcript) await store.saveTurn(threadId, turn, transcript).catch((error) => logger.warn("Failed to save pi turn", { error: errorMessage(error) }));
+            if (transcript) {
+                try {
+                    await store.saveTurn(threadId, turn, transcript);
+                } catch (saveError) {
+                    const saveMessage = `保存对话记录失败：${errorMessage(saveError)}`;
+                    logger.error("Failed to save pi turn", { threadId, turnId, error: errorMessage(saveError) });
+                    runtimes.delete(runtimeKey(options.cwd, threadId));
+                    if (turn.status === "completed") {
+                        turn.status = "failed";
+                        turn.error = saveMessage;
+                        display.push({ itemId: "synthetic:error", turnId, role: "error", title: "保存失败", text: saveMessage });
+                        emit("agent_event", { agent: "pi", type: "error", message: saveMessage, thread_id: threadId, turn_id: turnId });
+                    }
+                }
+            }
         }
         emit("agent_event", { agent: "pi", type: "turn.completed", thread_id: threadId, turn_id: turnId, status: turn.status, ...(turn.status === "failed" ? { error: { message: turn.error } } : {}), usage: null });
         options.onFinish?.();
@@ -295,6 +354,7 @@ async function ensureRuntime(emit: AgentEmit, options: PiRunOptions, store: PiTh
         existing = undefined;
     }
     if (existing) {
+        existing.lastActiveAt = Date.now();
         existing.contextWindow = resolved.contextWindow;
         existing.agent.state.model = resolved.model as Model<any>;
         existing.agent.streamFunction = (model, context, streamOptions) => streamFor(model, context, { ...streamOptions, apiKey: resolved.apiKey });
@@ -310,7 +370,8 @@ async function ensureRuntime(emit: AgentEmit, options: PiRunOptions, store: PiTh
     // 追加而不是赋值，保留构造函数种子化在队首的 system message。
     if (stored?.transcript.length) agent.state.messages.push(...stored.transcript.filter((message: AgentMessage) => message.role !== "system"));
     logger.debug("Pi runtime ready", { threadId, cwd: options.cwd, restored: Boolean(stored?.transcript.length), skills: skills.length });
-    const runtime: PiRuntime = { agent, threadId, skillsFingerprint: fingerprint, contextWindow: resolved.contextWindow };
+    sweepIdlePiRuntimes(Date.now(), piIdleTtlMs, Math.max(0, piMaxRuntimes - 1));
+    const runtime: PiRuntime = { agent, threadId, cwdKey: normalizeCwd(options.cwd), lastActiveAt: Date.now(), skillsFingerprint: fingerprint, contextWindow: resolved.contextWindow };
     runtimes.set(key, runtime);
     return runtime;
 }
@@ -376,5 +437,6 @@ function runtimeKey(cwd: string, threadId: string) {
 }
 
 function normalizeCwd(cwd: string) {
-    return process.platform === "win32" ? cwd.toLowerCase() : cwd;
+    const resolved = path.resolve(cwd);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }

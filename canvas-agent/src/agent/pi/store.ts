@@ -17,6 +17,24 @@ const STORAGE_VERSION = 1;
 const DIRECTORY = ".infinite-canvas";
 const THREADS = "pi-threads";
 const MAX_PREVIEW_LENGTH = 120;
+const stores = new Map<string, PiThreadStore>();
+
+
+export function piThreadStoreFor(cwd: string) {
+    const key = normalizeCwd(cwd);
+    let store = stores.get(key);
+    if (!store) {
+        store = new PiThreadStore(cwd);
+        stores.set(key, store);
+    }
+    return store;
+}
+
+function normalizeCwd(cwd: string) {
+    const resolved = path.resolve(cwd);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 
 /** 按工作区保存 pi 会话：显示消息直接落盘，保证刷新后与实时事件使用相同 itemId。 */
 export class PiThreadStore {
@@ -115,9 +133,14 @@ export class PiThreadStore {
         return (async () => {
             await fs.mkdir(this.root(), { recursive: true });
             const target = this.file(thread.id);
-            const temporary = `${target}.${process.pid}.tmp`;
-            await fs.writeFile(temporary, JSON.stringify(thread), { mode: 0o600 });
-            await fs.rename(temporary, target);
+            const temporary = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
+            try {
+                await fs.writeFile(temporary, JSON.stringify(thread), { mode: 0o600 });
+                await fs.rename(temporary, target);
+            } catch (error) {
+                await fs.rm(temporary, { force: true }).catch(() => undefined);
+                throw error;
+            }
         })();
     }
 
