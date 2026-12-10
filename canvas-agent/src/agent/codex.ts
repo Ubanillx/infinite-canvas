@@ -34,7 +34,29 @@ const codexAppStarts = new Map<string, Promise<CodexAppClient>>();
 const activeCodexTurns = new Map<string, ActiveCodexTurnRecord>();
 /** 仅表示最近主动加载/选择的线程；运行中的 turn 身份由 CodexAppClient 自己维护。 */
 const loadedThreadIds = new Map<string, string>();
+/** 记录本工作区/用户已创建但尚未落盘物化的空草稿线程，避免子进程重载或空闲回收后误判为跨用户会话。 */
+const draftThreadIds = new Map<string, Set<string>>();
 const eventHistories = new Map<string, CodexEventHistory>();
+
+function rememberDraftThread(cwd: string | undefined, threadId: string) {
+    if (!threadId) return;
+    const key = cwdKey(cwd);
+    const set = draftThreadIds.get(key) || new Set<string>();
+    set.add(threadId);
+    draftThreadIds.set(key, set);
+}
+
+function isKnownDraftThread(cwd: string | undefined, threadId: string) {
+    return Boolean(threadId && draftThreadIds.get(cwdKey(cwd))?.has(threadId));
+}
+
+function clearDraftThread(cwd: string | undefined, threadId: string) {
+    const key = cwdKey(cwd);
+    const set = draftThreadIds.get(key);
+    if (!set) return;
+    set.delete(threadId);
+    if (!set.size) draftThreadIds.delete(key);
+}
 
 export { summarizeCodexThread } from "./codex-history.js";
 
@@ -125,7 +147,9 @@ export async function resolveCodexApproval(requestId: string, decision: string, 
 export async function startCodexThread(emit: AgentEmit, cwd?: string, permissionMode: AgentPermissionMode = "request", preheat = false) {
     const app = await getCodexApp(emit, cwd);
     const thread = await app.startThread(cwd, permissionMode, preheat);
-    loadedThreadIds.set(cwdKey(cwd), String(field(thread, "id") || ""));
+    const threadId = String(field(thread, "id") || "");
+    loadedThreadIds.set(cwdKey(cwd), threadId);
+    rememberDraftThread(cwd, threadId);
     return thread;
 }
 
@@ -192,10 +216,17 @@ export async function configureCodexSkill(emit: AgentEmit, cwd: string, selector
 /** 读取指定 Codex 线程及其聊天历史。 */
 export async function readCodexThread(emit: AgentEmit, threadId: string, cwd?: string) {
     const app = await getCodexApp(emit, cwd);
-    const history = await loadCodexHistory(emit, threadId, cwd);
-    const supplementalItems = await eventHistoryFor(cwd).readThread(threadId);
-    const messages = await mergeMessageMetadata(cwd, threadId, threadMessages(history.thread, app.planUpdates(threadId), supplementalItems));
-    return { thread: summarizeCodexThread(history.thread), messages, settledTurnIds: settledTurnIds(history.thread, supplementalItems), historyReady: history.historyReady };
+    try {
+        const history = await loadCodexHistory(emit, threadId, cwd);
+        const supplementalItems = await eventHistoryFor(cwd).readThread(threadId);
+        const messages = await mergeMessageMetadata(cwd, threadId, threadMessages(history.thread, app.planUpdates(threadId), supplementalItems));
+        return { thread: summarizeCodexThread(history.thread), messages, settledTurnIds: settledTurnIds(history.thread, supplementalItems), historyReady: history.historyReady };
+    } catch (error) {
+        if (isRecoverableThreadError(error) && isKnownDraftThread(cwd, threadId)) {
+            return { thread: summarizeCodexThread({ id: threadId, cwd }), messages: [], settledTurnIds: [], historyReady: false };
+        }
+        throw error;
+    }
 }
 
 /** 归档指定 Codex 线程。 */
@@ -212,6 +243,7 @@ export async function archiveCodexThread(emit: AgentEmit, threadId: string, cwd?
     await eventHistoryFor(cwd).removeThread(threadId);
     await messageMetadataStoreForWorkspace(cwd).removeThread(threadId).catch((error) => logger.warn("Failed to remove archived thread message metadata", { threadId, error }));
     const key = cwdKey(cwd);
+    clearDraftThread(cwd, threadId);
     if (loadedThreadIds.get(key) === threadId) loadedThreadIds.delete(key);
 }
 
@@ -246,17 +278,22 @@ async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachm
         tracked.threadId = threadId;
         controller.signal.throwIfAborted();
         options.onThread?.(threadId);
+        const onTurn = (turnId: string) => {
+            clearDraftThread(options.cwd, threadId);
+            options.onTurn?.(turnId);
+        };
         try {
-            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText, undefined, controller.signal);
+            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
         } catch (error) {
             if (controller.signal.aborted || (error as Error)?.name === "AbortError" || !isRecoverableThreadError(error)) throw error;
             lifecycleEmit("agent_log", { text: `Codex thread unavailable, starting a new thread: ${errorMessage(error)}` });
             loadedThreadIds.delete(cwdKey(options.cwd));
+            clearDraftThread(options.cwd, threadId);
             threadId = await ensureCodexThread(app, { cwd: options.cwd, permissionMode: options.permissionMode }, lifecycleEmit);
             tracked.threadId = threadId;
             controller.signal.throwIfAborted();
             options.onThread?.(threadId);
-            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, options.onTurn, options.skill, options.messageText, undefined, controller.signal);
+            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
         }
     } catch (error) {
         if ((error as Error)?.name !== "AbortError") {
@@ -286,7 +323,9 @@ async function ensureCodexThread(app: CodexAppClient, options: CodexRunOptions, 
     }
     if (!loadedThreadIds.get(key)) {
         const thread = await app.startThread(options.cwd, options.permissionMode || "request");
-        loadedThreadIds.set(key, String(field(thread, "id") || ""));
+        const threadId = String(field(thread, "id") || "");
+        loadedThreadIds.set(key, threadId);
+        rememberDraftThread(options.cwd, threadId);
     }
     return loadedThreadIds.get(key) || "";
 }
@@ -348,7 +387,7 @@ export async function verifyThreadOwnership(app: Pick<CodexAppClient, "readThrea
             seenCursors.add(nextCursor);
             cursor = nextCursor;
         }
-        if (/no rollout found/i.test(errorMessage(error))) throw error;
+        if (isKnownDraftThread(cwd, threadId) || /no rollout found/i.test(errorMessage(error))) throw error;
         throw new Error("该 Codex 会话不属于当前画布工作空间");
     }
 }

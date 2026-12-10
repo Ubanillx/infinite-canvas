@@ -78,6 +78,12 @@ function waitForRetry(ms: number, signal: AbortSignal) {
         else signal.addEventListener("abort", abort, { once: true });
     });
 }
+/** 归档到对象存储后清除非文本任务中的临时原始字节，保留重试计数与文本内容。 */
+export function stripArchivedSubmissionOutputs(kind: GenerationTaskKind, submissions: ImageSubmission[]): ImageSubmission[] | undefined {
+    if (kind === "text" || !submissions.some((slot) => slot.outputs !== undefined)) return undefined;
+    return submissions.map(({ outputs: _outputs, ...slot }) => slot);
+}
+
 export function publicGenerationTask(row: GenerationTaskRow): GenerationTask {
     const snapshot = row.request_snapshot;
     const submissions = row.submissions || [];
@@ -411,7 +417,13 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
         }
         const expected = row.kind === "image" ? Number(row.request_snapshot.settings.count || 1) : 1;
         const uncertain = row.submissions.some((slot) => slot.status === "uncertain" || slot.status === "submitting");
-        await change(row.id, { status: uncertain ? "needs_attention" : outputs.length >= expected ? "succeeded" : outputs.length ? "partial" : "failed", error_code: uncertain ? "submission_uncertain" : outputs.length ? null : "provider_failed" });
+        const strippedSubmissions = stripArchivedSubmissionOutputs(row.kind, row.submissions);
+        await change(row.id, {
+            status: uncertain ? "needs_attention" : outputs.length >= expected ? "succeeded" : outputs.length ? "partial" : "failed",
+            error_code: uncertain ? "submission_uncertain" : outputs.length ? null : "provider_failed",
+            raw_result: null,
+            ...(strippedSubmissions ? { submissions: strippedSubmissions } : {}),
+        });
     }
     async function processTask(id: string, revision: number) {
         const client = leader;

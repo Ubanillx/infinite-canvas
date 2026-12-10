@@ -419,7 +419,8 @@ export function startHttpServer() {
                     await prepareExistingThreadFor(runtime, threadId, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);
                     setActiveThreadFor(runtime, threadId, { sourceClientId: clientId }, true);
                 } catch (error) {
-                    if (!isRecoverableThreadError(error)) throw error;
+                    const message = error instanceof Error ? error.message : String(error);
+                    if (!isRecoverableThreadError(error) && message !== "该 Codex 会话不属于当前画布工作空间") throw error;
                     runtimeForRequest(req).session.beginConversation({ sourceClientId: clientId });
                     setActiveThreadFor(runtime, "", { draftThread: true, sourceClientId: clientId }, true);
                     await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);

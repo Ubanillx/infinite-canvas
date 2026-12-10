@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { requestGenerationProvider } from "../src/server/generation-provider";
 import { GENERATION_IMAGE_LIMIT, GENERATION_JSON_LIMIT_BYTES, GENERATION_MEDIA_LIMIT_BYTES, readGenerationBytes } from "../src/server/generation-media";
+import { stripArchivedSubmissionOutputs } from "../src/server/generation-tasks";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -37,4 +38,17 @@ test("exact boundary is accepted and inaccurate short Content-Length does not by
     async function* chunks() { yield new Uint8Array([1, 2]); yield new Uint8Array([3, 4, 5]); }
     expect(await readGenerationBytes(chunks(), 5)).toEqual(Buffer.from([1, 2, 3, 4, 5]));
     await expect(readGenerationBytes(chunks(), 4, 1)).rejects.toThrow("大小");
+});
+
+test("archived media submissions drop inline payload outputs while preserving retry counts and text content", () => {
+    const imageSubmissions = [
+        { status: "completed" as const, attempts: 2, outputs: [{ base64: "AAAA", mimeType: "image/png" }] },
+        { status: "failed" as const, attempts: 3 },
+    ];
+    expect(stripArchivedSubmissionOutputs("image", imageSubmissions)).toEqual([
+        { status: "completed", attempts: 2 },
+        { status: "failed", attempts: 3 },
+    ]);
+    expect(stripArchivedSubmissionOutputs("image", [{ status: "completed", attempts: 1 }])).toBeUndefined();
+    expect(stripArchivedSubmissionOutputs("text", [{ status: "completed", content: "hello", outputs: [{ base64: "keep-unused" }] }])).toBeUndefined();
 });

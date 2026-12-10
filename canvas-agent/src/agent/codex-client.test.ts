@@ -112,6 +112,17 @@ test("thread ownership falls back to scoped listing only for an unloaded thread"
     }
 });
 
+test("thread ownership treats missing rollout as recoverable without calling resume", async () => {
+    let resumeCalls = 0;
+    const app = {
+        readThread: async () => { throw new Error("no rollout found for thread-missing"); },
+        listThreads: async () => ({ data: [] }),
+        resumeThread: async (threadId: string, cwd: string) => { resumeCalls++; return { id: threadId, cwd }; },
+    };
+    await assert.rejects(resumeLoadedThread(app as never, "thread-missing", "D:\\workspace-a"), /no rollout found/);
+    assert.equal(resumeCalls, 0);
+});
+
 test("an acquired lease marks the client busy without counting as active work", () => {
     const child = { stdin: { write: () => true } };
     const client = Reflect.construct(CodexAppClient, [child, () => undefined, emptyEventHistory]) as CodexAppClient;
