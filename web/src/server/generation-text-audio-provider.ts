@@ -9,6 +9,7 @@ const setting = (request: GenerationRequest, name: string) => typeof request.set
 
 /** Keep the current canvas's Responses/Gemini input semantics; references have already passed workspace/version checks. */
 export function textGenerationBody(channel: ResolvedGenerationChannel, request: GenerationRequest) {
+    if (channel.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
     const systemPrompt = setting(request, "systemPrompt").trim();
     const images = request.references.filter((ref) => ref.kind === "image");
     if (channel.apiFormat === "gemini") return {
@@ -129,6 +130,7 @@ export async function submitText(channel: ResolvedGenerationChannel, request: Ge
 
 export async function submitAudio(channel: ResolvedGenerationChannel, request: GenerationRequest, signal?: AbortSignal): Promise<OutputDescriptor> {
     if (channel.apiFormat === "gemini") throw new Error("Gemini 音频生成暂不支持，请使用现有脚本模型");
+    if (channel.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
     const format = normalizeAudioFormatValue(setting(request, "format"));
     const instructions = setting(request, "instructions").trim();
     const response = await fetch(target(channelValue(channel), "audio/speech"), { method: "POST", headers: headers(channelValue(channel)), redirect: "error", signal,

@@ -53,9 +53,10 @@ function pluginUrl(config: AiConfig, path: string) {
         }
     }
     normalizedPath = normalizedPath.startsWith("/") ? normalizedPath : `/${normalizedPath}`;
-    const prefix = config.apiFormat === "gemini" ? /^\/v1beta(?=\/)/i : config.apiFormat === "ark" ? /^\/api\/v3(?=\/)/i : /^\/v1(?=\/)/i;
+    const prefix = config.apiFormat === "gemini" ? /^\/v1beta(?=\/)/i : config.apiFormat === "ark" ? /^\/api\/v3(?=\/)/i : config.apiFormat === "atlas" ? /^\/api\/v1(?=\/)/i : /^\/v1(?=\/)/i;
     normalizedPath = normalizedPath.replace(prefix, "") || "/";
     if (config.channelId?.trim()) return buildAiRequestUrl(config, normalizedPath);
+    if (config.apiFormat === "atlas") return buildAiRequestUrl(config, normalizedPath);
     return /^https?:/i.test(path) ? withLocalProxy(path) : buildApiUrl(config.baseUrl, normalizedPath);
 }
 

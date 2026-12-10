@@ -705,6 +705,138 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
     return parseGeminiImagePayload(response.data);
 }
 
+const ATLAS_SEEDREAM_SIZES = ["2048*2048", "2368*1776", "1776*2368", "2816*1584", "1584*2816", "2496*1664", "1664*2496", "3136*1344", "1024*1024", "1536*1536", "1776*1328", "1328*1776", "2048*1152", "1152*2048"];
+
+const ATLAS_RATIOS: Record<string, { ratios: string[]; resolutions: string[]; maxImages: number; base64: boolean }> = {
+    "google/nano-banana-": { ratios: ["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"], resolutions: ["1k", "2k", "4k"], maxImages: 10, base64: true },
+    "xai/grok-imagine-image-": { ratios: ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "9:20", "20:9"], resolutions: ["1k", "2k"], maxImages: 0, base64: true },
+};
+
+const ATLAS_PIXEL_MODELS: Array<{ prefix: string; format: string; max: number; maxImages: number; sizes?: string[]; base64: boolean }> = [
+    { prefix: "bytedance/seedream-", format: "*", max: 4096, maxImages: 10, sizes: ATLAS_SEEDREAM_SIZES, base64: true },
+    { prefix: "black-forest-labs/flux-", format: "*", max: 2048, maxImages: 8, base64: true },
+    { prefix: "qwen-image-", format: "*", max: 2048, maxImages: 0, base64: false },
+    { prefix: "openai/gpt-image-", format: "x", max: 4096, maxImages: 16, base64: false },
+];
+
+const ATLAS_GPT_QUALITY = ["auto", "low", "medium", "high", "xhigh", "max"];
+
+/** 按目标尺寸选最接近比例的取值；比例相同时比较总像素，避免静默升到更贵的档位。 */
+function atlasClosest(value: string, options: string[], separator: string) {
+    const [width, height] = value.split("x").map(Number);
+    const distance = (option: string) => {
+        const [candidateWidth, candidateHeight] = option.split(separator).map(Number);
+        return Math.abs(candidateWidth / candidateHeight - width / height);
+    };
+    return options.reduce((best, option) => {
+        const difference = distance(option) - distance(best);
+        if (Math.abs(difference) > 1e-9) return difference < 0 ? option : best;
+        if (separator === ":") return best;
+        const pixels = (item: string) => item.split(separator).map(Number).reduce((a, b) => a * b, 1);
+        return Math.abs(pixels(option) - width * height) < Math.abs(pixels(best) - width * height) ? option : best;
+    });
+}
+
+function atlasPixelSize(size: string, separator: string, max: number) {
+    const [width, height] = size.split("x").map(Number);
+    const scale = Math.min(1, max / Math.max(width, height));
+    const round = (value: number) => Math.max(256, Math.round((value * scale) / 8) * 8);
+    return `${round(width)}${separator}${round(height)}`;
+}
+
+function atlasData<T>(payload: { code?: number | string; data?: T; error?: unknown; msg?: string; message?: string }) {
+    if (payload.code !== undefined && !["0", "200"].includes(String(payload.code))) {
+        throw markImageError(payload.message || payload.msg || apiText("requestFailed"));
+    }
+    if (payload.error) throw markImageError(readApiErrorMessage(payload.error) || apiText("requestFailed"));
+    return payload.data;
+}
+
+/** AtlasCloud 各模型参数由模型 schema 决定，只对已核对过的模型家族发送可选字段。 */
+function atlasImageBody(config: AiConfig, prompt: string, dataUrls: string[]) {
+    const model = config.model;
+    const modelType = model.endsWith("/text-to-image") ? "text-to-image" : model.endsWith("/edit") ? "edit" : model.endsWith("/reference-to-image") ? "reference-to-image" : "";
+    if (!modelType) throw markImageError("AtlasCloud 该模型的生成类型尚未适配", "definitive");
+    const ratioFamily = Object.entries(ATLAS_RATIOS).find(([prefix]) => model.startsWith(prefix));
+    const pixelFamily = ATLAS_PIXEL_MODELS.find((entry) => model.startsWith(entry.prefix));
+    if (!ratioFamily && !pixelFamily) throw markImageError("该 AtlasCloud 图像模型的参数尚未适配", "definitive");
+    const maxImages = ratioFamily ? ratioFamily[1].maxImages : pixelFamily!.maxImages;
+    if (modelType === "text-to-image" && dataUrls.length) throw markImageError("该 AtlasCloud 文生图模型不接受参考图", "definitive");
+    if (dataUrls.length && !maxImages) throw markImageError("该 AtlasCloud 模型不支持参考图", "definitive");
+    if (dataUrls.length > maxImages) throw markImageError(`该 AtlasCloud 模型最多支持 ${maxImages} 张参考图`, "definitive");
+    if (modelType === "edit" && !dataUrls.length) throw markImageError("该 AtlasCloud 图生图模型需要参考图", "definitive");
+    const base64 = ratioFamily ? ratioFamily[1].base64 : pixelFamily!.base64;
+    const common = { model, prompt, ...(base64 ? { enable_base64_output: true } : {}), ...(dataUrls.length ? { images: dataUrls } : {}) };
+    const target = resolveRequestSize(config.size);
+    if (ratioFamily) {
+        const ratio = target ? atlasClosest(target, ratioFamily[1].ratios, ":") : undefined;
+        const longSide = target ? Math.max(...target.split("x").map(Number)) : 0;
+        const resolution = !target ? undefined : longSide >= 3000 ? ratioFamily[1].resolutions[ratioFamily[1].resolutions.length - 1] : longSide >= 1600 ? "2k" : "1k";
+        return { ...common, output_format: "png", ...(ratio ? { aspect_ratio: ratio } : {}), ...(resolution ? { resolution } : {}) };
+    }
+    const family = pixelFamily!;
+    const pixel = target ? atlasPixelSize(target, family.format, family.max) : undefined;
+    const size = family.sizes ? (target ? atlasClosest(target, family.sizes, "*") : undefined) : pixel;
+    if (family.prefix === "bytedance/seedream-") {
+        const transparent = normalizeBackground(config.background) === "transparent" && dataUrls.length === 1;
+        return { ...common, output_format: "png", ...(size ? { size } : {}), ...(transparent ? { background: "transparent" } : {}) };
+    }
+    const quality = normalizeQuality(config.quality);
+    const gptQuality = quality && ATLAS_GPT_QUALITY.includes(quality) ? quality : undefined;
+    const background = normalizeBackground(config.background);
+    const gptBackground = background && ["opaque", "transparent"].includes(background) ? background : undefined;
+    return { ...common, output_format: "png", ...(size ? { size } : {}), ...(gptQuality ? { quality: gptQuality } : {}), ...(gptBackground ? { background: gptBackground } : {}) };
+}
+
+/** 兼容 AtlasCloud 的 data URL、裸 base64 与公网地址三种返回；裸 base64 交给下游按真实字节嗅探类型。 */
+function atlasOutput(value: unknown): string {
+    if (typeof value !== "string" || !value) return "";
+    if (value.startsWith("data:")) return value;
+    if (/^https:\/\//i.test(value)) return value;
+    if (!/^[a-z0-9+/=\r\n]+$/i.test(value)) return "";
+    return `data:application/octet-stream;base64,${value.replace(/\s+/g, "")}`;
+}
+
+async function requestAtlasImageOnce(config: AiConfig, prompt: string, dataUrls: string[], options?: RequestOptions) {
+    const timeoutSignal = AbortSignal.timeout(180_000);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+    const body = atlasImageBody(config, prompt, dataUrls);
+    try {
+        const submitted = await axios.post<{ code?: number | string; data?: { id?: string }; error?: unknown; msg?: string; message?: string }>(
+            buildAiRequestUrl(config, "/model/generateImage"), body,
+            { headers: aiHeaders(config, "application/json"), signal },
+        );
+        const task = atlasData(submitted.data);
+        if (!task || typeof task.id !== "string" || !task.id) throw markImageError("AtlasCloud 未返回预测任务 ID");
+
+        for (;;) {
+            signal.throwIfAborted();
+            const response = await axios.get<{ code?: number | string; data?: { status?: string; outputs?: unknown[]; error?: unknown }; error?: unknown; msg?: string; message?: string }>(
+                buildAiRequestUrl(config, `/model/prediction/${encodeURIComponent(task.id)}`),
+                { headers: aiHeaders(config), signal },
+            );
+            const state = atlasData(response.data);
+            if (state?.status === "failed") {
+                throw markImageError(readApiErrorMessage(state.error) || apiText("requestFailed"), "definitive");
+            }
+            if (state?.status === "completed") {
+                const output = atlasOutput(state.outputs?.[0]);
+                if (!output) throw markImageError("AtlasCloud 已完成但未返回可保存的图片");
+                return [{ id: nanoid(), dataUrl: output }];
+            }
+            await delay(2000, signal);
+        }
+    } catch (error) {
+        if (options?.signal?.aborted) throw markImageError("AtlasCloud 图片任务已取消");
+        if (timeoutSignal.aborted) throw markImageError("AtlasCloud 图片生成超过 180 秒");
+        throw error;
+    }
+}
+
+async function requestAtlasImages(config: AiConfig, prompt: string, dataUrls: string[], count: number, options?: RequestOptions) {
+    return (await Promise.all(Array.from({ length: count }, () => requestAtlasImageOnce(config, prompt, dataUrls, options)))).flat();
+}
+
 const GEMINI_DEFINITIVE_FINISH_REASONS = new Set([
     "SAFETY",
     "IMAGE_SAFETY",
@@ -770,6 +902,7 @@ async function requestGenerationOnce(config: AiConfig, prompt: string, options?:
         return normalizePluginImages(result).map((dataUrl) => ({ id: nanoid(), dataUrl }));
     }
     if (config.apiFormat === "gemini") return requestGeminiImages(config, prompt, [], n, options);
+    if (config.apiFormat === "atlas") return requestAtlasImages(config, withSystemPrompt(config, prompt), [], n, options);
     const quality = normalizeQuality(config.quality);
     const requestSize = resolveRequestSize(config.size);
     const background = normalizeBackground(config.background);
@@ -825,6 +958,11 @@ async function requestEditOnce(config: AiConfig, prompt: string, references: Ref
         return normalizePluginImages(result).map((dataUrl) => ({ id: nanoid(), dataUrl }));
     }
     if (config.apiFormat === "gemini") return requestGeminiImages(config, requestPrompt, references, n, options);
+    if (config.apiFormat === "atlas") {
+        const dataUrls = (await Promise.all(references.map((image) => imageToDataUrl(image, options)))).filter((url) => url.startsWith("data:"));
+        if (dataUrls.length !== references.length) throw markImageError("AtlasCloud 参考图读取失败", "definitive");
+        return requestAtlasImages(config, withSystemPrompt(config, requestPrompt), dataUrls, n, options);
+    }
 
     const quality = normalizeQuality(config.quality);
     const requestSize = resolveRequestSize(config.size);
@@ -886,6 +1024,7 @@ export async function requestTextTools(config: AiConfig, messages: ResponseInput
     if (requestConfig.apiFormat === "gemini") {
         return requestGeminiStreamingResponse(requestConfig, toGeminiBody(requestConfig, messages, toGeminiToolOptions(tools, "auto")), options?.onDelta, options);
     }
+    if (requestConfig.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
     if (requestConfig.textProtocol === "chat-completions") {
         return requestChatTools(requestConfig, withSystemMessage(requestConfig, messages), tools, options?.onDelta, options?.signal);
     }
@@ -920,6 +1059,7 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
             throw new Error(readAxiosError(error, apiText("requestFailed")));
         }
     }
+    if (requestConfig.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
     try {
         if (requestConfig.apiFormat !== "gemini" && requestConfig.textProtocol !== "responses") {
             const answer = (await requestTextTools(config, messages, [], { signal: options?.signal, onDelta })).content || apiText("noContent");
@@ -950,6 +1090,18 @@ export async function fetchImageModels(config: Pick<AiConfig, "baseUrl" | "apiKe
             validateGeminiPayload(response.data);
             return (response.data.models || [])
                 .map((model) => model.name?.replace(/^models\//, ""))
+                .filter((id): id is string => Boolean(id))
+                .sort((a, b) => a.localeCompare(b));
+        }
+        if (config.apiFormat === "atlas") {
+            const response = await axios.get<{ data?: Array<{ model?: string; type?: string }>; error?: { message?: string } }>(buildAiRequestUrl(config, "/models"), {
+                headers: config.channelId ? undefined : { Authorization: `Bearer ${config.apiKey}` },
+            });
+            const models = atlasData<Array<{ model?: string; type?: string }>>(response.data);
+            if (!Array.isArray(models)) throw markImageError(apiText("modelReadFailed"));
+            return models
+                .filter((model) => model.type === "Image")
+                .map((model) => model.model)
                 .filter((id): id is string => Boolean(id))
                 .sort((a, b) => a.localeCompare(b));
         }

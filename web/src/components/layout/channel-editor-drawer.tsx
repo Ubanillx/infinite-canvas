@@ -19,6 +19,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     const apiFormatOptions: Array<{ label: string; value: ApiCallFormat }> = [
         { label: "OpenAI", value: "openai" },
         { label: "Gemini", value: "gemini" },
+        { label: "AtlasCloud", value: "atlas" },
         { label: t("config.protocols.ark"), value: "ark" },
         { label: t("config.protocols.customVideo"), value: "custom" },
     ];
@@ -44,7 +45,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
 
     const changeApiFormat = (apiFormat: ApiCallFormat) => {
         const baseUrl = !draft.baseUrl.trim() || draft.baseUrl.trim() === defaultBaseUrlForApiFormat(draft.apiFormat) ? defaultBaseUrlForApiFormat(apiFormat) : draft.baseUrl;
-        const resetProtocol = apiFormat === "gemini" || apiFormat === "custom";
+        const resetProtocol = apiFormat === "gemini" || apiFormat === "custom" || apiFormat === "atlas";
         patch({ apiFormat, baseUrl, ...(resetProtocol ? { textProtocol: "responses" } : {}) });
     };
 

@@ -76,6 +76,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     const script = resolveModelScript(config, selectedModel);
     if (script) return createPluginVideoTask(requestConfig, selectedModel, script, prompt, references, options);
+    if (requestConfig.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
     assertVideoConfig(requestConfig, requestConfig.model);
     if (requestConfig.apiFormat === "custom") {
         return createCustomVideoTask(requestConfig, selectedModel, prompt, references, videoReferences, audioReferences, options);

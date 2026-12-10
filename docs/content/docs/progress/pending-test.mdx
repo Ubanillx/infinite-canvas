@@ -5,6 +5,14 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## AtlasCloud 图片生成协议
+
+- 在渠道配置中选择 AtlasCloud，确认默认地址为 `https://api.atlascloud.ai`，保存后模型列表只显示 AtlasCloud `type: Image` 模型，手动新增模型仍可使用。
+- 以 Seedream 5.0 Pro 发起文生图，确认系统提示词与用户提示词拼接、每次提交只创建一张图片、状态按 2 秒间隔轮询且最长等待 180 秒；已完成任务的图片直接归档到对象存储，不依赖供应商 CDN 长期可达。
+- 验证 AtlasCloud `failed` 返回的错误文案、请求中断立即结束，以及轮询超时进入可重试失败；确认运行日志与错误提示不含 API Key 或图片 base64。
+- 用 Seedream 5.0 Pro Edit、Nano Banana 2 reference-to-image 和图生图多参考图验证上传、参考图数量上限与透明背景；Qwen、FLUX、Grok、GPT Image 家族的尺寸与参考图字段尚未逐个实测。
+- 已用真实 Key 验证 Seedream 5.0 Pro 文生图（约 26 秒）与 Edit（约 107 秒）、Nano Banana 2 reference-to-image（约 17 秒）均能提交、轮询到 `completed` 并返回可保存图片；渠道配置界面、页面端到端流程、失败/超时重试与对象存储归档仍需在应用里实测。
+
 ## AI 助手多用户并发隔离、网关连接池与对话创作首屏加载
 
 - 在同一共享工作区使用两个不同账号同时打开 AI 助手并发起 Codex / Pi 对话，确认两人的线程列表、SSE 实时输出、MCP 画布工具回执、附件文件、消息元数据与中断操作完全隔离且并发执行，不串线也不互相阻塞；尝试用另一用户的 Codex 线程 ID 恢复或读取时在发出恢复前即被拒绝。

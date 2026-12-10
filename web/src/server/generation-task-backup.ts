@@ -28,7 +28,8 @@ async function providerKey(provider: GenerationTaskRow["provider_snapshot"]) {
     const lower = normalized.toLowerCase();
     if (provider.apiFormat === "gemini" && !/\/v1(?:beta)?$/.test(lower)) normalized += "/v1beta";
     else if (provider.apiFormat === "ark" && !/\/(?:api|api\/plan)\/v3$/.test(lower)) normalized += "/api/v3";
-    else if (provider.apiFormat !== "gemini" && provider.apiFormat !== "ark" && !lower.endsWith("/v1")) normalized += "/v1";
+    else if (provider.apiFormat === "atlas" && !lower.endsWith("/api/v1")) normalized += "/api/v1";
+    else if (provider.apiFormat !== "gemini" && provider.apiFormat !== "ark" && provider.apiFormat !== "atlas" && !lower.endsWith("/v1")) normalized += "/v1";
     if (normalized !== provider.baseUrl) throw new Error("原供应商地址已变化，无法归档已返回的结果");
     return channel.apiKey;
 }
@@ -42,7 +43,7 @@ export async function backupGenerationTasks(config: WebdavConfig, workspaceId: s
         try {
             const url = new URL(provider.baseUrl);
             if (url.username || url.password || url.search || url.hash || !["http:", "https:"].includes(url.protocol)) throw new Error("渠道地址含凭据或查询参数");
-            if (!provider.id || !provider.model || !["openai", "gemini", "ark", "custom"].includes(provider.apiFormat)) throw new Error("渠道元数据无效");
+            if (!provider.id || !provider.model || !["openai", "gemini", "ark", "custom", "atlas"].includes(provider.apiFormat)) throw new Error("渠道元数据无效");
             const submissions = row.submissions.map((slot) => ({ status: slot.status === "submitting" ? "uncertain" as const : slot.status, ...(row.kind === "text" && typeof slot.content === "string" ? { content: slot.content } : {}), ...(slot.attempts ? { attempts: slot.attempts } : {}) }));
             const outputs = [...row.outputs];
             const known = row.raw_result?.length ? row.raw_result : row.submissions.flatMap((slot, i) => (slot.outputs || []).map((output, j) => ({ ...output, resultId: `${row.id}-${i}-${j}` })));

@@ -207,6 +207,7 @@ function pickDefaultModel(config: AiConfig, capability: ModelCapability, current
 
 function apiFormatLabel(apiFormat: ApiCallFormat, t: TFunction) {
     if (apiFormat === "gemini") return "Gemini";
+    if (apiFormat === "atlas") return "AtlasCloud";
     if (apiFormat === "ark") return t("config.protocols.ark");
     if (apiFormat === "custom") return t("config.protocols.customVideo");
     return "OpenAI";

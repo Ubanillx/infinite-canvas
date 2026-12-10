@@ -4,7 +4,7 @@ import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
 
-export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom";
+export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom" | "atlas";
 export type TextToolProtocol = "responses" | "chat-completions" | "anthropic";
 export type ModelCapability = "image" | "video" | "text" | "audio";
 export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh";
@@ -83,6 +83,7 @@ const CHANNEL_MODEL_SEPARATOR = "::";
 const OPENAI_BASE_URL = "https://api.openai.com";
 const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 const ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
+const ATLAS_BASE_URL = "https://api.atlascloud.ai";
 export const DEFAULT_LOCAL_PROXY_URL = "http://127.0.0.1:23210";
 
 export const defaultConfig: AiConfig = {
@@ -158,7 +159,7 @@ type ConfigStore = {
 const VIDEO_KEYWORDS = ["seedance", "video", "sora", "veo", "kling", "wan", "hailuo"];
 
 const AUDIO_KEYWORDS = ["audio", "tts", "speech", "voice", "music", "sound"];
-const IMAGE_KEYWORDS = ["seedream", "gpt-image", "image", "dall-e", "dalle", "imagen", "flux", "sdxl", "stable-diffusion", "midjourney"];
+const IMAGE_KEYWORDS = ["seedream", "gpt-image", "nano-banana", "image", "dall-e", "dalle", "imagen", "flux", "sdxl", "stable-diffusion", "midjourney"];
 
 /** Best-effort default capability for a freshly fetched model name; user can override in the channel editor. */
 export function guessCapability(name: string): ModelCapability {
@@ -447,11 +448,12 @@ export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
     if (apiFormat === "gemini") return GEMINI_BASE_URL;
     if (apiFormat === "ark") return ARK_BASE_URL;
     if (apiFormat === "custom") return "";
+    if (apiFormat === "atlas") return ATLAS_BASE_URL;
     return OPENAI_BASE_URL;
 }
 
 function normalizeApiFormat(apiFormat: unknown): ApiCallFormat {
-    return apiFormat === "gemini" || apiFormat === "ark" || apiFormat === "custom" ? apiFormat : "openai";
+    return apiFormat === "gemini" || apiFormat === "ark" || apiFormat === "custom" || apiFormat === "atlas" ? apiFormat : "openai";
 }
 
 function uniqueModelOptions(models: string[]) {
@@ -470,8 +472,8 @@ export function buildAiRequestUrl(config: Pick<AiConfig, "baseUrl" | "channelId"
     if (config.channelId?.trim()) return `/api/ai/${encodeURIComponent(config.channelId.trim())}${normalizedPath}`;
     const normalizedBaseUrl = config.baseUrl.trim().replace(/\/+$/, "");
     const lowerBaseUrl = normalizedBaseUrl.toLowerCase();
-    const suffix = config.apiFormat === "gemini" ? "/v1beta" : config.apiFormat === "ark" ? "/api/v3" : "/v1";
-    const base = lowerBaseUrl.endsWith("/v1") || lowerBaseUrl.endsWith("/v1beta") || lowerBaseUrl.endsWith("/api/v3") ? normalizedBaseUrl : `${normalizedBaseUrl}${suffix}`;
+    const suffix = config.apiFormat === "gemini" ? "/v1beta" : config.apiFormat === "ark" ? "/api/v3" : config.apiFormat === "atlas" ? "/api/v1" : "/v1";
+    const base = lowerBaseUrl.endsWith("/v1") || lowerBaseUrl.endsWith("/v1beta") || lowerBaseUrl.endsWith("/api/v3") || config.apiFormat === "atlas" && lowerBaseUrl.endsWith("/api/v1") ? normalizedBaseUrl : `${normalizedBaseUrl}${suffix}`;
     return withLocalProxy(`${base}${normalizedPath}`);
 }
 

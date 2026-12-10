@@ -81,6 +81,7 @@ function assertAudioConfig(config: AiConfig, model: string) {
     if (!config.baseUrl.trim()) throw new Error(apiText("baseUrlRequired"));
     if (!config.apiKey.trim() && !config.hasApiKey) throw new Error(apiText("apiKeyRequired"));
     if (config.apiFormat === "gemini") throw new Error(apiText("geminiAudioUnsupported"));
+    if (config.apiFormat === "atlas") throw new Error("AtlasCloud 当前仅支持图片生成");
 }
 
 async function assertAudioBlob(blob: Blob) {

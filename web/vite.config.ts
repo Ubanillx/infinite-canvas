@@ -1446,7 +1446,7 @@ function aiProviderProxy(): Plugin {
             const normalizedProviderPath = `/${target.pathname.slice(providerBase.pathname.length)}`;
             if ((channel.apiFormat === "openai" || channel.apiFormat === "ark") && channel.textProtocol === "anthropic"
                 ? !/^\/(?:messages|models)(?:\/|$)/.test(normalizedProviderPath)
-                : !isAllowedAiProviderPath(channel.apiFormat, normalizedProviderPath)) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
+                : !isAllowedAiProviderPath(channel.apiFormat, normalizedProviderPath, req.method || "GET")) return sendJson(res, 403, { error: "AI endpoint is not allowed" });
             target.search = requestUrl.search;
             const body = req.method === "GET" || req.method === "DELETE" ? undefined : await readRequestBuffer(req, maxAiRequestBytes, "AI request is too large");
             if (req.method === "POST") {
@@ -1455,7 +1455,7 @@ function aiProviderProxy(): Plugin {
                     try { fields = asRecord(JSON.parse(body.toString("utf8"))) || {}; } catch { /* Provider validates the request. */ }
                 }
                 const modalities = asRecord(fields.generationConfig)?.responseModalities;
-                const kind = normalizedProviderPath.startsWith("/images/") || Array.isArray(modalities) && modalities.includes("IMAGE") ? "image"
+                const kind = normalizedProviderPath.startsWith("/images/") || normalizedProviderPath === "/model/generateImage" || Array.isArray(modalities) && modalities.includes("IMAGE") ? "image"
                     : normalizedProviderPath.startsWith("/video") || normalizedProviderPath.startsWith("/contents/generations/tasks") || normalizedProviderPath.includes(":predictLongRunning") ? "video"
                     : normalizedProviderPath.startsWith("/audio/") ? "audio" : "text";
                 const pathModel = /\/models\/([^/:]+):/.exec(normalizedProviderPath)?.[1];
@@ -1595,6 +1595,7 @@ function providerBaseUrl(baseUrl: string, apiFormat: unknown) {
     const lower = normalized.toLowerCase();
     if (apiFormat === "gemini") return lower.endsWith("/v1") || lower.endsWith("/v1beta") ? normalized : `${normalized}/v1beta`;
     if (apiFormat === "ark") return lower.endsWith("/api/v3") || lower.endsWith("/api/plan/v3") ? normalized : `${normalized}/api/v3`;
+    if (apiFormat === "atlas") return lower.endsWith("/api/v1") ? normalized : `${normalized}/api/v1`;
     return lower.endsWith("/v1") ? normalized : `${normalized}/v1`;
 }
 
@@ -1606,9 +1607,10 @@ function isBlockedProviderHost(hostname: string) {
     return first === 0 || first === 127 || first >= 224 || ipMatchesNetwork(normalized, "169.254.0.0/16");
 }
 
-function isAllowedAiProviderPath(apiFormat: unknown, path: string) {
+function isAllowedAiProviderPath(apiFormat: unknown, path: string, method: string) {
     if (apiFormat === "gemini") return /^\/(?:models|operations)(?:\/|$)/.test(path) || /^\/files\/[^/]+:download$/.test(path);
     if (apiFormat === "custom") return /^\/(?:models|video\/generations)(?:\/|$)/.test(path);
+    if (apiFormat === "atlas") return method === "POST" && path === "/model/generateImage" || method === "GET" && (path === "/models" || /^\/model\/prediction\/[^/]+$/.test(path));
     return /^\/(?:models|images|responses|chat\/completions|audio|videos|contents\/generations\/tasks)(?:\/|$)/.test(path);
 }
 
