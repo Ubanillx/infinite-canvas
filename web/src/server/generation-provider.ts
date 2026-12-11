@@ -127,12 +127,20 @@ function unwrap(payload: any) {
     return payload?.data && !Array.isArray(payload.data) ? payload.data : payload;
 }
 
-async function normalizeMediaMime(bytes: Buffer, declared: string) {
+async function normalizeMediaMime(bytes: Buffer, declared: string, remote = false) {
     const mimeType = declared.split(";")[0].trim().toLowerCase();
     const detected = await fileTypeFromBuffer(bytes).catch(() => undefined);
     if (detected?.mime) return detected.mime;
+    // 远程 CDN 可能以 200 返回纯文本错误正文；声明为媒体但内容明显是文本时不能当作图片归档。
+    if (remote && /^(?:image|video|audio)\//.test(mimeType) && mimeType !== "image/svg+xml" && textualPayload(bytes)) return "text/plain";
     if (/^(?:image|video|audio)\//.test(mimeType) && mimeType !== "image/svg+xml" && /^<(?:!doctype\s+html|html\b|head\b|body\b)/i.test(bytes.toString("utf8").trimStart())) return "text/html";
     return mimeType;
+}
+
+function textualPayload(bytes: Buffer) {
+    if (!bytes.length || bytes.includes(0)) return false;
+    const text = bytes.toString("utf8");
+    return !text.includes("\uFFFD") && text.trim().length > 0;
 }
 
 async function remoteBytes(url: string, signal?: AbortSignal): Promise<GenerationMedia> {
@@ -142,7 +150,7 @@ async function remoteBytes(url: string, signal?: AbortSignal): Promise<Generatio
     let bytes: Buffer;
     try { bytes = await readGenerationBytes(response, GENERATION_MEDIA_LIMIT_BYTES, response.headers["content-length"]); }
     catch (error) { response.destroy(); throw error; }
-    const mimeType = await normalizeMediaMime(bytes, response.headers["content-type"] || "");
+    const mimeType = await normalizeMediaMime(bytes, response.headers["content-type"] || "", true);
     return { bytes, mimeType: mimeType || "application/octet-stream" };
 }
 
@@ -172,7 +180,7 @@ export async function downloadOutput(channel: ResolvedGenerationChannel, output:
     }
     if (!/^(?:videos\/[^/]+\/content|files\/[^/]+:download(?:\?alt=media)?)$/.test(output.path) || output.path.includes("..")) throw new Error("无效的供应商媒体路径");
     const response = await call(toChannel(channel), output.path, "GET", undefined, request, signal);
-    const mimeType = await normalizeMediaMime(response.bytes, response.headers["content-type"] || "");
+    const mimeType = await normalizeMediaMime(response.bytes, response.headers["content-type"] || "", true);
     return { bytes: response.bytes, mimeType: mimeType || "video/mp4" };
 }
 

@@ -156,6 +156,12 @@ describe("server generation adapter", () => {
         expect(await downloadOutput(channel, { kind: "provider", path: "files/image:download?alt=media" }, undefined, request)).toEqual({ bytes, mimeType });
     });
 
+    test("provider media downloads do not accept textual payloads declared as media", async () => {
+        const body = Buffer.from("failed to instantiate the resolver: failed to set peer name: network is unreachable\n");
+        const request: ProviderRequest = async () => ({ status: 200, headers: { "content-type": "image/jpeg" }, bytes: body });
+        expect(await downloadOutput(channel, { kind: "provider", path: "files/image:download?alt=media" }, undefined, request)).toEqual({ bytes: body, mimeType: "text/plain" });
+    });
+
     test("image submission returns replayable descriptor before media archive", async () => {
         let calls = 0;
         const request: ProviderRequest = async (_url, init) => { calls++; expect(init.method).toBe("POST"); return reply({ data: [{ b64_json: "aGVsbG8=" }] }); };
@@ -171,7 +177,7 @@ describe("server generation adapter", () => {
         const request: ProviderRequest = async (url, init) => {
             calls.push(`${init.method} ${url.pathname}`);
             if (init.method === "POST") return reply({ id: "up-1" });
-            if (url.pathname.endsWith("/content")) return reply("video bytes", "video/mp4");
+            if (url.pathname.endsWith("/content")) return { status: 200, headers: { "content-type": "video/mp4" }, bytes: mp4 };
             return reply({ status: "completed" });
         };
         const task = await submitVideo(channel, videoJob, undefined, request);
@@ -179,7 +185,7 @@ describe("server generation adapter", () => {
         const state = await pollVideo(channel, task, undefined, request);
         expect(state).toEqual({ status: "completed", output: { kind: "provider", path: "videos/up-1/content" } });
         if (state.status !== "completed") throw new Error("expected completion");
-        expect(await downloadOutput(channel, state.output, undefined, request)).toEqual({ bytes: Buffer.from("video bytes"), mimeType: "video/mp4" });
+        expect(await downloadOutput(channel, state.output, undefined, request)).toEqual({ bytes: mp4, mimeType: "video/mp4" });
         expect(calls).toEqual(["POST /v1/videos", "GET /v1/videos/up-1", "GET /v1/videos/up-1/content"]);
     });
 
