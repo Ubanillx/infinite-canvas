@@ -15,7 +15,8 @@ import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/a
 import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
-import { modelOptionLabel, resolveModelScript, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { modelOptionLabel, resolveModelRequestConfig, resolveModelScript, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { atlasInputError, atlasModelName, atlasParams } from "@/lib/atlas-image";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
 import { formatDuration } from "@/lib/image-utils";
@@ -223,6 +224,14 @@ export default function ImagePage() {
 
         const workspaceId = getActiveWorkspace()?.id;
         if (!workspaceId) return message.error("请先选择工作区");
+        // 用与服务端相同的规则预先判断端点与参考图数量是否匹配：明知会被拦下的请求不必先显示「生成中」再失败，也不该给出「重试」。
+        const atlasConfig = resolveModelRequestConfig(snapshot.config, model);
+        const atlasModel = atlasModelName(atlasConfig.model, snapshot.references.length);
+        const atlasError = atlasConfig.apiFormat === "atlas" ? atlasInputError(atlasModel, atlasParams(atlasModel), snapshot.references.length) : undefined;
+        if (atlasError) {
+            if (agentTaskId) updateAgentTask(agentTaskId, { status: "failed", error: atlasError });
+            return message.error(atlasError);
+        }
         submittingRef.current = true;
         setRunning(true);
         try {
