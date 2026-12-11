@@ -12,13 +12,15 @@ description: Implemented changes that still need manual verification
 - 将其他家族名（如 `google/nano-banana-2`、`microsoft/mai-image-2.6`、`qwen-image-3.0`）直接配为图像模型并带参考图生成，确认按各家 schema 使用各自的参考图字段与尺寸写法；参考图数量超过该模型上限、或给显式文生图端点配参考图时，在提交前被拦截且不产生费用。
 - 文生图端点就是裸名的模型（`bytedance/seedream-v4`、`seedream-v4.5`、`seedream-v5.0-lite`）不带参考图时使用裸名、带参考图时改走 `/edit`；`black-forest-labs/flux-dev`、`z-image/turbo` 等目录里只有裸名的模型在带参考图时保持原名。
 - 以 Seedream 5.0 Pro 发起文生图，确认系统提示词与用户提示词拼接、每次提交只创建一张图片、状态按 2 秒间隔轮询且最长等待 180 秒；已完成任务的图片直接归档到对象存储，不依赖供应商 CDN 长期可达。
-- 验证 AtlasCloud `failed` 返回的错误文案、请求中断立即结束，以及轮询超时进入可重试失败；确认运行日志与错误提示不含 API Key 或图片 base64。
+- 验证 AtlasCloud `failed` 返回的错误文案、请求中断立即结束；任务受理后（已拿到任务 ID）的轮询超时与其他失败均判为「提交结果不确定」、不自动重复生成，需人工核对原请求；确认运行日志与错误提示不含 API Key 或图片 base64。
 - 用 Seedream 5.0 Pro Edit、Nano Banana 2 reference-to-image 和图生图多参考图验证上传、参考图数量上限与透明背景（Seedream 编辑端点仅在恰好一张参考图时接受透明背景）；FLUX、Grok、GPT Image 家族的尺寸与参考图字段尚未逐个实测。
 - 已用真实 Key 验证 Seedream 5.0 Pro 文生图与 Edit，以及按家族名配置的 Nano Banana 2 文生图、Qwen Image 3.0 编辑、Seedream 4.5 编辑、Wan 2.5 图生图、Kling v4.0 带参考图文生图、MiniMax H3 Image 文生图，均能提交、轮询到 `completed` 并返回可保存图片，每次生成只提交一次；渠道配置界面、页面端到端流程、失败/超时重试与对象存储归档仍需在应用里实测。
 - 模拟供应商返回 5xx、408、409、429、鉴权失败、回执缺 ID、回执损坏与轮询失败，确认浏览器端与服务端在请求已发出后都只提交一次；鉴权与路由类错误（401/403/404）仍会切换渠道重试。
 - 选用输出 3D 文件的模型（`hi3d/*`）、需要视频参考的模型（Nano Banana reference-to-image、`meta/sam-3/video-segmentation-rle`）、需要多张语义不同图片的模型（`atlascloud/studio/image-clone`），确认在提交前被拦截并给出提示，不产生费用。
 - 在 Seedream 5.0 Pro / Flash 的编辑端点开启透明背景，分别上传带透明通道的 PNG、不带透明通道的 PNG、JPEG 和两张参考图，确认只有单张带透明通道的 PNG 可以提交。
 - 选择不同分辨率与画幅预设（1K / 2K / 4K 的各比例），确认没有编辑端点的家族带参考图时被拦截、宽幅画幅不会被静默降档、输出尺寸符合该模型官方约束。
+- 已在生产环境（构建 #81）用真实账号实机验收：文生图端点带参考图与编辑端点不带参考图时，工作台**不发出建单请求**、不出现「生成中」与「重试」，直接提示原因且不新增生成记录；编辑端点带一张参考图可正常出图。偶发的上游抖动会使任务进入「提交结果不确定」，需人工核对。
+- 仍需在应用里实测：渠道配置抽屉的正常编辑流程、对象存储归档后的媒体回读、以及同一渠道同时配置多个完整端点时的下拉显示。
 
 ## AI 助手多用户并发隔离、网关连接池与对话创作首屏加载
 
