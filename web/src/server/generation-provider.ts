@@ -367,7 +367,9 @@ async function submitAixorasImage(channel: GenerationChannel, prompt: string, si
         // 只有提交阶段的鉴权/路由拒绝可以切换渠道，其他提交失败可能已建单。
         if (!accepted && error instanceof ProviderRequestError && [401, 403, 404].includes(error.status)) throw error;
         // 上游明确报告任务失败时保留 definitive，避免被受理标记覆盖。
-        if (accepted && error instanceof ProviderRequestError && error.failureKind === "definitive" && error.reason === "provider_error_body") throw error;
+        if (accepted && error instanceof ProviderRequestError && error.failureKind === "definitive") throw error;
+        // 保留内部抛出的 uncertain 分类（如完成但无图片、轮询遇到错误字段）。
+        if (accepted && error instanceof ProviderRequestError && error.failureKind === "uncertain") throw error;
         const message = signal.aborted ? "Aixoras 图片任务已取消" : timeoutSignal.aborted ? "Aixoras 图片生成超过 180 秒" : error instanceof Error ? error.message : String(error);
         const status = signal.aborted || timeoutSignal.aborted ? 408 : error instanceof ProviderRequestError ? error.status : 502;
         const reason = error instanceof ProviderRequestError ? error.reason : "provider_error_body";
