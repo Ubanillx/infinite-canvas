@@ -50,6 +50,24 @@ export function atlasModelLabel(model: string): string {
     return model.replace(/\/(?:text-to-image|edit|reference-to-image|edit-sequential|sequential|layer-decomposition)(?:-(?:developer|ultra))?$/, "");
 }
 
+/** 下拉显示名（带端点区分）：当同一渠道配置了多个端点时，去掉后缀会导致选项重名，保留一个简短的中文端点标记。 */
+export function atlasModelOptionLabel(model: string, hasSiblingEndpoints: boolean): string {
+    const stripped = atlasModelLabel(model);
+    if (!hasSiblingEndpoints || stripped === model) return stripped;
+    const suffix = model.slice(stripped.length + 1); // 去掉 "/"
+    const kind = suffix.replace(/-(?:developer|ultra)$/, "");
+    const labels: Record<string, string> = {
+        "text-to-image": "文生图",
+        "edit": "编辑",
+        "reference-to-image": "参考图生图",
+        "image-edit": "图片编辑",
+        "edit-sequential": "顺序编辑",
+        "sequential": "顺序生成",
+        "layer-decomposition": "图层分解",
+    };
+    return `${stripped} · ${labels[kind] || kind}`;
+}
+
 /** 解析后的完整模型 ID 对应的官方请求参数；目录外或无公开 schema 的模型返回 undefined。 */
 export function atlasParams(model: string): AtlasImageParams | undefined {
     return ATLAS_IMAGE_PARAMS[model];
