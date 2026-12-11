@@ -5,6 +5,12 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Aixoras 服务端异步图片生成协议
+
+- 服务端渠道格式 `openai-async` 支持向 `https://api.aixoras.com/v1/images/generations/async` 提交单图任务，读取 `task_id` 或 `id` 后通过 `/v1/images/tasks/{task_id}` 查询；轮询间隔 2 秒，总超时 180 秒。渠道配置界面的格式选项与持久化规范化仍需接入后再做页面端到端验收。
+- 验证模型、提示词、尺寸、low / medium / high 质量、参考图 `input_images` 和透明背景参数，完成后优先读取 `data[].url`，兼容 `data[].b64_json`，并沿用图片归档流程；透明背景支持情况与真实响应需用供应商实测确认。
+- 验证提交阶段 401 / 403 / 404 为 `retryable`，其余提交异常、缺少任务 ID、轮询异常、取消、180 秒超时及完成后缺图均为 `uncertain`；任务返回 `failed` 为 `definitive`，错误文案兼容 `error.message` 和 `error` 字符串，单次调用只提交一次。
+
 ## AtlasCloud 图片生成协议
 
 - 在渠道配置中选择 AtlasCloud，确认默认地址为 `https://api.atlascloud.ai`，保存后模型列表只显示 AtlasCloud `type: Image` 模型，手动新增模型仍可使用。

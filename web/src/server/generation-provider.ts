@@ -9,7 +9,7 @@ export type GenerationChannel = {
     channelId: string;
     baseUrl: string;
     apiKey: string;
-    apiFormat: "openai" | "gemini" | "ark" | "custom" | "atlas";
+    apiFormat: "openai" | "gemini" | "ark" | "custom" | "atlas" | "openai-async";
     model: string;
     textProtocol?: "responses" | "chat-completions" | "anthropic";
     textMaxTokens?: number;
@@ -330,6 +330,51 @@ async function submitAtlasImage(channel: GenerationChannel, prompt: string, size
     }
 }
 
+/** Aixoras 使用 OpenAI 参数提交异步任务，受理后的查询失败保留为不确定状态。 */
+async function submitAixorasImage(channel: GenerationChannel, prompt: string, size: string | undefined, quality: string | undefined, background: string | undefined, images: GenerationReference[], signal: AbortSignal, request: ProviderRequest): Promise<OutputDescriptor[]> {
+    const timeoutSignal = AbortSignal.timeout(180_000);
+    const operationSignal = AbortSignal.any([signal, timeoutSignal]);
+    const qualityValue = quality?.trim().toLowerCase();
+    const body = {
+        model: channel.model, prompt, n: 1, size: imageSize(size), response_format: "url",
+        ...(["low", "medium", "high"].includes(qualityValue || "") ? { quality: qualityValue } : {}),
+        ...(images.length ? { input_images: images.map(dataUrl) } : {}),
+        ...(background?.trim().toLowerCase() === "transparent" ? { background: "transparent" } : {}),
+    };
+    let accepted = false;
+    try {
+        operationSignal.throwIfAborted();
+        const created = json(await call(channel, "images/generations/async", "POST", body, request, operationSignal));
+        const taskId = [created?.task_id, created?.id].find((id) => typeof id === "string" && id.trim());
+        if (!taskId) throw new ProviderRequestError(typeof created?.error === "string" ? created.error : created?.error?.message || "Aixoras 未返回任务 ID", 502, "uncertain", "provider_error_body");
+        accepted = true;
+        for (;;) {
+            operationSignal.throwIfAborted();
+            const state = json(await call(channel, `images/tasks/${encodeURIComponent(taskId)}`, "GET", undefined, request, operationSignal));
+            if (state?.status === "failed") throw new ProviderRequestError(typeof state.error === "string" ? state.error : state.error?.message || "Aixoras 图片生成失败", 200, "definitive", "provider_error_body");
+            if (state?.status === "completed") {
+                // 优先采用 URL，缺少有效 URL 时兼容 OpenAI 的 b64_json 返回。
+                const outputs = (Array.isArray(state.data) ? state.data : [])
+                    .map((item: { url?: string; b64_json?: string } | null) => imageOutput({ url: item?.url }) || imageOutput(item))
+                    .filter((item: OutputDescriptor | null): item is OutputDescriptor => Boolean(item));
+                if (!outputs.length) throw new ProviderRequestError("Aixoras 已完成但未返回可保存的图片", 200, "uncertain", "no_image");
+                return outputs;
+            }
+            if (state?.error) throw new ProviderRequestError(typeof state.error === "string" ? state.error : state.error.message || "Aixoras 任务查询失败", 200, "uncertain", "provider_error_body");
+            await waitForAtlasPoll(operationSignal);
+        }
+    } catch (error) {
+        // 只有提交阶段的鉴权/路由拒绝可以切换渠道，其他提交失败可能已建单。
+        if (!accepted && error instanceof ProviderRequestError && [401, 403, 404].includes(error.status)) throw error;
+        // 上游明确报告任务失败时保留 definitive，避免被受理标记覆盖。
+        if (accepted && error instanceof ProviderRequestError && error.failureKind === "definitive" && error.reason === "provider_error_body") throw error;
+        const message = signal.aborted ? "Aixoras 图片任务已取消" : timeoutSignal.aborted ? "Aixoras 图片生成超过 180 秒" : error instanceof Error ? error.message : String(error);
+        const status = signal.aborted || timeoutSignal.aborted ? 408 : error instanceof ProviderRequestError ? error.status : 502;
+        const reason = error instanceof ProviderRequestError ? error.reason : "provider_error_body";
+        throw new ProviderRequestError(message, status, "uncertain", reason);
+    }
+}
+
 export async function submitImage(resolved: ResolvedGenerationChannel, job: GenerationRequest, signal?: AbortSignal, request: ProviderRequest = requestGenerationProvider): Promise<OutputDescriptor[]> {
     if (job.kind !== "image") throw new Error("任务类型不是图片");
     const channel = toChannel(resolved);
@@ -344,6 +389,7 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
     const imageSignal = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(10 * 60_000)]);
     let response;
     if (channel.apiFormat === "atlas") return submitAtlasImage(channel, prompt, input.size, input.quality, input.background, images, signal || new AbortController().signal, request);
+    if (channel.apiFormat === "openai-async") return submitAixorasImage(channel, prompt, input.size, input.quality, input.background, images, signal || new AbortController().signal, request);
     if (channel.apiFormat === "gemini") {
         const parts = [{ text: requestPrompt }, ...images.map((image) => ({ inlineData: { mimeType: image.mimeType, data: image.bytes.toString("base64") } }))];
         response = await call(channel, `models/${encodeURIComponent(channel.model.replace(/^models\//, ""))}:generateContent`, "POST", {

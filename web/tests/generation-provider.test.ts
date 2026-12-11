@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
 import { downloadOutput, pollVideo, providerFailureKind, ProviderRequestError, submitImage, submitVideo, type ProviderRequest, type ResolvedGenerationChannel } from "../src/server/generation-provider";
 import { normalizeGenerationRequest, safeGenerationErrorLogFields } from "../src/server/generation-tasks";
@@ -26,6 +26,110 @@ const mp4 = Buffer.from([
 ].join(""), "base64");
 
 describe("server generation adapter", () => {
+    const aixoras: ResolvedGenerationChannel = { ...channel, baseUrl: "https://api.aixoras.com", apiFormat: "openai-async" };
+
+    test.each(["task_id", "id"])("Aixoras submits OpenAI JSON and polls using %s", async (idField) => {
+        const calls: string[] = [];
+        const request: ProviderRequest = async (url, init) => {
+            calls.push(`${init.method} ${url.pathname}`);
+            expect(init.headers.authorization).toBe("Bearer secret");
+            if (init.method === "POST") {
+                expect(JSON.parse(init.body!.toString())).toEqual({ model: channel.model, prompt: "system\n\n参考图片编号：图片1。请按这些编号理解提示词中的图片引用。\n\ntest", n: 1, size: "1024x1024", quality: "high", background: "transparent", response_format: "url", input_images: ["data:image/png;base64,c291cmNl"] });
+                return { ...reply({ [idField]: "task /1", status: "queued", progress: "0%" }), status: 202 };
+            }
+            return reply({ status: "completed", progress: "100%", data: [{ url: "https://cdn.example/image.png", b64_json: "ignored" }, { b64_json: "aW1hZ2U=" }, {}] });
+        };
+        const outputs = await submitImage(aixoras, { ...imageJob, settings: { size: "1:1", quality: " HIGH ", background: "transparent", systemPrompt: "system" }, references: [{ kind: "image", mimeType: "image/png", bytes: Buffer.from("source") }] }, undefined, request);
+        expect(calls).toEqual(["POST /v1/images/generations/async", "GET /v1/images/tasks/task%20%2F1"]);
+        expect(outputs).toEqual([{ kind: "remote", url: "https://cdn.example/image.png" }, { kind: "inline", dataUrl: "data:image/png;base64,aW1hZ2U=" }]);
+    });
+
+    test.each([401, 403, 404, 400, 408, 429, 500])("Aixoras classifies submission HTTP %s without resubmitting", async (status) => {
+        let calls = 0;
+        const request: ProviderRequest = async () => { calls++; return { ...reply({ error: { message: "submission failed" } }), status }; };
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe([401, 403, 404].includes(status) ? "retryable" : "uncertain");
+        expect(calls).toBe(1);
+    });
+
+    test.each([401, 403, 404, 400, 429, 500])("Aixoras classifies polling HTTP %s as uncertain", async (status) => {
+        const request: ProviderRequest = async (_url, init) => init.method === "POST" ? reply({ task_id: "task-1" }) : { ...reply({ error: "poll failed" }), status };
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe("uncertain");
+    });
+
+    test.each(["upstream failed", { message: "upstream failed" }, undefined])("Aixoras preserves definitive failed tasks (%#)", async (error) => {
+        const request: ProviderRequest = async (_url, init) => reply(init.method === "POST" ? { id: "task-1" } : { status: "failed", error });
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe("definitive");
+    });
+
+    test.each([{ status: "queued" }, "malformed", { error: "submission failed" }, { error: { message: "submission failed" } }])("Aixoras keeps missing or damaged receipts uncertain (%#)", async (receipt) => {
+        await expect(submitImage(aixoras, imageJob, undefined, async () => reply(receipt)).catch(providerFailureKind)).resolves.toBe("uncertain");
+    });
+
+    test.each([{ status: "completed", data: [] }, { status: "completed", data: [{}] }, "malformed", { error: "poll failed" }])("Aixoras keeps unreadable polling results uncertain (%#)", async (state) => {
+        const request: ProviderRequest = async (_url, init) => reply(init.method === "POST" ? { task_id: "task-1" } : state);
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe("uncertain");
+    });
+
+    test("Aixoras polls pending tasks at the existing interval and omits unsupported quality", async () => {
+        let polls = 0;
+        const request: ProviderRequest = async (_url, init) => {
+            if (init.method === "POST") {
+                const body = JSON.parse(init.body!.toString());
+                expect(body).toEqual({ model: channel.model, prompt: "test", n: 1, response_format: "url" });
+                return reply({ task_id: "task-1" });
+            }
+            polls++;
+            return reply(polls === 1 ? { status: "processing" } : { status: "completed", data: [{ url: "https://cdn.example/image.png" }] });
+        };
+        expect((await submitImage({ ...aixoras, baseUrl: "https://api.aixoras.com/v1" }, { ...imageJob, settings: { quality: "max" } }, undefined, request)).length).toBe(1);
+        expect(polls).toBe(2);
+    });
+
+    test("Aixoras cancellation after acceptance interrupts polling and stays uncertain", async () => {
+        const controller = new AbortController();
+        const request: ProviderRequest = async (_url, init) => {
+            if (init.method === "POST") return reply({ task_id: "task-1" });
+            controller.abort();
+            return reply({ status: "processing" });
+        };
+        await expect(submitImage(aixoras, imageJob, controller.signal, request).catch(providerFailureKind)).resolves.toBe("uncertain");
+    });
+
+    test.each(["POST", "GET"])("Aixoras transport failure during %s stays uncertain", async (method) => {
+        let submissions = 0;
+        const request: ProviderRequest = async (_url, init) => {
+            if (init.method === "POST") submissions++;
+            if (init.method === method) throw new Error("connection reset");
+            return reply({ task_id: "task-1" });
+        };
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe("uncertain");
+        expect(submissions).toBe(1);
+    });
+
+    test.each(["POST", "GET"])("Aixoras 180-second deadline interrupts %s and stays uncertain", async (method) => {
+        const deadline = new AbortController();
+        const timeoutSpy = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+        let submissions = 0;
+        const request: ProviderRequest = async (_url, init) => {
+            if (init.method === "POST") submissions++;
+            if (init.method !== method) return reply({ task_id: "task-1" });
+            await new Promise<void>((_resolve, reject) => {
+                init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+                deadline.abort(new DOMException("Timed out", "TimeoutError"));
+            });
+            throw new Error("unexpected completion");
+        };
+        try {
+            const error = await submitImage(aixoras, imageJob, undefined, request).catch((error: unknown) => error);
+            expect(providerFailureKind(error)).toBe("uncertain");
+            expect((error as Error).message).toBe("Aixoras 图片生成超过 180 秒");
+            expect(submissions).toBe(1);
+            expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+        } finally {
+            timeoutSpy.mockRestore();
+        }
+    });
+
     test.each([
         ["image/png", jpeg, "image/jpeg"],
         ["image/png", webp, "image/webp"],
