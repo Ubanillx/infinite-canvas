@@ -193,6 +193,7 @@ async function ensureSchema(pool: Pool) {
         ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claim_hash TEXT;
         ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claimed_by TEXT;
         ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_claimed_at TIMESTAMPTZ;
+        ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS error_detail TEXT;
         CREATE TABLE IF NOT EXISTS model_call_events (
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

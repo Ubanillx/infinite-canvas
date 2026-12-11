@@ -2,6 +2,7 @@ import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import type { CanvasGenerationTaskBinding, CanvasNodeData, CanvasNodeImage, CanvasNodeText } from "@/types/canvas";
 import { isGenerationTaskActive, type GenerationTask } from "@/types/generation-task";
 import type { AiConfig } from "@/stores/use-config-store";
+import { generationTaskErrorText } from "@/lib/generation-task-error";
 import type { ReferenceImage } from "@/types/image";
 
 export function canvasTaskRetryConfig(config: AiConfig, binding?: CanvasGenerationTaskBinding): AiConfig {
@@ -91,19 +92,19 @@ export function projectCanvasTask(node: CanvasNodeData, binding: CanvasGeneratio
             if (index < 0) return text;
             const output = outputs.get(index);
             const status = output?.status === "succeeded" ? "success" : active ? "loading" : "error";
-            return { ...text, content: output?.content ?? text.content, status, errorDetails: status === "error" ? task.error || "文本生成未完成，请核对原任务；未重新生成" : undefined };
+            return { ...text, content: output?.content ?? text.content, status, errorDetails: status === "error" ? generationTaskErrorText(task) || "文本生成未完成，请核对原任务；未重新生成" : undefined };
         });
         const primary = texts.find((text) => text.id === metadata.primaryTextId) || texts.find((text) => text.status === "success") || texts[0];
-        return { ...node, metadata: { ...metadata, texts, primaryTextId: primary?.id, content: primary?.content || "", status: active ? "loading" : texts.some((text) => text.status === "success") ? "success" : "error", errorDetails: active || task.status === "succeeded" ? undefined : task.error || "文本生成未完成，请核对原任务；未重新生成" } };
+        return { ...node, metadata: { ...metadata, texts, primaryTextId: primary?.id, content: primary?.content || "", status: active ? "loading" : texts.some((text) => text.status === "success") ? "success" : "error", errorDetails: active || task.status === "succeeded" ? undefined : generationTaskErrorText(task) || "文本生成未完成，请核对原任务；未重新生成" } };
     }
     const url = (key: string) => canvasTaskMediaUrl(binding.workspaceId, key);
     if (binding.kind === "audio") {
         const output = task.outputs[0];
-        const errorDetails = active || task.status === "succeeded" ? undefined : task.error || "音频生成未完成，请核对原任务；未重新生成";
+        const errorDetails = active || task.status === "succeeded" ? undefined : generationTaskErrorText(task) || "音频生成未完成，请核对原任务；未重新生成";
         return { ...node, metadata: { ...metadata, ...(output ? { content: url(output.storageKey), storageKey: output.storageKey, bytes: output.bytes, mimeType: output.mimeType, durationMs: output.durationMs } : {}), status: active ? "loading" : output ? "success" : "error", errorDetails } };
     }
     const metadataUnavailable = task.outputs.some((output) => !output.width || !output.height);
-    const errorDetails = task.error || (metadataUnavailable ? "媒体已归档，尺寸暂不可读取；重新打开画布可重读原结果" : undefined) || (task.status === "needs_attention" ? "任务需要核对，请读取原任务状态；未重新生成" : "生成失败");
+    const errorDetails = generationTaskErrorText(task) || (metadataUnavailable ? "媒体已归档，尺寸暂不可读取；重新打开画布可重读原结果" : undefined) || (task.status === "needs_attention" ? "任务需要核对，请读取原任务状态；未重新生成" : "生成失败");
     if (binding.kind === "video") {
         const output = task.outputs[0];
         if (!output) return { ...node, metadata: { ...metadata, status: active ? "loading" : metadata.content ? "success" : "error", errorDetails: active ? undefined : errorDetails } };

@@ -45,6 +45,7 @@ export type GenerationTask = {
     retryCount?: number;
     error?: string;
     errorCode?: string;
+    errorDetail?: string;
     createdAt: string;
     updatedAt: string;
     revision: number;

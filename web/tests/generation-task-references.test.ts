@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { assertCanvasGenerationBinding, assertCreationGenerationBinding, generationRequestHash, normalizeGenerationRequest, publicGenerationTask, type GenerationTaskRow } from "../src/server/generation-tasks";
+import { assertCanvasGenerationBinding, assertCreationGenerationBinding, combineGenerationDetails, generationErrorDetail, generationRequestHash, normalizeGenerationRequest, publicGenerationTask, type GenerationTaskRow } from "../src/server/generation-tasks";
+import { ProviderRequestError } from "../src/server/generation-provider";
 
 test("task receipt restores stable typed input references without private object versions or URLs", () => {
     const references = [
@@ -36,6 +37,23 @@ test("canvas billing requires the committed node to carry exactly the request bi
     for (const badTarget of [{ ...target, projectId: "other" }, { ...target, nodeId: "other" }]) expect(() => assertCanvasGenerationBinding(payload, badTarget, "request")).toThrow("绑定已变化");
     expect(() => assertCanvasGenerationBinding(payload, target, "new-request")).toThrow("绑定已变化");
     expect(() => assertCanvasGenerationBinding(null, target, "request")).toThrow("绑定已变化");
+});
+
+test("failure details keep upstream text, HTTP status and error code bounded for the UI", () => {
+    expect(generationErrorDetail(new ProviderRequestError("图片尺寸计费需要传 size", 500, "definitive", "http_error"))).toBe("图片尺寸计费需要传 size（HTTP 500）");
+    expect(generationErrorDetail(new ProviderRequestError("供应商请求失败 (400)", 400, "definitive", "http_error"))).toBe("供应商请求失败 (400)");
+    expect(generationErrorDetail(Object.assign(new Error("connection reset"), { cause: { code: "ECONNRESET" } }))).toBe("connection reset（ECONNRESET）");
+    expect(generationErrorDetail(new Error(" 多行\n错误\t信息 "))).toBe("多行 错误 信息");
+    expect(generationErrorDetail(new Error("x".repeat(600)))!.length).toBe(500);
+    expect(generationErrorDetail(new Error(""))).toBeNull();
+    expect(combineGenerationDetails(["同一条", null, "同一条", "另一条"])).toBe("同一条；另一条");
+    expect(combineGenerationDetails([null, undefined])).toBeNull();
+});
+
+test("receipts expose the persisted failure detail and omit it when empty", () => {
+    const row = { id: "task", workspace_id: "workspace", request_id: "request", kind: "image", request_snapshot: { prompt: "test", model: "mock", settings: {}, references: [] }, status: "failed", outputs: [], error_code: "provider_failed", error_detail: "图片尺寸计费需要传 size", created_at: new Date(0), updated_at: new Date(0), revision: 1 } as unknown as GenerationTaskRow;
+    expect(publicGenerationTask(row)).toMatchObject({ errorCode: "provider_failed", error: "供应商报告生成失败", errorDetail: "图片尺寸计费需要传 size" });
+    expect(publicGenerationTask({ ...row, error_detail: null }).errorDetail).toBeUndefined();
 });
 
 test("creation submission requires the exact confirmed request and rejects retired drafts", () => {

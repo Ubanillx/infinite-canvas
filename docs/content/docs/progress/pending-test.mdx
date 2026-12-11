@@ -14,6 +14,12 @@ description: Implemented changes that still need manual verification
 - 已在生产环境用真实渠道实测 `gemini-nano-banana-3` 异步任务：`size` 显式提交时返回 202，轮询为 `completed` 并返回 `https` 媒体地址；`size` 省略或为 `auto` 时返回 400，修复后工作台默认尺寸可正常提交。
 - 生产环境的 `media.aixoras.com` 会对服务端请求稳定返回 200 + `image/jpeg` 的 84 字节文本错误（OpenResty `failed to instantiate the resolver`）或直接断开连接，导致异步结果无法归档。现已改为拒绝把声明为媒体但内容明显是文本的下载结果当作图片归档，此类任务进入可恢复的 `archive_failed`；同一渠道改用 OpenAI 同步格式时，文生图和参考图编辑均实测返回 `b64_json` 并正常归档（`gemini-nano-banana-3`、`gemini-3-pro-image`、`gemini-3.1-flash-image`）。
 
+## 生成失败详情
+
+- 用无效参数、错误密钥或模拟供应商错误触发图片 / 视频 / 文本 / 音频生成失败，确认任务通用提示后追加真实原因（供应商消息、`HTTP <status>`、`ECONNRESET` 等错误码），最长 500 字符，且不含控制字符。
+- 多张批量生成部分失败时，确认失败结果与日志同样显示失败槽位的原因，而不是只显示「部分失败」。
+- 失败任务点击恢复或重新生成成功后被清空详情；归档失败（`archive_failed`）仍只展示原因并可手动恢复，不自动下载重试、不重复生成或扣费。
+
 ## AtlasCloud 图片生成协议
 
 - 在渠道配置中选择 AtlasCloud，确认默认地址为 `https://api.atlascloud.ai`，保存后模型列表只显示 AtlasCloud `type: Image` 模型，手动新增模型仍可使用。

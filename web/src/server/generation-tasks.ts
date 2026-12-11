@@ -25,7 +25,7 @@ type ImageSubmission = { status: "queued" | "submitting" | "completed" | "uncert
 export type GenerationTaskRow = {
     id: string; workspace_id: string; actor_user_id: string; request_id: string; request_hash: string; kind: GenerationTaskKind;
     request_snapshot: Snapshot; provider_snapshot: ProviderSnapshot; status: GenerationTaskStatus; upstream: UpstreamVideoTask | null;
-    raw_result: OutputDescriptor[] | null; outputs: GenerationTaskOutput[]; error_code: string | null; poll_count: number;
+    raw_result: OutputDescriptor[] | null; outputs: GenerationTaskOutput[]; error_code: string | null; error_detail: string | null; poll_count: number;
     submissions: ImageSubmission[];
     script_digest: string | null; script_claim_hash: string | null; script_claimed_by: string | null; script_claimed_at: Date | null;
     next_poll_at: Date | null; worker_id: string | null; revision: number; hidden: boolean; created_at: Date; updated_at: Date;
@@ -71,6 +71,21 @@ export function safeGenerationErrorLogFields(error: unknown) {
 function logGenerationFailure(event: string, details: Record<string, unknown>) {
     console.warn(`[generation-task] ${event}`, details);
 }
+function cleanGenerationDetail(detail: string) {
+    const clean = detail.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    return clean ? clean.slice(0, 500) : null;
+}
+/** Persist a bounded, control-character-free failure detail for the workspace UI. */
+export function generationErrorDetail(error: unknown) {
+    const failure = error as { message?: unknown; code?: unknown; cause?: { code?: unknown } } | undefined;
+    const message = typeof failure?.message === "string" ? failure.message.trim() : typeof error === "string" ? error.trim() : "";
+    const causeCode = typeof failure?.cause?.code === "string" ? failure.cause.code : typeof failure?.code === "string" ? failure.code : undefined;
+    const status = error instanceof ProviderRequestError && error.reason === "http_error" && !message.includes(`(${error.status})`) ? `（HTTP ${error.status}）` : "";
+    return cleanGenerationDetail(`${message}${status}${causeCode && !message.includes(causeCode) ? `（${causeCode}）` : ""}`);
+}
+export function combineGenerationDetails(values: Array<string | null | undefined>) {
+    return cleanGenerationDetail([...new Set(values.filter((value): value is string => Boolean(value)))].join("；"));
+}
 function waitForRetry(ms: number, signal: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
         const abort = () => { clearTimeout(timer); reject(signal.reason || new Error("生成执行器已停止")); };
@@ -98,6 +113,7 @@ export function publicGenerationTask(row: GenerationTaskRow): GenerationTask {
         status: row.status, phase: row.status, outputs: row.outputs, textOutputs, successCount: successes,
         failCount: ["failed", "partial", "needs_attention"].includes(row.status) ? Math.max(0, expected - successes) : 0,
         ...(row.error_code ? { errorCode: row.error_code, error: messages[row.error_code] || "任务需要核对，可读取已保存结果" } : {}),
+        ...(row.error_detail ? { errorDetail: row.error_detail } : {}),
         revision: row.revision, createdAt: toIso(row.created_at), updatedAt: toIso(row.updated_at) };
 }
 
@@ -339,7 +355,7 @@ export async function resumeGenerationTask(context: Context, id: string) {
         if (row.status !== "needs_attention" || !["archive_failed", "poll_error", "poll_exhausted", "configuration_changed"].includes(row.error_code || "")) throw new GenerationTaskError("该任务不能安全自动恢复；提交结果不确定时须先核对供应商", 409);
         const status = row.raw_result ? "archiving" : row.upstream ? "running" : row.error_code === "configuration_changed" && row.submissions.every((slot) => slot.status !== "submitting") ? "queued" : "needs_attention";
         if (status === "needs_attention") throw new GenerationTaskError("任务没有可核对的供应商 ID 或已接收结果", 409);
-        const updated = await queryOne<GenerationTaskRow>(tx, "UPDATE generation_tasks SET status = $3, error_code = NULL, poll_count = 0, next_poll_at = NULL, revision = revision + 1, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING *", context.id, id, status);
+        const updated = await queryOne<GenerationTaskRow>(tx, "UPDATE generation_tasks SET status = $3, error_code = NULL, error_detail = NULL, poll_count = 0, next_poll_at = NULL, revision = revision + 1, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING *", context.id, id, status);
         return publicGenerationTask(updated!);
     });
 }
@@ -430,6 +446,7 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
         await change(row.id, {
             status: uncertain ? "needs_attention" : outputs.length >= expected ? "succeeded" : outputs.length ? "partial" : "failed",
             error_code: uncertain ? "submission_uncertain" : outputs.length ? null : "provider_failed",
+            error_detail: uncertain || outputs.length < expected ? row.error_detail : null,
             raw_result: null,
             ...(strippedSubmissions ? { submissions: strippedSubmissions } : {}),
         });
@@ -459,8 +476,9 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                 const request: GenerationRequest = { kind: row.kind, prompt: row.request_snapshot.prompt, settings: row.request_snapshot.settings, references };
                 // Persist intent before the only potentially billable request.
                 if (row.kind === "image" || row.kind === "text") {
-                    row = await change(id, { status: "submitting", error_code: null });
+                    row = await change(id, { status: "submitting", error_code: null, error_detail: null });
                     const slots = row.submissions;
+                    const slotDetails: Array<string | null> = slots.map(() => null);
                     const setSlot = async (index: number, value: ImageSubmission) => {
                         if (!owned()) throw new Error("生成执行器已失去所有权");
                         const save = (tx: SqlExecutor) => queryOne(tx, "UPDATE generation_tasks SET submissions = jsonb_set(submissions, $3::text[], $4::jsonb), revision = revision + 1, updated_at = now() WHERE id = $1 AND worker_id = $2 RETURNING id", id, workerId, [String(index)], JSON.stringify(value));
@@ -481,7 +499,10 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                                 await setSlot(index, { status: "completed", content: answer });
                             } catch (error) {
                                 logGenerationFailure("text submission failed", { taskId: id, workspaceId: row!.workspace_id, slotIndex: index, channelId: channel.id, providerHost: safeProviderHost(channel.baseUrl), model: channel.model, ...safeGenerationErrorLogFields(error) });
-                                if (owned()) await setSlot(index, { status: "uncertain", content });
+                                if (owned()) {
+                                    slotDetails[index] = generationErrorDetail(error);
+                                    await setSlot(index, { status: "uncertain", content });
+                                }
                             }
                         }));
                     } else {
@@ -496,10 +517,12 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                                 await setSlot(index, { status: "submitting", attempts: attempt });
                                 try {
                                     const outputs = await provider.submitImage(targetChannel, { ...request, settings: { ...request.settings, count: 1 } }, controller.signal);
+                                    slotDetails[index] = null;
                                     await setSlot(index, { status: "completed", outputs, attempts: attempt });
                                     return;
                                 } catch (error) {
                                     if (!owned()) throw error;
+                                    slotDetails[index] = generationErrorDetail(error);
                                     failure = providerFailureKind(error);
                                     const willRetry = failure === "retryable" && attempt < IMAGE_SUBMIT_ATTEMPTS;
                                     logGenerationFailure(willRetry ? "image attempt failed, retrying" : "image attempt failed", {
@@ -519,15 +542,16 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                     if (row.kind === "text") {
                         const uncertain = row.submissions.some((slot) => slot.status === "uncertain");
                         const completed = row.submissions.filter((slot) => slot.status === "completed").length;
-                        await change(id, { status: uncertain ? "needs_attention" : completed === slots.length ? "succeeded" : completed ? "partial" : "failed", error_code: uncertain ? "submission_uncertain" : completed ? null : "provider_failed" });
+                        await change(id, { status: uncertain ? "needs_attention" : completed === slots.length ? "succeeded" : completed ? "partial" : "failed", error_code: uncertain ? "submission_uncertain" : completed ? null : "provider_failed", error_detail: combineGenerationDetails(slotDetails) });
                         return;
                     }
                     const sources = row.submissions.flatMap((slot, slotIndex) => (slot.outputs || []).map((output, outputIndex) => ({ ...output, resultId: `${id}-${slotIndex}-${outputIndex}` })));
                     const uncertain = row.submissions.some((slot) => ["queued", "submitting", "uncertain"].includes(slot.status));
-                    row = await change(id, sources.length ? { status: "archiving", raw_result: sources } : uncertain ? { status: "needs_attention", error_code: "submission_uncertain" } : { status: "failed", error_code: "provider_failed" });
+                    const errorDetail = combineGenerationDetails(slotDetails);
+                    row = await change(id, sources.length ? { status: "archiving", raw_result: sources, error_detail: errorDetail } : uncertain ? { status: "needs_attention", error_code: "submission_uncertain", error_detail: errorDetail } : { status: "failed", error_code: "provider_failed", error_detail: errorDetail });
                 } else {
                     row = await writeScope({ id: row.workspace_id, userId: row.actor_user_id, role: "editor" }, async (tx) => {
-                        const written = await queryOne<GenerationTaskRow>(tx, "UPDATE generation_tasks SET status = 'submitting', error_code = NULL, revision = revision + 1, updated_at = now() WHERE id = $1 AND worker_id = $2 RETURNING *", id, workerId);
+                        const written = await queryOne<GenerationTaskRow>(tx, "UPDATE generation_tasks SET status = 'submitting', error_code = NULL, error_detail = NULL, revision = revision + 1, updated_at = now() WHERE id = $1 AND worker_id = $2 RETURNING *", id, workerId);
                         if (!written || !owned()) throw new Error("生成执行器已失去所有权");
                         return written;
                     });
@@ -541,13 +565,13 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
                 }
             }
             if (row.status === "running") {
-                if (row.poll_count >= VIDEO_POLL_ATTEMPTS) { await change(id, { status: "needs_attention", error_code: "poll_exhausted" }); return; }
+                if (row.poll_count >= VIDEO_POLL_ATTEMPTS) { await change(id, { status: "needs_attention", error_code: "poll_exhausted", error_detail: `已查询 ${VIDEO_POLL_ATTEMPTS} 次供应商任务状态仍未完成` }); return; }
                 // Persist count before querying so a restart does not silently reset the polling window.
                 row = await change(id, { poll_count: row.poll_count + 1 });
                 const result = await provider.pollVideo(channel, row.upstream!, controller.signal);
                 if (result.status === "failed") {
                     logGenerationFailure("video provider failed", { taskId: id, workspaceId: row.workspace_id, channelId: channel.id, providerHost: safeProviderHost(channel.baseUrl), model: channel.model, errorCode: "provider_failed" });
-                    await change(id, { status: "failed", error_code: "provider_failed" });
+                    await change(id, { status: "failed", error_code: "provider_failed", error_detail: generationErrorDetail(result.error) });
                     return;
                 }
                 if (result.status === "pending") {
@@ -563,7 +587,7 @@ export function createGenerationWorker(options: GenerationTaskOptions) {
             if (!current || current.worker_id !== workerId) return;
             const code = current.status === "submitting" ? "submission_uncertain" : current.status === "archiving" ? "archive_failed" : current.status === "running" ? "poll_error" : "configuration_changed";
             logGenerationFailure("task requires attention", { taskId: id, workspaceId: current.workspace_id, kind: current.kind, phase: current.status, errorCode: code, channelId: current.provider_snapshot.id, providerHost: safeProviderHost(current.provider_snapshot.baseUrl), model: current.provider_snapshot.model, ...safeGenerationErrorLogFields(error) });
-            await change(id, { status: "needs_attention", error_code: code });
+            await change(id, { status: "needs_attention", error_code: code, error_detail: generationErrorDetail(error) });
         }
     }
     async function elect() {

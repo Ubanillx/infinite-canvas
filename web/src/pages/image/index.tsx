@@ -33,6 +33,7 @@ import { getActiveWorkspace } from "@/lib/workspace";
 import { hideGenerationTask, listGenerationTasks, resumeGenerationTask, submitWorkbenchGenerationTask } from "@/services/api/generation-tasks";
 import { isGenerationTaskActive, type GenerationTask } from "@/types/generation-task";
 import { notifyImageTaskRetry } from "@/lib/image-retry-notice";
+import { generationTaskErrorText } from "@/lib/generation-task-error";
 import { taskReferencesToWorkbench } from "@/pages/generation-task-references";
 
 type GeneratedImage = {
@@ -924,9 +925,7 @@ function imageTaskResults(task: GenerationTask): GenerationResult[] {
     const results: GenerationResult[] = images.map((image) => ({ id: image.id, status: "success", image }));
     if (isGenerationTaskActive(task)) results.push({ id: task.id, status: "pending" });
     else if (task.status === "failed" || task.status === "needs_attention" || task.status === "partial" && task.failCount) {
-        const error = task.errorCode === "provider_failed"
-            ? i18n.t("workbench.generationFailed")
-            : task.error || (task.status === "partial" ? i18n.t("canvas.projectPage.partialFailed") : i18n.t("workbench.generationFailed"));
+        const error = generationTaskErrorText(task, task.status === "partial" ? i18n.t("canvas.projectPage.partialFailed") : i18n.t("workbench.generationFailed"));
         results.push({ id: task.id, status: "failed", error });
     }
     return results;
@@ -946,7 +945,7 @@ function imageTaskLog(task: GenerationTask): GenerationLog {
         config: { model: task.model, imageModel: task.model, quality: String(settings.quality || ""), size: String(settings.size || ""), count: String(settings.count || 1) },
         references: taskReferencesToWorkbench(task.workspaceId, task.references || []).images, durationMs: 0, successCount: task.successCount, failCount: task.failCount,
         imageCount: images.length, size: String(settings.size || ""), quality: String(settings.quality || ""),
-        status: task.successCount ? "success" : "failed", images, taskResults, error: task.error,
+        status: task.successCount ? "success" : "failed", images, taskResults, error: generationTaskErrorText(task),
     };
 }
 

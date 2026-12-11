@@ -14,6 +14,7 @@ import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { isGenerationTaskActive, type GenerationTask, type GenerationTaskReference } from "@/types/generation-task";
 import { notifyImageTaskRetry } from "@/lib/image-retry-notice";
+import { generationTaskErrorText } from "@/lib/generation-task-error";
 
 type Options = { projectId: string; loaded: boolean; nodes: CanvasNodeData[]; nodesRef: MutableRefObject<CanvasNodeData[]>; connectionsRef: MutableRefObject<CanvasConnection[]>; setNodes: Dispatch<SetStateAction<CanvasNodeData[]>> };
 type RunInput = { requestId?: string; requestFingerprint?: string; nodeId: string; kind: CanvasGenerationTaskBinding["kind"]; config: AiConfig; prompt: string; images?: ReferenceImage[]; videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; slotIds?: string[]; preservePrimary?: boolean; signal: AbortSignal; originNodeId?: string };
@@ -103,7 +104,7 @@ export function useCanvasGenerationTasks({ projectId, loaded, nodes, nodesRef, c
                     });
                 }
                 if (!isGenerationTaskActive(task)) {
-                    setNodes((items) => current() && items.some((node) => matchesCanvasTask(node, binding, task)) ? items.map((node) => node.id === binding.originNodeId && node.id !== binding.nodeId && node.type === "config" && !node.metadata?.generationTask ? { ...node, metadata: { ...node.metadata, status: task.outputs.length || task.textOutputs?.some((output) => output.status === "succeeded") ? "success" as const : "error" as const, errorDetails: task.error } } : node) : items);
+                    setNodes((items) => current() && items.some((node) => matchesCanvasTask(node, binding, task)) ? items.map((node) => node.id === binding.originNodeId && node.id !== binding.nodeId && node.type === "config" && !node.metadata?.generationTask ? { ...node, metadata: { ...node.metadata, status: task.outputs.length || task.textOutputs?.some((output) => output.status === "succeeded") ? "success" as const : "error" as const, errorDetails: generationTaskErrorText(task) } } : node) : items);
                     if (timer) clearInterval(timer);
                     resolve(); // The task is readable now; optional metadata can finish under the same cleanup/owner guard.
                     if (!decoding.size) stop();

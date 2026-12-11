@@ -32,6 +32,7 @@ import { readWorkspaceLogs } from "@/services/workspace-logs";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { hideGenerationTask, listGenerationTasks, resumeGenerationTask, submitWorkbenchGenerationTask } from "@/services/api/generation-tasks";
 import { isGenerationTaskActive, type GenerationTask } from "@/types/generation-task";
+import { generationTaskErrorText } from "@/lib/generation-task-error";
 import { taskReferencesToWorkbench } from "@/pages/generation-task-references";
 
 type GeneratedVideo = {
@@ -764,7 +765,7 @@ function videoTaskResults(task: GenerationTask): GenerationResult[] {
         },
     }));
     if (isGenerationTaskActive(task)) results.push({ id: task.id, status: "pending" });
-    else if (task.status === "failed" || task.status === "needs_attention" || task.status === "partial" && task.failCount) results.push({ id: task.id, status: "failed", error: task.error || task.status });
+    else if (task.status === "failed" || task.status === "needs_attention" || task.status === "partial" && task.failCount) results.push({ id: task.id, status: "failed", error: generationTaskErrorText(task, i18n.t("workbench.generationFailed")) });
     return results;
 }
 
@@ -786,7 +787,7 @@ function videoTaskLog(task: GenerationTask): GenerationLog {
         model: task.model, config, references: taskReferencesToWorkbench(task.workspaceId, task.references || []).images, videoReferences: taskReferencesToWorkbench(task.workspaceId, task.references || []).videos, audioReferences: taskReferencesToWorkbench(task.workspaceId, task.references || []).audios,
         durationMs: 0, size: config.size, resolution, seconds: config.videoSeconds,
         status: isGenerationTaskActive(task) ? "pending" : video ? "success" : "failed",
-        video, error: task.error,
+        video, error: generationTaskErrorText(task),
     };
 }
 

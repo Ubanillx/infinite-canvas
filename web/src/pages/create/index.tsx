@@ -19,6 +19,7 @@ import { computeMediaSize, inferMediaRatio, inferMediaScale, parseAspectRatio, p
 import { isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution } from "@/lib/seedance-video";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { getGenerationTaskByRequestId, listGenerationTasks, resumeGenerationTask, submitGenerationTask } from "@/services/api/generation-tasks";
+import { generationTaskErrorText } from "@/lib/generation-task-error";
 import { requestImageQuestion, requestTextTools, type AiTextMessage } from "@/services/api/image";
 import { imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl, uploadMediaFile } from "@/services/file-storage";
@@ -756,7 +757,7 @@ export default function CreatePage() {
                                 {!readOnly && entry.requestId && savedScriptResults.has(entry.requestId) && <Button size="small" disabled={composerDisabled} onClick={() => void recoverRequest(entry)}>继续保存脚本结果</Button>}
                             </div>}
                             {entry.requestId && (task ? <>
-                                {!compactResult && <p className="break-words text-sm text-muted-foreground" role="status">{isGenerationTaskActive(task) ? "正在生成…" : task.status === "succeeded" ? "生成完成" : task.status === "partial" ? "部分完成" : task.error || "生成未完成"}</p>}
+                                {!compactResult && <p className="break-words text-sm text-muted-foreground" role="status">{isGenerationTaskActive(task) ? "正在生成…" : task.status === "succeeded" ? "生成完成" : task.status === "partial" ? "部分完成" : generationTaskErrorText(task, "生成未完成")}</p>}
                                 <div className="space-y-2">{task.outputs.map((output) => {
                                     const kind = entry.kind!;
                                     const visualKind = kind === "image" || kind === "video" ? kind : undefined;
