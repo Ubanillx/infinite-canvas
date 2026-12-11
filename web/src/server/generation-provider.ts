@@ -336,7 +336,8 @@ async function submitAixorasImage(channel: GenerationChannel, prompt: string, si
     const operationSignal = AbortSignal.any([signal, timeoutSignal]);
     const qualityValue = quality?.trim().toLowerCase();
     const body = {
-        model: channel.model, prompt, n: 1, size: imageSize(size), response_format: "url",
+        // Aixoras 异步接口不接受省略或 auto 尺寸，缺省时按 1:1 提交。
+        model: channel.model, prompt, n: 1, size: imageSize(size) || "1024x1024", response_format: "url",
         ...(["low", "medium", "high"].includes(qualityValue || "") ? { quality: qualityValue } : {}),
         ...(images.length ? { input_images: images.map(dataUrl) } : {}),
         ...(background?.trim().toLowerCase() === "transparent" ? { background: "transparent" } : {}),
@@ -364,10 +365,10 @@ async function submitAixorasImage(channel: GenerationChannel, prompt: string, si
             await waitForAtlasPoll(operationSignal);
         }
     } catch (error) {
-        // 只有提交阶段的鉴权/路由拒绝可以切换渠道，其他提交失败可能已建单。
-        if (!accepted && error instanceof ProviderRequestError && [401, 403, 404].includes(error.status)) throw error;
-        // 上游明确报告任务失败时保留 definitive，避免被受理标记覆盖。
-        if (accepted && error instanceof ProviderRequestError && error.failureKind === "definitive") throw error;
+        // 只有提交阶段的鉴权/路由拒绝可以切换渠道；其他 4xx 证明请求未被受理，保留 definitive。
+        if (!accepted && error instanceof ProviderRequestError && ([401, 403, 404].includes(error.status) || error.failureKind === "definitive")) throw error;
+        // 轮询阶段的 definitive 仅来自上游明确报告任务失败；查询请求本身失败不能判定任务失败。
+        if (accepted && error instanceof ProviderRequestError && error.failureKind === "definitive" && error.reason === "provider_error_body") throw error;
         // 保留内部抛出的 uncertain 分类（如完成但无图片、轮询遇到错误字段）。
         if (accepted && error instanceof ProviderRequestError && error.failureKind === "uncertain") throw error;
         const message = signal.aborted ? "Aixoras 图片任务已取消" : timeoutSignal.aborted ? "Aixoras 图片生成超过 180 秒" : error instanceof Error ? error.message : String(error);

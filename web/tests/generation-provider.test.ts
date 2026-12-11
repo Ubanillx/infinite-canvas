@@ -47,7 +47,7 @@ describe("server generation adapter", () => {
     test.each([401, 403, 404, 400, 408, 429, 500])("Aixoras classifies submission HTTP %s without resubmitting", async (status) => {
         let calls = 0;
         const request: ProviderRequest = async () => { calls++; return { ...reply({ error: { message: "submission failed" } }), status }; };
-        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe([401, 403, 404].includes(status) ? "retryable" : "uncertain");
+        await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe([401, 403, 404].includes(status) ? "retryable" : status === 400 ? "definitive" : "uncertain");
         expect(calls).toBe(1);
     });
 
@@ -70,18 +70,18 @@ describe("server generation adapter", () => {
         await expect(submitImage(aixoras, imageJob, undefined, request).catch(providerFailureKind)).resolves.toBe("uncertain");
     });
 
-    test("Aixoras polls pending tasks at the existing interval and omits unsupported quality", async () => {
+    test("Aixoras polls pending tasks at the existing interval, defaults auto size and omits unsupported quality", async () => {
         let polls = 0;
         const request: ProviderRequest = async (_url, init) => {
             if (init.method === "POST") {
                 const body = JSON.parse(init.body!.toString());
-                expect(body).toEqual({ model: channel.model, prompt: "test", n: 1, response_format: "url" });
+                expect(body).toEqual({ model: channel.model, prompt: "test", n: 1, size: "1024x1024", response_format: "url" });
                 return reply({ task_id: "task-1" });
             }
             polls++;
             return reply(polls === 1 ? { status: "processing" } : { status: "completed", data: [{ url: "https://cdn.example/image.png" }] });
         };
-        expect((await submitImage({ ...aixoras, baseUrl: "https://api.aixoras.com/v1" }, { ...imageJob, settings: { quality: "max" } }, undefined, request)).length).toBe(1);
+        expect((await submitImage({ ...aixoras, baseUrl: "https://api.aixoras.com/v1" }, { ...imageJob, settings: { size: "auto", quality: "max" } }, undefined, request)).length).toBe(1);
         expect(polls).toBe(2);
     });
 
