@@ -22,6 +22,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
         { label: "AtlasCloud", value: "atlas" },
         { label: t("config.protocols.ark"), value: "ark" },
         { label: t("config.protocols.customVideo"), value: "custom" },
+        { label: t("config.protocols.openaiAsync"), value: "openai-async" },
     ];
     const capabilityOptions: Array<{ label: string; value: ModelCapability }> = ["image", "video", "text", "audio"].map((value) => ({ label: t(`config.channelEditor.capabilities.${value}`), value: value as ModelCapability }));
 
@@ -44,8 +45,8 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose }: { open: 
     const setModels = (models: ChannelModel[]) => patch({ models });
 
     const changeApiFormat = (apiFormat: ApiCallFormat) => {
-        const baseUrl = !draft.baseUrl.trim() || draft.baseUrl.trim() === defaultBaseUrlForApiFormat(draft.apiFormat) ? defaultBaseUrlForApiFormat(apiFormat) : draft.baseUrl;
-        const resetProtocol = apiFormat === "gemini" || apiFormat === "custom" || apiFormat === "atlas";
+        const baseUrl = apiFormat === "openai-async" || !draft.baseUrl.trim() || draft.baseUrl.trim() === defaultBaseUrlForApiFormat(draft.apiFormat) ? defaultBaseUrlForApiFormat(apiFormat) : draft.baseUrl;
+        const resetProtocol = apiFormat === "gemini" || apiFormat === "custom" || apiFormat === "atlas" || apiFormat === "openai-async";
         patch({ apiFormat, baseUrl, ...(resetProtocol ? { textProtocol: "responses" } : {}) });
     };
 

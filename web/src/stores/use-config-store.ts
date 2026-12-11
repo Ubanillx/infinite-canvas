@@ -5,7 +5,7 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { atlasModelLabel, atlasModelOptionLabel } from "@/lib/atlas-image";
 
-export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom" | "atlas";
+export type ApiCallFormat = "openai" | "gemini" | "ark" | "custom" | "atlas" | "openai-async";
 export type TextToolProtocol = "responses" | "chat-completions" | "anthropic";
 export type ModelCapability = "image" | "video" | "text" | "audio";
 export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh";
@@ -455,13 +455,13 @@ function normalizeChannels(config: AiConfig) {
 export function defaultBaseUrlForApiFormat(apiFormat: ApiCallFormat) {
     if (apiFormat === "gemini") return GEMINI_BASE_URL;
     if (apiFormat === "ark") return ARK_BASE_URL;
-    if (apiFormat === "custom") return "";
+    if (apiFormat === "custom" || apiFormat === "openai-async") return "";
     if (apiFormat === "atlas") return ATLAS_BASE_URL;
     return OPENAI_BASE_URL;
 }
 
 function normalizeApiFormat(apiFormat: unknown): ApiCallFormat {
-    return apiFormat === "gemini" || apiFormat === "ark" || apiFormat === "custom" || apiFormat === "atlas" ? apiFormat : "openai";
+    return apiFormat === "gemini" || apiFormat === "ark" || apiFormat === "custom" || apiFormat === "atlas" || apiFormat === "openai-async" ? apiFormat : "openai";
 }
 
 function uniqueModelOptions(models: string[]) {

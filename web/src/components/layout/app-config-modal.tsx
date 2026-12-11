@@ -210,6 +210,7 @@ function apiFormatLabel(apiFormat: ApiCallFormat, t: TFunction) {
     if (apiFormat === "atlas") return "AtlasCloud";
     if (apiFormat === "ark") return t("config.protocols.ark");
     if (apiFormat === "custom") return t("config.protocols.customVideo");
+    if (apiFormat === "openai-async") return t("config.protocols.openaiAsync");
     return "OpenAI";
 }
 

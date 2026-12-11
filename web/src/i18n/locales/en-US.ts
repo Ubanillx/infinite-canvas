@@ -1211,6 +1211,7 @@ export default {
         protocols: {
             ark: "Volcengine Ark",
             customVideo: "Custom Video API",
+            openaiAsync: "OpenAI (Async)",
         },
     },
     agent: {

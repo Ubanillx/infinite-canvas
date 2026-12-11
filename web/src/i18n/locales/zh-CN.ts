@@ -1211,6 +1211,7 @@ export default {
         protocols: {
             ark: "火山方舟",
             customVideo: "自定义视频 API",
+            openaiAsync: "OpenAI（异步）",
         },
     },
     agent: {
