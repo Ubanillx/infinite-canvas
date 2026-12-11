@@ -9,7 +9,7 @@ description: Implemented changes that still need manual verification
 
 - 服务端渠道格式 `openai-async` 支持向 `https://api.aixoras.com/v1/images/generations/async` 提交单图任务，读取 `task_id` 或 `id` 后通过 `/v1/images/tasks/{task_id}` 查询；轮询间隔 2 秒，总超时 180 秒。**渠道配置界面已支持选择 `openai-async` 格式**，用户需手动填写基础 URL（如 `https://api.aixoras.com`）。
 - 验证模型、提示词、尺寸、low / medium / high 质量、参考图 `input_images` 和透明背景参数，完成后优先读取 `data[].url`，兼容 `data[].b64_json`，并沿用图片归档流程；透明背景支持情况与真实响应需用供应商实测确认。
-- 尺寸为 `auto` 或未选择时按 `1024x1024` 提交；Aixoras 异步接口不接受省略或 `auto` 尺寸，实测省略会返回 400 `invalid_parameters`，其余画幅预设仍按原像素尺寸提交。
+- 尺寸为 `auto` 或未选择时按 `1024x1024` 提交（OpenAI 同步与异步请求一致）；Aixoras 不接受省略尺寸，异步接口返回 400 `invalid_parameters`，同步接口返回 500「图片尺寸计费需要传 size」，其余画幅预设仍按原像素尺寸提交。
 - 验证提交阶段 401 / 403 / 404 为 `retryable`，其他提交阶段 4xx（如参数错误）为 `definitive`，其余提交异常、缺少任务 ID、轮询异常、取消、180 秒超时及完成后缺图均为 `uncertain`；任务返回 `failed` 为 `definitive`，错误文案兼容 `error.message` 和 `error` 字符串，单次调用只提交一次。
 - 已在生产环境用真实渠道实测 `gemini-nano-banana-3` 异步任务：`size` 显式提交时返回 202，轮询为 `completed` 并返回 `https` 媒体地址；`size` 省略或为 `auto` 时返回 400，修复后工作台默认尺寸可正常提交。
 - 生产环境的 `media.aixoras.com` 会对服务端请求稳定返回 200 + `image/jpeg` 的 84 字节文本错误（OpenResty `failed to instantiate the resolver`）或直接断开连接，导致异步结果无法归档。现已改为拒绝把声明为媒体但内容明显是文本的下载结果当作图片归档，此类任务进入可恢复的 `archive_failed`；同一渠道改用 OpenAI 同步格式时，文生图和参考图编辑均实测返回 `b64_json` 并正常归档（`gemini-nano-banana-3`、`gemini-3-pro-image`、`gemini-3.1-flash-image`）。

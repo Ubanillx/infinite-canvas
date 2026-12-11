@@ -286,6 +286,16 @@ describe("server generation adapter", () => {
         await submitImage(gemini, { ...imageJob, settings: { count: 1, size: "1024x1536", systemPrompt: "system" } }, undefined, geminiRequest);
     });
 
+    test("OpenAI sync requests default auto size to 1024x1024", async () => {
+        const request: ProviderRequest = async (_url, init) => {
+            const body = JSON.parse(init.body!.toString());
+            expect(body.size).toBe("1024x1024");
+            expect(body).not.toHaveProperty("quality");
+            return reply({ data: [{ b64_json: "aW1hZ2U=" }] });
+        };
+        await submitImage(channel, { ...imageJob, settings: { count: 1, size: "auto", quality: "auto" } }, undefined, request);
+    });
+
     test("OpenAI reference mode duplicates images field and frames keep first and last", async () => {
         const reference = { kind: "image" as const, mimeType: "image/png", bytes: Buffer.from("image") };
         const request: ProviderRequest = async (_url, init) => {

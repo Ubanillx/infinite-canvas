@@ -396,7 +396,7 @@ export async function submitImage(resolved: ResolvedGenerationChannel, job: Gene
     const prompt = input.systemPrompt?.trim() ? `${input.systemPrompt.trim()}\n\n${requestPrompt}` : requestPrompt;
     const qualityValue = input.quality?.trim().toLowerCase();
     const quality = ["low", "medium", "high", "xhigh", "max"].includes(qualityValue || "") ? qualityValue : undefined;
-    const size = channel.apiFormat === "gemini" ? undefined : imageSize(input.size);
+    const size = channel.apiFormat === "gemini" ? undefined : imageSize(input.size) || (channel.apiFormat === "openai" ? "1024x1024" : undefined);
     const imageSignal = AbortSignal.any([signal || new AbortController().signal, AbortSignal.timeout(10 * 60_000)]);
     let response;
     if (channel.apiFormat === "atlas") return submitAtlasImage(channel, prompt, input.size, input.quality, input.background, images, signal || new AbortController().signal, request);
