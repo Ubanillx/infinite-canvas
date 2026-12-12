@@ -163,7 +163,10 @@ export default function ImagePage() {
     }, []);
 
     // 仅在存在进行中的任务时按 2.5 秒增量刷新；空闲时不轮询，重新聚焦页面时补一次。
-    useAdaptivePolling(() => refreshHistory(true, true), { active: hasActiveTask });
+    useAdaptivePolling(() => {
+        if (!pageWorkspaceIsCurrent()) { refreshHistory(); return; }
+        void refreshTaskHistory(true).catch(() => undefined);
+    }, { active: hasActiveTask });
 
     const addReferences = async (files?: FileList | null) => {
         try {
@@ -457,7 +460,7 @@ export default function ImagePage() {
         setDeleteConfirmOpen(false);
     };
 
-    const refreshHistory = (retryOnly = false, delta = false) => {
+    const refreshHistory = (retryOnly = false) => {
         if (!pageWorkspaceIsCurrent()) {
             if (!workspaceChangedRef.current) {
                 workspaceChangedRef.current = true;
@@ -471,7 +474,7 @@ export default function ImagePage() {
             }
             return;
         }
-        if (!retryOnly || taskHistory.status === "error") void refreshTaskHistory(delta).catch(() => undefined);
+        if (!retryOnly || taskHistory.status === "error") void refreshTaskHistory().catch(() => undefined);
         if ((!retryOnly || legacyHistory.status === "error") && !legacyHistoryRequestRef.current) {
             const request = readStoredLogs(logStore).then((logs) => {
                 if (canApplyHistory()) setLegacyHistory({ logs, status: "ready" });
