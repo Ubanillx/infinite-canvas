@@ -47,7 +47,7 @@ function PickerCard({ asset, onPreview, onInsert, disabled }: { asset: Asset; on
         <div className="group overflow-hidden rounded-lg border border-border bg-card">
             <button type="button" className="block w-full text-left transition hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none" onClick={onPreview} aria-label={`${t("canvas.sidePanel.preview")}：${asset.title}`}>
                 {asset.kind === "palette" ? <PaletteStrip swatches={asset.data.swatches} className="aspect-[4/3] w-full" /> : coverSrc ? (
-                    <img src={coverSrc} alt="" className="aspect-[4/3] w-full object-cover" />
+                    <img src={coverSrc} alt="" loading="lazy" decoding="async" className="aspect-[4/3] w-full object-cover" />
                 ) : (
                     <div className="flex aspect-[4/3] items-center justify-center bg-muted p-3 text-center text-xs leading-5 text-muted-foreground">{asset.title}</div>
                 )}
