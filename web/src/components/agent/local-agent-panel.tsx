@@ -195,6 +195,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
     const composerDisabled = !connected || !conversationSendable || loadingThreads || (engine === "pi" && !models.length);
     // 会话长时间停在 preparing/idle 时给出可见提示，避免只显示「MCP 初始化中」让人一直等。
     const [initStalled, setInitStalled] = useState(false);
+    // 半开连接不会触发 EventSource 自动重连，聚焦或恢复网络时用它主动重建一次。
+    const [connectionRetry, setConnectionRetry] = useState(0);
     const [modelsRevision, setModelsRevision] = useState(0);
     const modelListLoadedRef = useRef(false);
     useEffect(() => subscribeServerConfigSaveStatus(() => {
@@ -689,7 +691,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
             loadThreadsSequenceRef.current += 1;
             useAgentSkillStore.getState().reset();
         };
-    }, [applyConversationState, applyWorkspaceChange, clientReady, enabled, endpoint, loadSkills, loadThreads, message, setAgentState, token]);
+    }, [applyConversationState, applyWorkspaceChange, clientReady, connectionRetry, enabled, endpoint, loadSkills, loadThreads, message, setAgentState, token]);
 
     // 连接和切换共用服务端准备入口，各引擎恢复自己的线程。
     useEffect(() => {
@@ -772,18 +774,24 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, showContent =
     }, [connected, endpoint, engine, modelsRevision, setAgentState, token]);
 
     useEffect(() => {
-        if (!connected) return;
-        const activate = () => void activateAgentClient(endpoint, token, clientIdRef.current);
-        const activateVisible = () => {
-            if (document.visibilityState === "visible") activate();
+        const resume = () => {
+            const state = useAgentStore.getState();
+            if (state.connected) void activateAgentClient(endpoint, token, clientIdRef.current);
+            else if (state.enabled) setConnectionRetry((value) => value + 1);
         };
-        window.addEventListener("focus", activate);
-        document.addEventListener("visibilitychange", activateVisible);
+        const resumeVisible = () => {
+            if (document.visibilityState === "visible") resume();
+        };
+        const resumeOnline = () => resume();
+        window.addEventListener("focus", resume);
+        window.addEventListener("online", resumeOnline);
+        document.addEventListener("visibilitychange", resumeVisible);
         return () => {
-            window.removeEventListener("focus", activate);
-            document.removeEventListener("visibilitychange", activateVisible);
+            window.removeEventListener("focus", resume);
+            window.removeEventListener("online", resumeOnline);
+            document.removeEventListener("visibilitychange", resumeVisible);
         };
-    }, [connected, endpoint, token]);
+    }, [endpoint, token]);
     const compactContext = async () => {
         if (compactContextInFlightRef.current) return;
         const current = useAgentStore.getState();

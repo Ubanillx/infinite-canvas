@@ -27,7 +27,6 @@ type ActiveCodexTurnRecord = { threadId?: string; controller: AbortController };
 
 const codexMaxConcurrency = envPositiveInt("CANVAS_AGENT_CODEX_MAX_CONCURRENCY", 8);
 const codexMaxApps = Math.max(codexMaxConcurrency, envPositiveInt("CANVAS_AGENT_CODEX_MAX_APPS", 16));
-const codexIdleTtlMs = envPositiveInt("CANVAS_AGENT_CODEX_IDLE_TTL_MS", 15 * 60 * 1000);
 const codexPool = new KeyedConcurrencyPool({ name: "codex", maxConcurrency: codexMaxConcurrency, maxQueue: envPositiveInt("CANVAS_AGENT_CODEX_MAX_QUEUE", 24) });
 const codexApps = new Map<string, CodexAppClient>();
 const codexAppStarts = new Map<string, Promise<CodexAppClient>>();
@@ -64,19 +63,7 @@ export function reserveCodexSlot(cwd?: string, signal?: AbortSignal): PoolReserv
     return codexPool.reserve(cwdKey(cwd), signal);
 }
 
-const codexAppCleanup = setInterval(() => evictIdleCodexApps(), 60_000);
-codexAppCleanup.unref();
-
-export function evictIdleCodexApps(now = Date.now(), ttlMs = codexIdleTtlMs, apps = codexApps, loaded = loadedThreadIds, histories = eventHistories) {
-    for (const [key, client] of apps) {
-        if (client.isBusy() || now - client.lastActiveAt < ttlMs) continue;
-        apps.delete(key);
-        loaded.delete(key);
-        histories.delete(key);
-        client.close();
-    }
-}
-
+/** 按最久未用回收空闲 Codex 实例；仅在新建实例达到上限时调用，活跃对话不因空闲时长被关闭。 */
 export function evictLruIdleCodexApp(apps = codexApps, loaded = loadedThreadIds, histories = eventHistories) {
     const idle = [...apps.entries()].filter(([, client]) => !client.isBusy()).sort(([, left], [, right]) => left.lastActiveAt - right.lastActiveAt)[0];
     if (!idle) return false;
@@ -256,15 +243,37 @@ async function mergeMessageMetadata<T extends { role: string; threadId: string; 
     }
 }
 
-/** 判断线程异常是否允许自动新建线程后重试。 */
+/** 判断线程异常是否允许恢复原线程后重试。 */
 export function isRecoverableThreadError(error: unknown) {
     return /thread not loaded|no rollout found/i.test(errorMessage(error));
+}
+
+/** 线程没有持久化 rollout（多为从未发过消息的空草稿），新建空线程不会丢失历史。 */
+export function isMissingCodexThreadError(error: unknown) {
+    return /no rollout found/i.test(errorMessage(error));
+}
+
+/** 对外暴露当前进程内已登记但尚未落盘的空草稿判断，供 prepare 与启动恢复复用。 */
+export function isCodexDraftThread(cwd: string | undefined, threadId: string) {
+    return isKnownDraftThread(cwd, threadId);
+}
+
+/** 分类线程恢复失败：空草稿可安全新建，已有线程只重载一次，其余终止。 */
+export function classifyCodexThreadRecovery(error: unknown, draft: boolean): "new-thread" | "reload" | "fail" {
+    if (!isRecoverableThreadError(error)) return "fail";
+    return draft || isMissingCodexThreadError(error) ? "new-thread" : "reload";
+}
+
+/** 对外统一的恢复失败文案，避免把 Codex 英文原文直接返回网页。 */
+export function codexThreadRecoveryError(error: unknown) {
+    return new Error(`Codex 会话恢复失败，原历史仍保留，请重试：${errorMessage(error)}`);
 }
 
 /** 执行一次 Codex turn，并负责附件临时目录和线程恢复。 */
 async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[], options: CodexRunOptions, controller: AbortController, tracked: ActiveCodexTurnRecord) {
     let attachmentDir = "";
     let files: string[] = [];
+    let releaseApp: (() => void) | undefined;
     try {
         controller.signal.throwIfAborted();
         options.onStart?.();
@@ -273,26 +282,49 @@ async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachm
         files = written.files;
         controller.signal.throwIfAborted();
         const app = await getCodexApp(options.appEmit || lifecycleEmit, options.cwd);
+        // 覆盖“取到实例但尚未发出 RPC”的空档，避免满额时被其它工作区 LRU 关闭。
+        releaseApp = app.acquireLease();
         controller.signal.throwIfAborted();
         let threadId = await ensureCodexThread(app, options, lifecycleEmit);
         tracked.threadId = threadId;
         controller.signal.throwIfAborted();
         options.onThread?.(threadId);
+        let turnStarted = false;
         const onTurn = (turnId: string) => {
+            turnStarted = true;
             clearDraftThread(options.cwd, threadId);
             options.onTurn?.(turnId);
         };
-        try {
-            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
-        } catch (error) {
-            if (controller.signal.aborted || (error as Error)?.name === "AbortError" || !isRecoverableThreadError(error)) throw error;
-            lifecycleEmit("agent_log", { text: `Codex thread unavailable, starting a new thread: ${errorMessage(error)}` });
+        const startFreshThread = async (reason: unknown) => {
+            lifecycleEmit("agent_log", { text: `Codex 会话不可用，正在新建空会话：${errorMessage(reason)}` });
             loadedThreadIds.delete(cwdKey(options.cwd));
             clearDraftThread(options.cwd, threadId);
             threadId = await ensureCodexThread(app, { cwd: options.cwd, permissionMode: options.permissionMode }, lifecycleEmit);
             tracked.threadId = threadId;
             controller.signal.throwIfAborted();
             options.onThread?.(threadId);
+        };
+        try {
+            await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
+        } catch (error) {
+            // 只有 turn 尚未真正开始时才允许恢复重试，已开始的失败绝不重发同一提示词。
+            if (turnStarted || controller.signal.aborted || (error as Error)?.name === "AbortError") throw error;
+            const action = classifyCodexThreadRecovery(error, isKnownDraftThread(options.cwd, threadId));
+            if (action === "fail") throw error;
+            if (action === "reload") {
+                lifecycleEmit("agent_log", { text: `正在重新加载原 Codex 会话：${errorMessage(error)}` });
+                try {
+                    await resumeLoadedThread(app, threadId, options.cwd, options.permissionMode || "request", true);
+                    tracked.threadId = threadId;
+                    controller.signal.throwIfAborted();
+                    await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
+                    return;
+                } catch (retryError) {
+                    if (turnStarted || controller.signal.aborted || (retryError as Error)?.name === "AbortError") throw retryError;
+                    if (classifyCodexThreadRecovery(retryError, isKnownDraftThread(options.cwd, threadId)) !== "new-thread") throw codexThreadRecoveryError(retryError);
+                }
+            }
+            await startFreshThread(error);
             await app.startTurn(threadId, prompt, files, options.permissionMode || "request", options.model, options.effort, onTurn, options.skill, options.messageText, undefined, controller.signal);
         }
     } catch (error) {
@@ -301,6 +333,7 @@ async function runCodexTurnNow(prompt: string, lifecycleEmit: AgentEmit, attachm
             if (!(error instanceof CodexReportedError)) lifecycleEmit("agent_error", { message: errorMessage(error) });
         }
     } finally {
+        releaseApp?.();
         options.onFinish?.();
         if (attachmentDir) await fs.rm(attachmentDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -316,8 +349,11 @@ async function ensureCodexThread(app: CodexAppClient, options: CodexRunOptions, 
             await resumeLoadedThread(app, options.threadId, options.cwd, options.permissionMode || "request", true);
             return loadedThreadIds.get(key) || options.threadId;
         } catch (error) {
-            if (!isRecoverableThreadError(error)) throw error;
-            emit("agent_log", { text: `Codex thread unavailable, starting a new thread: ${errorMessage(error)}` });
+            if (classifyCodexThreadRecovery(error, isKnownDraftThread(options.cwd, options.threadId)) !== "new-thread") {
+                logger.error("Codex thread resume failed", error);
+                throw codexThreadRecoveryError(error);
+            }
+            emit("agent_log", { text: `Codex 会话不可用，正在新建空会话：${errorMessage(error)}` });
             loadedThreadIds.delete(key);
         }
     }
@@ -428,6 +464,7 @@ async function getCodexApp(emit: AgentEmit, cwd?: string) {
             if (codexApps.get(key) === existing) {
                 codexApps.delete(key);
                 loadedThreadIds.delete(key);
+                eventHistories.delete(key);
             }
         } else {
             const release = existing.acquireLease();
@@ -437,6 +474,7 @@ async function getCodexApp(emit: AgentEmit, cwd?: string) {
                         if (!existing.hasActiveWork()) {
                             codexApps.delete(key);
                             loadedThreadIds.delete(key);
+                            eventHistories.delete(key);
                             existing.close();
                         } else if (!existing.isClosed()) {
                             return existing;
@@ -452,7 +490,6 @@ async function getCodexApp(emit: AgentEmit, cwd?: string) {
     }
     let codexAppStart = codexAppStarts.get(key);
     if (!codexAppStart) {
-        evictIdleCodexApps();
         if (codexApps.size + codexAppStarts.size >= codexMaxApps) {
             if (!evictLruIdleCodexApp()) {
                 throw new AgentConcurrencyError("当前 Codex 实例已达上限，请稍后重试");
@@ -462,6 +499,7 @@ async function getCodexApp(emit: AgentEmit, cwd?: string) {
             if (codexApps.get(key) === exitedClient) {
                 codexApps.delete(key);
                 loadedThreadIds.delete(key);
+                eventHistories.delete(key);
             }
             if (codexAppStarts.get(key) === startPromise) codexAppStarts.delete(key);
         }, eventHistoryFor(cwd), runtimeScopeFromCwd(cwd));

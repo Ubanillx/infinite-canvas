@@ -43,7 +43,6 @@ const activeTurns = new Map<string, Set<AbortController>>();
 const activeCompactions = new Map<string, AbortController>();
 const pool = new KeyedConcurrencyPool({ name: "pi", maxConcurrency: envPositiveInt("CANVAS_AGENT_PI_MAX_CONCURRENCY", 20), maxQueue: envPositiveInt("CANVAS_AGENT_PI_MAX_QUEUE", 50) });
 const piMaxRuntimes = envPositiveInt("CANVAS_AGENT_PI_MAX_RUNTIMES", 50);
-const piIdleTtlMs = envPositiveInt("CANVAS_AGENT_PI_IDLE_TTL_MS", 30 * 60 * 1000);
 
 export function reservePiSlot(cwd: string, signal?: AbortSignal) {
     return pool.reserve(normalizeCwd(cwd), signal);
@@ -51,19 +50,15 @@ export function reservePiSlot(cwd: string, signal?: AbortSignal) {
 
 export function piRuntimeCount() { return runtimes.size; }
 
-export function sweepIdlePiRuntimes(now = Date.now(), ttlMs = piIdleTtlMs, maxRuntimes = piMaxRuntimes) {
-    const idle = () => [...runtimes.entries()].filter(([, runtime]) => !activeTurns.has(runtime.cwdKey) && !activeCompactions.has(runtime.cwdKey) && !runtime.agent.signal);
-    for (const [key, runtime] of idle()) {
-        if (now - runtime.lastActiveAt >= ttlMs) runtimes.delete(key);
-    }
+/** 按最久未用回收空闲 Pi 运行时；仅在超出上限时调用，活跃对话不因空闲时长被关闭。 */
+export function sweepIdlePiRuntimes(maxRuntimes = piMaxRuntimes) {
     if (runtimes.size <= maxRuntimes) return;
-    for (const [key] of idle().sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt)) {
+    const idle = [...runtimes.entries()].filter(([, runtime]) => !activeTurns.has(runtime.cwdKey) && !activeCompactions.has(runtime.cwdKey) && !runtime.agent.signal);
+    for (const [key] of idle.sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt)) {
         if (runtimes.size <= maxRuntimes) break;
         runtimes.delete(key);
     }
 }
-
-setInterval(() => sweepIdlePiRuntimes(), 60_000).unref();
 
 /** 串行执行一次 pi turn，事件形状与 Codex 引擎保持一致。 */
 export async function runPiTurn(prompt: string, emit: AgentEmit, attachments: AgentAttachment[], options: PiRunOptions) {
@@ -370,7 +365,7 @@ async function ensureRuntime(emit: AgentEmit, options: PiRunOptions, store: PiTh
     // 追加而不是赋值，保留构造函数种子化在队首的 system message。
     if (stored?.transcript.length) agent.state.messages.push(...stored.transcript.filter((message: AgentMessage) => message.role !== "system"));
     logger.debug("Pi runtime ready", { threadId, cwd: options.cwd, restored: Boolean(stored?.transcript.length), skills: skills.length });
-    sweepIdlePiRuntimes(Date.now(), piIdleTtlMs, Math.max(0, piMaxRuntimes - 1));
+    sweepIdlePiRuntimes(Math.max(0, piMaxRuntimes - 1));
     const runtime: PiRuntime = { agent, threadId, cwdKey: normalizeCwd(options.cwd), lastActiveAt: Date.now(), skillsFingerprint: fingerprint, contextWindow: resolved.contextWindow };
     runtimes.set(key, runtime);
     return runtime;

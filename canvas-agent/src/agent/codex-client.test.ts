@@ -7,7 +7,7 @@ import test from "node:test";
 import { CodexAppClient, codexConfig, codexConfigWatchPaths, codexRuntimeConfig, readFileSignature, runtimeScopeFromCwd } from "./codex-client.js";
 import { CODEX_AGENT_PROMPT } from "../config.js";
 import { assertDraftHasNoSensitiveValues, canvasSkillSource } from "../skills/draft.js";
-import { evictIdleCodexApps, evictLruIdleCodexApp, interruptCodexTurn, resumeLoadedThread, verifyThreadOwnership, writeAttachmentFiles } from "./codex.js";
+import { classifyCodexThreadRecovery, codexThreadRecoveryError, evictLruIdleCodexApp, interruptCodexTurn, isMissingCodexThreadError, resumeLoadedThread, verifyThreadOwnership, writeAttachmentFiles } from "./codex.js";
 
 type TestClient = {
     currentThreadId: string;
@@ -39,21 +39,18 @@ test("Codex config passes workspace and user scope to the MCP process", () => {
     assert.deepEqual(args.slice(-4), ["--workspace", scope.workspaceId, "--user", scope.userId]);
 });
 
-test("Codex idle TTL eviction closes only expired idle clients and clears their loaded threads", () => {
-    const closed: string[] = [];
-    const makeClient = (lastActiveAt: number, busy: boolean, name: string) => ({ lastActiveAt, isBusy: () => busy, close: () => closed.push(name) }) as unknown as CodexAppClient;
-    const apps = new Map([
-        ["expired", makeClient(10, false, "expired")],
-        ["recent", makeClient(90, false, "recent")],
-        ["busy", makeClient(1, true, "busy")],
-    ]);
-    const loaded = new Map([["expired", "thread-expired"], ["recent", "thread-recent"], ["busy", "thread-busy"]]);
-    const histories = new Map([["expired", {} as never], ["recent", {} as never], ["busy", {} as never]]);
-    evictIdleCodexApps(100, 50, apps, loaded, histories);
-    assert.deepEqual([...apps.keys()], ["recent", "busy"]);
-    assert.deepEqual([...loaded.keys()], ["recent", "busy"]);
-    assert.deepEqual([...histories.keys()], ["recent", "busy"]);
-    assert.deepEqual(closed, ["expired"]);
+test("Codex only treats a missing rollout as a safe new-thread fallback", () => {
+    assert.equal(isMissingCodexThreadError(new Error("no rollout found for thread-1")), true);
+    assert.equal(isMissingCodexThreadError(new Error("thread not loaded")), false);
+});
+
+test("Codex thread recovery classifies drafts, missing rollouts, and unavailable threads", () => {
+    assert.equal(classifyCodexThreadRecovery(new Error("no rollout found for thread-1"), false), "new-thread");
+    assert.equal(classifyCodexThreadRecovery(new Error("thread not loaded"), true), "new-thread");
+    assert.equal(classifyCodexThreadRecovery(new Error("thread not loaded"), false), "reload");
+    assert.equal(classifyCodexThreadRecovery(new Error("该 Codex 会话不属于当前画布工作空间"), false), "fail");
+    assert.equal(classifyCodexThreadRecovery(new Error("fetch failed"), false), "fail");
+    assert.match(codexThreadRecoveryError(new Error("thread not loaded")).message, /原历史仍保留.*thread not loaded/);
 });
 
 test("Codex LRU eviction chooses the oldest idle app and preserves active apps", () => {

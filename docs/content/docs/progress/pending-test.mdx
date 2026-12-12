@@ -5,6 +5,14 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## AI 助手会话常驻与恢复
+
+- Codex 与 Pi 的当前对话运行时不再按 15/30 分钟空闲强制关闭：在同一工作区保持会话打开，等待超过原空闲时长后继续发送，确认仍是同一线程、历史完整且没有重新初始化。
+- 在多个工作区各保持一个 Codex/Pi 会话，确认 Codex 实例达到上限（默认至少 16 个）、Pi 运行时达到 50 个时只按最久未用回收空闲实例；当前对话不会被回收，长时间使用后子进程数量稳定，历史缓存随实例回收。
+- 关闭页面、重启 Canvas Agent 或应用容器后重新连接，确认自动恢复同一 Codex/Pi 线程和完整历史，新消息可继续在原会话中发送，不应出现静默新建的会话。
+- 模拟原 Codex 线程暂时未加载（thread not loaded）时，发送消息应重新加载同一线程后继续；只有从未发过消息的空草稿（no rollout found）才允许新建空线程。恢复失败时显示中文错误并保留原历史，可直接重试；已经开始的 turn 失败时不会自动重发同一提示词。
+- 归档或删除会话、压缩上下文和工作区空闲回收后，线程文件与消息元数据不应被意外清理；Agent 线程历史仍不包含在 WebDAV 备份中。
+
 ## Aixoras 服务端异步图片生成协议
 
 - 服务端渠道格式 `openai-async` 支持向 `https://api.aixoras.com/v1/images/generations/async` 提交单图任务，读取 `task_id` 或 `id` 后通过 `/v1/images/tasks/{task_id}` 查询；轮询间隔 2 秒，总超时 180 秒。**渠道配置界面已支持选择 `openai-async` 格式**，用户需手动填写基础 URL（如 `https://api.aixoras.com`）。

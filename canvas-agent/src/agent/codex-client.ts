@@ -165,7 +165,7 @@ export class CodexAppClient {
         }
     }
 
-    /** 借出实例租约，防止异步检查配置或准备调用期间被 TTL/LRU 回收。 */
+    /** 借出实例租约，防止异步检查配置或准备调用期间被 LRU 回收。 */
     acquireLease() {
         this.activeLeases += 1;
         this.lastActiveAt = Date.now();

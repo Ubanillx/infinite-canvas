@@ -9,7 +9,7 @@ import { compactPiThread, generatePiSkillDraft, interruptPiTurn, releasePiRuntim
 import { piModelOptions, readPiChannels } from "../agent/pi/model.js";
 import { loadPiSkills, PiSkillError, piSkillSummaries, setPiSkillEnabled } from "../agent/pi/skills.js";
 import { piThreadStoreFor, readPiThread } from "../agent/pi/store.js";
-import { archiveCodexThread, CodexSkillLookupError, compactCodexThread, configureCodexSkill, generateCodexSkillDraft, interruptCodexTurn, isRecoverableThreadError, listCodexModels, listCodexSkills, listCodexThreads, readCodexThread, reserveCodexSlot, resolveCodexApproval, resolveCodexSkill, resumeCodexThread, runCodexTurn, startCodexThread, summarizeCodexThread } from "../agent/codex.js";
+import { archiveCodexThread, classifyCodexThreadRecovery, CodexSkillLookupError, codexThreadRecoveryError, compactCodexThread, configureCodexSkill, generateCodexSkillDraft, interruptCodexTurn, isCodexDraftThread, listCodexModels, listCodexSkills, listCodexThreads, readCodexThread, reserveCodexSlot, resolveCodexApproval, resolveCodexSkill, resumeCodexThread, runCodexTurn, startCodexThread, summarizeCodexThread } from "../agent/codex.js";
 import type { CodexReasoningEffort, CodexSkillSelector } from "../agent/codex-protocol.js";
 import { messageMetadataStoreForWorkspace } from "../agent/message-metadata.js";
 import type { AgentAttachment, AgentPermissionMode } from "../agent/types.js";
@@ -41,7 +41,7 @@ export function startHttpServer() {
     };
     const runtimes = new Map<string, WorkspaceRuntime>();
     const requestRuntimes = new WeakMap<Request, WorkspaceRuntime>();
-    const runtimeIdleTtlMs = envPositiveInt("CANVAS_AGENT_PI_IDLE_TTL_MS", 30 * 60 * 1000);
+    const runtimeIdleTtlMs = envPositiveInt("CANVAS_AGENT_WORKSPACE_IDLE_TTL_MS", 30 * 60 * 1000);
     const initialRuntime: WorkspaceRuntime = {
         id: "site",
         workspace: initialWorkspace,
@@ -420,7 +420,7 @@ export function startHttpServer() {
                     setActiveThreadFor(runtime, threadId, { sourceClientId: clientId }, true);
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
-                    if (!isRecoverableThreadError(error) && message !== "该 Codex 会话不属于当前画布工作空间") throw error;
+                    if (message !== "该 Codex 会话不属于当前画布工作空间" && classifyCodexThreadRecovery(error, isCodexDraftThread(workspace.workspacePath, threadId)) !== "new-thread") throw codexThreadRecoveryError(error);
                     runtimeForRequest(req).session.beginConversation({ sourceClientId: clientId });
                     setActiveThreadFor(runtime, "", { draftThread: true, sourceClientId: clientId }, true);
                     await prepareDraftThreadFor(runtime, clientId, permissionModeForRuntime(req.body?.permissionMode, runtime.id), workspace);
@@ -475,8 +475,9 @@ export function startHttpServer() {
             const nextWorkspace = setActiveThreadFor(runtime, threadId, { sourceClientId: clientId }, true);
             res.json({ ok: true, workspace: nextWorkspace, conversation: runtimeForRequest(req).session.conversationStateSnapshot, ...result });
         } catch (error) {
-            failPreparedConversationFor(runtime, error, threadId, clientId);
-            throw error;
+            const failure = codexThreadRecoveryError(error);
+            failPreparedConversationFor(runtime, failure, threadId, clientId);
+            throw failure;
         }
     }));
     app.post("/agent/codex/threads/:threadId/delete", codexMutation(async (req, res) => {
@@ -905,7 +906,7 @@ export function startHttpServer() {
         const activeThreadId = initialWorkspace.activeThreadId || "";
         if (activeThreadId && initialWorkspace.engine !== "pi" && initialRuntime.session.beginCodexMutation()) {
             void prepareExistingThreadFor(initialRuntime, activeThreadId).catch(async (error) => {
-                if (!isRecoverableThreadError(error)) return failPreparedConversationFor(initialRuntime, error, activeThreadId);
+                if (classifyCodexThreadRecovery(error, isCodexDraftThread(initialWorkspace.workspacePath, activeThreadId)) !== "new-thread") return failPreparedConversationFor(initialRuntime, codexThreadRecoveryError(error), activeThreadId);
                 initialRuntime.session.beginConversation();
                 setActiveThreadFor(initialRuntime, "", { emptyThread: true, draftThread: true }, true);
                 await prepareDraftThreadFor(initialRuntime, "", "request");

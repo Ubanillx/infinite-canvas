@@ -434,7 +434,7 @@ test("Pi 工作区并发、排队取消和运行时恢复", { timeout: 15000 }, 
             const a = send(cwdA, threadA.id, "parallel-A", eventsA);
             const b = send(cwdB, threadB.id, "parallel-B", eventsB);
             await Promise.all([wait("parallel-A"), wait("parallel-B")]);
-            sweepIdlePiRuntimes(Date.now() + 1000, 0, 0);
+            sweepIdlePiRuntimes(0);
             assert.equal(piRuntimeCount(), 2);
             requests.get("parallel-B")!.finish();
             await b;
@@ -481,7 +481,7 @@ test("Pi 工作区并发、排队取消和运行时恢复", { timeout: 15000 }, 
             assert.equal(bEvents.find((event) => event.type === "turn.completed")?.status, "completed");
         });
         await t.test("淘汰后从磁盘恢复上下文", async () => {
-            sweepIdlePiRuntimes(Date.now() + 1000, 0, 0);
+            sweepIdlePiRuntimes(0);
             assert.equal(piRuntimeCount(), 0);
             const resumed = send(cwdB, threadB.id, "resume-history", []);
             await wait("resume-history");
