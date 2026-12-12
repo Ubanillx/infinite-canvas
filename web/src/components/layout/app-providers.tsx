@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { useEffect, useMemo } from "react";
-import { ProConfigProvider } from "@ant-design/pro-components";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App, ConfigProvider } from "antd";
 import enUS from "antd/es/locale/en_US";
@@ -50,17 +49,15 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
     return (
         <ConfigProvider locale={locale === "zh-CN" ? zhCN : enUS} theme={antTheme} wave={{ disabled: true }}>
-            <ProConfigProvider dark={dark}>
-                <App>
-                    <ImageRetryNotice />
-                    <QueryClientProvider client={queryClient}>
-                        <div inert={loading} aria-hidden={loading}>
-                            <WorkspaceGate><ClientRootInit>{children}</ClientRootInit></WorkspaceGate>
-                        </div>
-                        <AppLoadingOverlay />
-                    </QueryClientProvider>
-                </App>
-            </ProConfigProvider>
+            <App>
+                <ImageRetryNotice />
+                <QueryClientProvider client={queryClient}>
+                    <div inert={loading} aria-hidden={loading}>
+                        <WorkspaceGate><ClientRootInit>{children}</ClientRootInit></WorkspaceGate>
+                    </div>
+                    <AppLoadingOverlay />
+                </QueryClientProvider>
+            </App>
         </ConfigProvider>
     );
 }

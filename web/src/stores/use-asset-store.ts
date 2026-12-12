@@ -6,7 +6,7 @@ import { useEffect, useMemo } from "react";
 import { localForageStorage } from "@/lib/localforage-storage";
 import { workspaceStorageKey, getActiveWorkspace } from "@/lib/workspace";
 import { loadWorkspaceData, saveWorkspaceData, type WorkspaceDataCommit } from "@/services/workspace-data";
-import { cleanupUnusedImages, ensureImagePreview, previewUrlFor, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { cleanupUnusedImages, previewUrlFor, uploadImage } from "@/services/image-storage";
 import { listSharedAssets } from "@/services/api/assets";
 import type { CanvasMaterialData, CanvasPaletteData } from "@/types/canvas";
 
@@ -89,12 +89,21 @@ const ASSET_STORE_KEY = "infinite-canvas:asset_store";
 type PersistedAssets = Pick<AssetStore, "assets">;
 
 function persistAssets(name: string, value: StorageValue<PersistedAssets>, explicit = false) {
-    const assets = ownAssets(value.state.assets).map((asset) => asset.kind === "material" && asset.data.storageKey ? {
-        ...asset, coverUrl: "", data: { ...asset.data, dataUrl: "" },
-    } : asset);
+    const assets = ownAssets(value.state.assets).map((asset) => {
+        if (asset.kind !== "image" && asset.kind !== "material") return asset;
+        if (!asset.data.storageKey) return asset;
+        const coverUrl = asset.coverUrl.startsWith("blob:") || asset.coverUrl.startsWith("/api/media/blob/") ? "" : asset.coverUrl;
+        return asset.kind === "material" ? { ...asset, coverUrl: "", data: { ...asset.data, dataUrl: "" } } : { ...asset, coverUrl, data: { ...asset.data, dataUrl: "" } };
+    });
     const write = saveWorkspaceData("assets", { ...value, state: { assets } }, explicit ? { retryable: false, reconcileLostResponse: true } : undefined);
     void write.then(() => localForageStorage.removeItem(name)).catch(() => undefined);
     return write;
+}
+
+/** 素材图不在应用启动时下载；列表直接使用服务端地址，由浏览器按可见性并发加载并缓存。 */
+function storedMediaUrl(storageKey: string) {
+    const workspace = getActiveWorkspace();
+    return `/api/media/blob/${encodeURIComponent(storageKey)}${workspace ? `?workspaceId=${encodeURIComponent(workspace.id)}` : ""}`;
 }
 
 async function resolveStoredAssets(assets: Asset[], readOnly: boolean): Promise<Asset[]> {
@@ -102,9 +111,8 @@ async function resolveStoredAssets(assets: Asset[], readOnly: boolean): Promise<
         ownAssets(assets).map(async (asset): Promise<Asset> => {
             if (asset.kind !== "image" && asset.kind !== "material") return asset;
             if (asset.data.storageKey) {
-                void ensureImagePreview(asset.data.storageKey);
-                const dataUrl = await resolveImageUrl(asset.data.storageKey, asset.data.dataUrl).catch(() => asset.data.dataUrl);
-                const coverUrl = asset.coverUrl.startsWith("blob:") ? dataUrl || asset.coverUrl : asset.coverUrl;
+                const dataUrl = storedMediaUrl(asset.data.storageKey);
+                const coverUrl = !asset.coverUrl || asset.coverUrl.startsWith("blob:") || asset.coverUrl === asset.data.dataUrl ? dataUrl : asset.coverUrl;
                 return withAssetImage(asset, { dataUrl }, coverUrl);
             }
             if (readOnly || !asset.data.dataUrl.startsWith("data:image/")) return asset;

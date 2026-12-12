@@ -5,6 +5,7 @@ import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
 import { adminConfigSection, configSections, navigationGroups, personalConfigSections, statisticsConfigSection } from "@/constant/navigation-tools";
+import { prefetchRoute } from "@/lib/route-prefetch";
 import { cn } from "@/lib/utils";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { useIsAdmin } from "@/stores/use-session-store";
@@ -49,6 +50,8 @@ export function AppSidebar() {
                                             to={`/${tool.slug}`}
                                             aria-label={label}
                                             aria-current={active && pathname === `/${tool.slug}` ? "page" : undefined}
+                                            onMouseEnter={() => prefetchRoute(tool.slug === "config" ? `/config/${defaultSectionSlug}` : `/${tool.slug}`)}
+                                            onFocus={() => prefetchRoute(tool.slug === "config" ? `/config/${defaultSectionSlug}` : `/${tool.slug}`)}
                                             className={cn("group relative flex h-11 items-center gap-3 rounded-lg text-sm transition-[padding,background-color,color] duration-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground motion-reduce:transition-none", collapsed ? "pl-[19px] pr-0" : "px-3", active ? "bg-foreground/5 font-medium text-foreground dark:bg-foreground/10" : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground")}
                                         >
                                             {active ? <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-foreground" aria-hidden="true" /> : null}

@@ -3,7 +3,11 @@ import localforage from "localforage";
 import i18n from "@/i18n";
 import { getActiveWorkspace, workspaceHeaders, workspaceStoreName } from "@/lib/workspace";
 
-function url(key: string) { return `/api/media/blob/${encodeURIComponent(key)}`; }
+function url(key: string) {
+    const base = `/api/media/blob/${encodeURIComponent(key)}`;
+    const workspace = getActiveWorkspace();
+    return workspace ? `${base}?workspaceId=${encodeURIComponent(workspace.id)}` : base;
+}
 
 function localCache(key: string) {
     return localforage.createInstance({ name: "infinite-canvas", storeName: workspaceStoreName(key.startsWith("image:") ? "image_files" : "media_files") });

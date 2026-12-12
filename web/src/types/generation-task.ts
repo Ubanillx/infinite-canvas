@@ -1,6 +1,6 @@
 export type GenerationTaskKind = "image" | "video" | "text" | "audio";
 export type GenerationTaskCanvasTarget = { projectId: string; nodeId: string };
-export type GenerationTaskFilter = { source?: "all" | "workbench" | "canvas"; projectId?: string; nodeId?: string; requestId?: string };
+export type GenerationTaskFilter = { source?: "all" | "workbench" | "canvas"; projectId?: string; nodeId?: string; requestId?: string; updatedAfter?: string };
 export type GenerationTaskStatus = "queued" | "submitting" | "running" | "archiving" | "succeeded" | "partial" | "failed" | "needs_attention";
 
 export type GenerationTaskReference = {

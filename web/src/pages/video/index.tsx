@@ -33,6 +33,7 @@ import { getActiveWorkspace } from "@/lib/workspace";
 import { hideGenerationTask, listGenerationTasks, resumeGenerationTask, submitWorkbenchGenerationTask } from "@/services/api/generation-tasks";
 import { isGenerationTaskActive, type GenerationTask } from "@/types/generation-task";
 import { generationTaskErrorText } from "@/lib/generation-task-error";
+import { useAdaptivePolling } from "@/hooks/use-adaptive-polling";
 import { taskReferencesToWorkbench } from "@/pages/generation-task-references";
 
 type GeneratedVideo = {
@@ -128,6 +129,8 @@ export default function VideoPage() {
     const submittingRef = useRef(false);
     const selectedTaskIdRef = useRef<string | null>(null);
     const refreshSequenceRef = useRef(0);
+    const legacyLogsRef = useRef<GenerationLog[]>([]);
+    const taskSyncCursorRef = useRef<string | null>(null);
     const pageWorkspaceIdRef = useRef(getActiveWorkspace()?.id);
     const workspaceChangedRef = useRef(false);
     const pageWorkspaceIsCurrent = () => getActiveWorkspace()?.id === pageWorkspaceIdRef.current;
@@ -150,9 +153,11 @@ export default function VideoPage() {
 
     useEffect(() => {
         void refreshLogs().catch(() => undefined);
-        const timer = window.setInterval(() => { void refreshLogs().catch(() => undefined); }, 2500);
-        return () => window.clearInterval(timer);
     }, []);
+
+    // 仅在存在进行中的任务时轮询任务状态；空闲时不发请求，重新聚焦页面时补一次。
+    const hasActiveTask = logs.some((log) => ["queued", "submitting", "running", "archiving"].includes(log.taskStatus || "") || log.status === "pending") || results.some((result) => result.status === "pending");
+    useAdaptivePolling(() => { void refreshLogs(false, false, true).catch(() => undefined); }, { active: hasActiveTask });
 
     const addReferences = async (files?: FileList | null) => {
         const selectedFiles = Array.from(files || []);
@@ -429,11 +434,12 @@ export default function VideoPage() {
         await saveWorkspaceData("video-workbench", { logs: next.filter((item) => !item.taskId).map(serializeLog) }).catch(() => undefined);
     };
 
-    const refreshLogs = async (resumePending = true, preferRemote = true) => {
+    const refreshLogs = async (resumePending = true, preferRemote = true, taskOnly = false) => {
         if (!pageWorkspaceIsCurrent()) {
             if (!workspaceChangedRef.current) {
                 workspaceChangedRef.current = true;
                 selectedTaskIdRef.current = null;
+                taskSyncCursorRef.current = null;
                 setPrompt(""); setReferences([]); setVideoReferences([]); setAudioReferences([]);
                 setResults([]); setLogs([]); setPreviewLog(null); setRunning(false); setSelectedLogIds([]);
             }
@@ -441,11 +447,26 @@ export default function VideoPage() {
         }
         const sequence = ++refreshSequenceRef.current;
         const workspaceId = getActiveWorkspace()?.id;
-        const [legacy, tasks] = await Promise.all([readStoredLogs(preferRemote), workspaceId ? listGenerationTasks(workspaceId, "video") : Promise.resolve([])]);
+        const cursor = taskOnly ? taskSyncCursorRef.current : null;
+        const [legacy, tasks] = await Promise.all([taskOnly ? Promise.resolve(legacyLogsRef.current) : readStoredLogs(preferRemote), workspaceId ? listGenerationTasks(workspaceId, "video", cursor ? { source: "workbench", updatedAfter: cursor } : { source: "workbench" }) : Promise.resolve([])]);
+        if (!taskOnly) legacyLogsRef.current = legacy;
         if (!pageWorkspaceIsCurrent()) return [];
-        const nextLogs = [...tasks.map(videoTaskLog), ...legacy].sort((a, b) => b.createdAt - a.createdAt);
-        if (sequence !== refreshSequenceRef.current || !pageWorkspaceIsCurrent() || getActiveWorkspace()?.id !== workspaceId) return nextLogs;
-        setLogs(nextLogs);
+        const newest = tasks.reduce((max, task) => task.updatedAt > max ? task.updatedAt : max, cursor || "");
+        if (sequence !== refreshSequenceRef.current || !pageWorkspaceIsCurrent() || getActiveWorkspace()?.id !== workspaceId) return [];
+        if (cursor && !tasks.length) return [];
+        let nextLogs = legacy;
+        if (cursor) {
+            setLogs((current) => {
+                const byId = new Map(current.map((log) => [log.id, log]));
+                for (const task of tasks) byId.set(task.id, videoTaskLog(task));
+                nextLogs = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+                return nextLogs;
+            });
+        } else {
+            nextLogs = [...tasks.map(videoTaskLog), ...legacy].sort((a, b) => b.createdAt - a.createdAt);
+            setLogs(nextLogs);
+        }
+        taskSyncCursorRef.current = newest || null;
         if (resumePending) resumePendingLogs(legacy);
         const selected = tasks.find((task) => task.id === selectedTaskIdRef.current);
         if (selected) {

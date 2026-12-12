@@ -79,7 +79,7 @@ export async function submitWorkbenchGenerationTask(workspaceId: string, input: 
 export async function listGenerationTasks(workspaceId: string, kind?: GenerationTaskKind, filter: GenerationTaskFilter = { source: "workbench" }): Promise<GenerationTask[]> {
     const query = new URLSearchParams({ source: filter.source || "workbench" });
     if (kind) query.set("kind", kind);
-    for (const field of ["projectId", "nodeId", "requestId"] as const) if (filter[field]) query.set(field, filter[field]);
+    for (const field of ["projectId", "nodeId", "requestId", "updatedAfter"] as const) if (filter[field]) query.set(field, filter[field]);
     const items = (await taskRequest<{ items: GenerationTask[] }>(workspaceId, `?${query}`)).items;
     if (kind) {
         const key = pendingKey(workspaceId, kind);

@@ -495,7 +495,7 @@ function generationTaskAccess(): Plugin {
             const id = match[1] ? decodeURIComponent(match[1]) : "";
             if (req.method === "GET" && !id) return sendJson(res, 200, { items: await listGenerationTasks(context.id, url.searchParams.get("kind") || undefined, {
                 ...(url.searchParams.has("source") ? { source: url.searchParams.get("source") as "all" | "workbench" | "canvas" } : {}),
-                ...Object.fromEntries(["projectId", "nodeId", "requestId"].filter((key) => url.searchParams.has(key)).map((key) => [key, url.searchParams.get(key)!])),
+                ...Object.fromEntries(["projectId", "nodeId", "requestId", "updatedAfter"].filter((key) => url.searchParams.has(key)).map((key) => [key, url.searchParams.get(key)!])),
             }) });
             if (req.method === "GET" && id && !match[2]) return sendJson(res, 200, { task: await readGenerationTask(context.id, id) });
             if (!canWriteWorkspace(context)) return sendJson(res, 403, { error: "当前工作区为只读权限" });
@@ -984,8 +984,18 @@ function workspaceMediaStorage(): Plugin {
                 return sendJson(res, 200, { storageKey });
             }
             if (req.method === "GET" || req.method === "HEAD") {
-                const file = await queryOne<{ mime_type: string; object_version: string }>(db, "SELECT mime_type, object_version FROM media_files WHERE workspace_id = $1 AND storage_key = $2", context.id, key);
+                const file = await queryOne<{ mime_type: string; object_version: string; content_sha256: string }>(db, "SELECT mime_type, object_version, content_sha256 FROM media_files WHERE workspace_id = $1 AND storage_key = $2", context.id, key);
                 if (!file) return sendJson(res, 404, { error: "媒体不存在" });
+                // 媒体按工作区隔离：缓存键必须包含工作区头，内容稳定时允许浏览器短时复用并 304 校验。
+                res.setHeader("Cache-Control", "private, max-age=300");
+                res.setHeader("Vary", "x-infinite-canvas-workspace");
+                const etag = `"${file.content_sha256 || file.object_version}"`;
+                res.setHeader("ETag", etag);
+                const ifNoneMatch = req.headers["if-none-match"];
+                if (typeof ifNoneMatch === "string" && ifNoneMatch.split(",").some((value) => value.trim() === etag || value.trim() === `W/${etag}`)) {
+                    res.statusCode = 304;
+                    return res.end();
+                }
                 const objectKey = mediaObjectKey(context.id, key, file.object_version);
                 try {
                     // HEAD 只取对象元数据，GET 才拉取对象体，避免重复下载。
@@ -1900,10 +1910,36 @@ function localPluginsManifest(): Plugin {
     };
 }
 
+// Hashed build assets can be cached forever; sirv keeps an existing Cache-Control header.
+function staticAssetCache(): Plugin {
+    const middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        if (req.url?.split("?")[0].startsWith("/assets/")) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        next();
+    };
+    return {
+        name: "static-asset-cache",
+        configureServer(server) { server.middlewares.use(middleware); },
+        configurePreviewServer(server) { server.middlewares.use(middleware); },
+    };
+}
+
 export default defineConfig({
     base: process.env.VITE_BASE || "/",
     optimizeDeps: { include: ["file-type"] },
-    plugins: [react(), directorStudioDocument(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), workspaceAssetsSharing(), generationTaskAccess(), serverConfigStorage(), modelStatisticsAccess(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
+    build: {
+        chunkSizeWarningLimit: 1600,
+        rollupOptions: {
+            output: {
+                manualChunks(id) {
+                    if (!id.includes("node_modules")) return undefined;
+                    if (/[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/.test(id)) return "react-vendor";
+                    if (id.includes("antd") || id.includes("@ant-design") || id.includes("rc-")) return "antd-vendor";
+                    return undefined;
+                },
+            },
+        },
+    },
+    plugins: [staticAssetCache(), react(), directorStudioDocument(), localPluginsManifest(), sessionContext(), authAccess(), serverApiAccessControl(), canvasAgentGateway(), workspaceAccess(), userPreferencesAccess(), systemBackupAccess(), adminAccess(), workspaceMediaStorage(), workspaceDataAccess(), workspacePromptsAccess(), workspaceAssetsSharing(), generationTaskAccess(), serverConfigStorage(), modelStatisticsAccess(), aiProviderProxy(), promptSourceProxy(), remoteMediaProxy(), imageProxy()],
     preview: { allowedHosts: (process.env.INFINITE_CANVAS_ALLOWED_HOSTS || "ubuntu-server").split(",").map((host) => host.trim()).filter(Boolean) },
     resolve: {
         alias: {

@@ -334,13 +334,15 @@ export async function finishCreationScript(context: Context, id: string, token: 
 export async function listGenerationTasks(workspaceId: string, kind?: string, filter: GenerationTaskFilter = {}) {
     if (kind !== undefined && !["image", "video", "text", "audio"].includes(kind)) throw new GenerationTaskError("生成类型无效");
     if (filter.source !== undefined && !["all", "canvas", "workbench"].includes(filter.source)) throw new GenerationTaskError("生成来源无效");
-    for (const field of [filter.projectId, filter.nodeId, filter.requestId]) if (field !== undefined && (typeof field !== "string" || !field.trim())) throw new GenerationTaskError("生成任务筛选参数无效");
+    for (const field of [filter.projectId, filter.nodeId, filter.requestId, filter.updatedAfter]) if (field !== undefined && (typeof field !== "string" || !field.trim())) throw new GenerationTaskError("生成任务筛选参数无效");
+    if (filter.updatedAfter !== undefined && Number.isNaN(Date.parse(filter.updatedAfter))) throw new GenerationTaskError("生成任务同步时间无效");
     const rows = await queryMany<GenerationTaskRow>(await getPool(), `SELECT * FROM generation_tasks WHERE workspace_id = $1 AND (NOT hidden OR $6::text IS NOT NULL)
         AND ($2::text IS NULL OR kind = $2)
         AND ($3::text = 'all' OR ($3::text = 'canvas' AND request_snapshot ? 'canvasTarget') OR ($3::text = 'workbench' AND NOT (request_snapshot ? 'canvasTarget')))
         AND ($4::text IS NULL OR request_snapshot->'canvasTarget'->>'projectId' = $4)
         AND ($5::text IS NULL OR request_snapshot->'canvasTarget'->>'nodeId' = $5)
-        AND ($6::text IS NULL OR request_id = $6) ORDER BY created_at DESC, id`, workspaceId, kind || null, filter.source || "all", filter.projectId || null, filter.nodeId || null, filter.requestId || null);
+        AND ($6::text IS NULL OR request_id = $6)
+        AND ($7::timestamptz IS NULL OR updated_at >= $7::timestamptz) ORDER BY created_at DESC, id`, workspaceId, kind || null, filter.source || "all", filter.projectId || null, filter.nodeId || null, filter.requestId || null, filter.updatedAfter || null);
     return rows.map(publicGenerationTask);
 }
 export async function readGenerationTask(workspaceId: string, id: string) {

@@ -35,6 +35,7 @@ import { isGenerationTaskActive, type GenerationTask } from "@/types/generation-
 import { notifyImageTaskRetry } from "@/lib/image-retry-notice";
 import { generationTaskErrorText } from "@/lib/generation-task-error";
 import { taskReferencesToWorkbench } from "@/pages/generation-task-references";
+import { useAdaptivePolling } from "@/hooks/use-adaptive-polling";
 
 type GeneratedImage = {
     id: string;
@@ -131,6 +132,7 @@ export default function ImagePage() {
     const selectedTaskIdRef = useRef<string | null>(null);
     const historyMountedRef = useRef(false);
     const taskHistoryRequestRef = useRef<Promise<void> | null>(null);
+    const taskSyncCursorRef = useRef<string | null>(null);
     const legacyHistoryRequestRef = useRef<Promise<void> | null>(null);
     const taskRetryCountsRef = useRef(new Map<string, number>());
     const taskRetryCountsSeededRef = useRef(false);
@@ -141,6 +143,7 @@ export default function ImagePage() {
     const logs = useMemo(() => [...taskHistory.logs, ...legacyHistory.logs].sort((a, b) => b.createdAt - a.createdAt), [taskHistory.logs, legacyHistory.logs]);
     const historyLoading = taskHistory.status === "loading" || legacyHistory.status === "loading";
     const historyFailed = taskHistory.status === "error" || legacyHistory.status === "error";
+    const hasActiveTask = taskHistory.logs.some((log) => ["queued", "submitting", "running", "archiving"].includes(log.taskStatus || ""));
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
     const canGenerate = Boolean(prompt.trim());
@@ -156,12 +159,11 @@ export default function ImagePage() {
     useEffect(() => {
         historyMountedRef.current = true;
         refreshHistory();
-        const timer = window.setInterval(refreshHistory, 2500);
-        return () => {
-            historyMountedRef.current = false;
-            window.clearInterval(timer);
-        };
+        return () => { historyMountedRef.current = false; };
     }, []);
+
+    // 仅在存在进行中的任务时按 2.5 秒增量刷新；空闲时不轮询，重新聚焦页面时补一次。
+    useAdaptivePolling(() => refreshHistory(true, true), { active: hasActiveTask });
 
     const addReferences = async (files?: FileList | null) => {
         try {
@@ -455,20 +457,21 @@ export default function ImagePage() {
         setDeleteConfirmOpen(false);
     };
 
-    const refreshHistory = (retryOnly = false) => {
+    const refreshHistory = (retryOnly = false, delta = false) => {
         if (!pageWorkspaceIsCurrent()) {
             if (!workspaceChangedRef.current) {
                 workspaceChangedRef.current = true;
                 selectedTaskIdRef.current = null;
                 taskRetryCountsRef.current.clear();
                 taskRetryCountsSeededRef.current = false;
+                taskSyncCursorRef.current = null;
                 setPrompt(""); setReferences([]); setResults([]); setPreviewLog(null);
                 setTaskHistory({ logs: [], status: "ready" }); setLegacyHistory({ logs: [], status: "ready" });
                 setRunning(false); setSelectedLogIds([]); setSelectedResultIndex(0);
             }
             return;
         }
-        if (!retryOnly || taskHistory.status === "error") void refreshTaskHistory().catch(() => undefined);
+        if (!retryOnly || taskHistory.status === "error") void refreshTaskHistory(delta).catch(() => undefined);
         if ((!retryOnly || legacyHistory.status === "error") && !legacyHistoryRequestRef.current) {
             const request = readStoredLogs(logStore).then((logs) => {
                 if (canApplyHistory()) setLegacyHistory({ logs, status: "ready" });
@@ -481,17 +484,36 @@ export default function ImagePage() {
         }
     };
 
-    const refreshTaskHistory = () => {
+    const refreshTaskHistory = (delta = false) => {
         if (taskHistoryRequestRef.current) return taskHistoryRequestRef.current;
         const workspaceId = pageWorkspaceIdRef.current;
         if (!workspaceId || !canApplyHistory()) return Promise.resolve();
-        const request = listGenerationTasks(workspaceId, "image").then((tasks) => {
+        const cursor = delta ? taskSyncCursorRef.current : null;
+        const request = listGenerationTasks(workspaceId, "image", cursor ? { source: "workbench", updatedAfter: cursor } : { source: "workbench" }).then((tasks) => {
             if (!canApplyHistory()) return;
+            if (cursor && !tasks.length) return;
             for (const task of tasks) {
                 if (taskRetryCountsSeededRef.current) notifyImageTaskRetry(taskRetryCountsRef.current, task);
                 else taskRetryCountsRef.current.set(task.id, task.retryCount || 0);
             }
             taskRetryCountsSeededRef.current = true;
+            const newest = tasks.reduce((max, task) => task.updatedAt > max ? task.updatedAt : max, cursor || "");
+            if (newest) taskSyncCursorRef.current = newest;
+            if (cursor) {
+                setTaskHistory((current) => {
+                    const byId = new Map(current.logs.map((log) => [log.id, log]));
+                    for (const task of tasks) byId.set(task.id, imageTaskLog(task));
+                    return { logs: [...byId.values()].sort((a, b) => b.createdAt - a.createdAt), status: "ready" as const };
+                });
+                const selectedTask = tasks.find((task) => task.id === selectedTaskIdRef.current);
+                if (selectedTask && !submittingRef.current) {
+                    const selected = imageTaskLog(selectedTask);
+                    setPreviewLog(selected);
+                    setResults(selected.taskResults || []);
+                    setRunning(Boolean(selected.taskResults?.some((result) => result.status === "pending")));
+                }
+                return;
+            }
             const logs = tasks.map(imageTaskLog);
             setTaskHistory({ logs, status: "ready" });
             const selected = logs.find((log) => log.taskId === selectedTaskIdRef.current);

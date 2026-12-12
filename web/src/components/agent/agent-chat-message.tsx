@@ -1,7 +1,7 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useState, type ReactNode } from "react";
 import { App, Button, Image, Modal, Popover } from "antd";
 import { Brain, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FilePenLine, FileText, FolderOpen, ListChecks, LoaderCircle, Search, ShieldAlert, TerminalSquare, Wrench, XCircle } from "lucide-react";
-import { Streamdown, type LinkSafetyModalProps } from "streamdown";
+import type { LinkSafetyModalProps } from "streamdown";
 import { useTranslation } from "react-i18next";
 
 import i18n from "@/i18n";
@@ -24,6 +24,16 @@ const streamdownProps = () => ({
     },
 } as const);
 const streamdownAnimation = { duration: 20, stagger: 0, sep: "word" } as const;
+// Markdown rendering (with syntax highlighting) is heavy; keep it off the initial page load.
+const Streamdown = lazy(() => import("streamdown").then((module) => ({ default: module.Streamdown })));
+
+function AgentMarkdown({ text, animating }: { text: string; animating: boolean }) {
+    return (
+        <Suspense fallback={<p className="whitespace-pre-wrap text-sm">{text}</p>}>
+            <Streamdown {...streamdownProps()} animated={streamdownAnimation} isAnimating={animating}>{text}</Streamdown>
+        </Suspense>
+    );
+}
 
 function AgentLinkModal({ isOpen, onClose, onConfirm, url }: LinkSafetyModalProps) {
     const { t } = useTranslation();
@@ -131,7 +141,7 @@ export function AgentChatMessage({ item, theme, onRejectTool, onApproveTool }: {
                 {isUser ? (
                     <AgentUserMessageContent text={item.text} references={item.canvasReferences || []} skill={item.skill} theme={theme} />
                 ) : (
-                    <Streamdown {...streamdownProps()} animated={streamdownAnimation} isAnimating={!!item.streamId}>{item.text}</Streamdown>
+                    <AgentMarkdown text={item.text} animating={!!item.streamId} />
                 )}
                 {item.attachments?.length ? <AgentMessageAttachments attachments={item.attachments} alignRight={isUser} theme={theme} /> : null}
                 {item.meta ? <div className={`mt-1 text-[11px] tabular-nums opacity-55 ${isUser ? "text-right" : ""}`}>{item.meta}</div> : null}
@@ -292,7 +302,7 @@ function AgentReasoningSummary({ text, detail, theme }: { text: string; detail?:
                 </div>
             </summary>
             <div className="break-words pb-1 pl-6 pr-2 text-xs leading-5 [&_code]:rounded [&_code]:px-1 [&_p]:my-1 [&_pre]:my-2" style={{ color: theme.node.muted }}>
-                <Streamdown {...streamdownProps()} animated={streamdownAnimation} isAnimating={running}>{text}</Streamdown>
+                <AgentMarkdown text={text} animating={running} />
             </div>
         </details>
     );

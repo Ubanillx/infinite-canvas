@@ -187,6 +187,7 @@ async function ensureSchema(pool: Pool) {
             UNIQUE (workspace_id, request_id)
         );
         CREATE INDEX IF NOT EXISTS idx_generation_tasks_work ON generation_tasks(status, next_poll_at);
+        CREATE INDEX IF NOT EXISTS idx_generation_tasks_workspace_updated ON generation_tasks(workspace_id, updated_at);
         ALTER TABLE generation_tasks DROP CONSTRAINT IF EXISTS generation_tasks_kind_check;
         ALTER TABLE generation_tasks ADD CONSTRAINT generation_tasks_kind_check CHECK (kind IN ('image', 'video', 'text', 'audio'));
         ALTER TABLE generation_tasks ADD COLUMN IF NOT EXISTS script_digest TEXT;

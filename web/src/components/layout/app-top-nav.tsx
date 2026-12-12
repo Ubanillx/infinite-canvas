@@ -4,6 +4,7 @@ import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
 import { navigationTools, type NavigationToolSlug } from "@/constant/navigation-tools";
+import { prefetchRoute } from "@/lib/route-prefetch";
 import { AppConfigModal } from "@/components/layout/app-config-modal";
 import { ReadOnlyWorkspaceActions } from "@/components/layout/read-only-workspace-actions";
 import { WorkspaceSwitcher } from "@/components/layout/workspace-gate";
@@ -39,7 +40,7 @@ export function AppTopNav() {
                 <header className="relative z-20 h-14 shrink-0 border-b border-border bg-sidebar/90 backdrop-blur-xl">
                     <div className="flex h-full w-full items-center justify-between gap-4 px-4 sm:px-6">
                         <div className="flex min-w-0 items-center">
-                            <Link to="/" className="flex shrink-0 items-center gap-2 text-sm font-semibold leading-none tracking-tight text-foreground transition-opacity hover:opacity-60">
+                            <Link to="/" onMouseEnter={() => prefetchRoute("/")} onFocus={() => prefetchRoute("/")} className="flex shrink-0 items-center gap-2 text-sm font-semibold leading-none tracking-tight text-foreground transition-opacity hover:opacity-60">
                                 <span
                                     className="size-5 shrink-0 bg-current"
                                     style={{

@@ -1,25 +1,34 @@
+import { lazy, Suspense } from "react";
+import { LoaderCircle } from "lucide-react";
 import { createBrowserRouter, Outlet } from "react-router-dom";
 
 import { AnalyticsTracker } from "@/components/layout/analytics-tracker";
-import UserLayout from "@/layouts/user-layout";
-import AssetsPage from "@/pages/assets";
-import CanvasPage from "@/pages/canvas";
-import CanvasProjectPage from "@/pages/canvas/project";
-import ConfigPage from "@/pages/config";
-import CreatePage from "@/pages/create";
-import HomePage from "@/pages/home";
-import ImagePage from "@/pages/image";
 import NotFound from "@/pages/not-found";
-import PromptsPage from "@/pages/prompts";
-import TemplatesPage from "@/pages/templates";
-import VideoPage from "@/pages/video";
+import UserLayout from "@/layouts/user-layout";
+
+const HomePage = lazy(() => import("@/pages/home"));
+const CreatePage = lazy(() => import("@/pages/create"));
+const ImagePage = lazy(() => import("@/pages/image"));
+const VideoPage = lazy(() => import("@/pages/video"));
+const AssetsPage = lazy(() => import("@/pages/assets"));
+const PromptsPage = lazy(() => import("@/pages/prompts"));
+const TemplatesPage = lazy(() => import("@/pages/templates"));
+const CanvasPage = lazy(() => import("@/pages/canvas"));
+const CanvasProjectPage = lazy(() => import("@/pages/canvas/project"));
+const ConfigPage = lazy(() => import("@/pages/config"));
+
+function RouteFallback() {
+    return <div className="grid h-full min-h-[40vh] place-items-center"><LoaderCircle className="size-6 animate-spin text-muted-foreground" /></div>;
+}
 
 export const router = createBrowserRouter([
     {
         element: (
             <UserLayout>
                 <AnalyticsTracker />
-                <Outlet />
+                <Suspense fallback={<RouteFallback />}>
+                    <Outlet />
+                </Suspense>
             </UserLayout>
         ),
         children: [
