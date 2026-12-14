@@ -6,6 +6,7 @@ import { useMaterialPreview } from "@/components/canvas/nodes/palette-material-n
 import { useImagePreview } from "@/hooks/use-image-preview";
 import enUS from "@/i18n/locales/en-US";
 import zhCN from "@/i18n/locales/zh-CN";
+import { formatBackgroundPromptBlock } from "@/lib/assets/backgrounds";
 import { formatCmfCompositionDirective, formatMaterialPromptBlock, formatPalettePromptBlock } from "@/lib/color/prompt-format";
 import { paletteRatios, renderPaletteReferenceImage, tintMaterialImage } from "@/lib/color/swatch-render";
 import { formatBytes } from "@/lib/image-utils";
@@ -14,22 +15,31 @@ import { copySharedAssetMedia } from "@/services/api/assets";
 import { remoteMediaUrl } from "@/services/api/remote-media";
 import { getImageBlob, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolvedMediaUrl } from "@/services/workspace-media";
-import { assetCoverUrl, isOwnAsset, type Asset, type AssetDraft, type AssetMutationResult, type MaterialAsset, type PaletteAsset } from "@/stores/use-asset-store";
+import { assetCoverUrl, isOwnAsset, type Asset, type AssetDraft, type AssetMutationResult, type BackgroundAsset, type MaterialAsset, type PaletteAsset } from "@/stores/use-asset-store";
 import type { GenerationTaskReference } from "@/types/generation-task";
 
 export type InsertAssetPayload = { kind: "text"; content: string; title: string } | { kind: "image"; dataUrl: string; title: string; storageKey?: string }
+    | Pick<BackgroundAsset, "kind" | "title" | "data" | "placement" | "tags">
     | Pick<PaletteAsset, "kind" | "title" | "data"> | (Pick<MaterialAsset, "kind" | "title" | "data"> & { assetId?: string });
 
 export function buildInsertPayload(asset: Asset): InsertAssetPayload {
     if (asset.kind === "text") return { kind: "text", content: asset.data.content, title: asset.title };
     if (asset.kind === "palette") return { kind: "palette", title: asset.title, data: asset.data };
+    if (asset.kind === "background") return { kind: "background", title: asset.title, data: asset.data, placement: asset.placement, tags: asset.tags };
     if (asset.kind === "material") return { kind: "material", title: asset.title, data: asset.data, assetId: isOwnAsset(asset) ? asset.id : undefined };
     return { kind: "image", dataUrl: asset.data.dataUrl, storageKey: asset.data.storageKey, title: asset.title };
 }
 
 export async function prepareAssetForWorkspace(asset: Asset): Promise<Asset> {
-    if (getActiveWorkspace()?.role === "viewer") throw new Error("当前工作区为只读，不能复制或插入素材");
-    if (isOwnAsset(asset) || (asset.kind !== "image" && asset.kind !== "material")) return asset;
+    const workspace = getActiveWorkspace();
+    if (workspace?.role === "viewer") throw new Error("当前工作区为只读，不能复制或插入素材");
+    if (isOwnAsset(asset) || asset.kind === "text" || asset.kind === "palette") return asset;
+    if (asset.kind === "background" && asset.builtIn && !asset.ownerWorkspaceId) {
+        if (!workspace) throw new Error("请先选择工作区");
+        const { url, ...image } = await uploadImage(asset.data.dataUrl, { workspaceId: workspace.id });
+        if (workspace.id !== getActiveWorkspace()?.id) throw new Error("工作区已切换，请重新选择背景参考图");
+        return { ...asset, builtIn: undefined, coverUrl: url, data: { ...image, dataUrl: url } };
+    }
     const media = asset.data.storageKey ? await copySharedAssetMedia(asset.ownerWorkspaceId!, asset.data.storageKey) : undefined;
     return { ...asset, coverUrl: media?.url || asset.coverUrl, data: {
         ...asset.data, ...(media ? { storageKey: media.storageKey, dataUrl: media.url } : {}),
@@ -67,7 +77,7 @@ export async function prepareWorkbenchAssetInsertion(payload: InsertAssetPayload
         promptBlock: (label: string) => formatPalettePromptBlock(label, payload.title, payload.data),
     };
 
-    const media = payload.kind === "material" ? payload.data : payload;
+    const media = payload.kind === "image" ? payload : payload.data;
     const storageKey = media.storageKey;
     const blob = storageKey ? await getImageBlob(storageKey) : null;
     assertWorkspace();
@@ -83,6 +93,9 @@ export async function prepareWorkbenchAssetInsertion(payload: InsertAssetPayload
         : url && storageKey && blob
             ? { kind: "image" as const, name: payload.title, url, storageKey, mimeType: blob.type }
             : await uploadReference(source);
+    if (payload.kind === "background") return {
+        reference, promptBlock: (label) => formatBackgroundPromptBlock(label, payload.title, payload.placement),
+    };
     return { reference, promptBlock: material ? (label: string) => formatMaterialPromptBlock(label, payload.title, material, tint) : undefined };
 }
 
@@ -96,7 +109,7 @@ export function appendWorkbenchAssetPrompt(prompt: string, text: string, include
 }
 
 export async function copyAssetToWorkspace(asset: Asset): Promise<AssetDraft> {
-    const { id: _id, createdAt: _created, updatedAt: _updated, ownerWorkspaceId: _workspace, ownerWorkspaceName: _name, ...draft } = await prepareAssetForWorkspace(asset);
+    const { id: _id, createdAt: _created, updatedAt: _updated, ownerWorkspaceId: _workspace, ownerWorkspaceName: _name, builtIn: _builtIn, ...draft } = await prepareAssetForWorkspace(asset);
     return { ...draft, shared: false };
 }
 
@@ -111,6 +124,7 @@ export function assetSearchText(asset: Asset): string {
         }
     } else {
         fields.push(asset.data.mimeType);
+        if (asset.kind === "background") fields.push(asset.placement, "场景 背景图", zhCN.assets.backgroundReference, enUS.assets.backgroundReference);
         if (asset.kind === "material") {
             const { category, finish, scale, code, promptHint, tintColor } = asset.data.material;
             for (const spec of [category, finish, scale]) fields.push(spec, zhCN.cmf[spec], enUS.cmf[spec]);
@@ -145,7 +159,7 @@ export function formatPaletteCopyText(asset: PaletteAsset, language = "zh-CN"): 
 }
 
 export function useAssetVisualPreview(asset: AssetDraft | null | undefined) {
-    const image = asset?.kind === "image" || asset?.kind === "material" ? asset.data : undefined;
+    const image = asset && asset.kind !== "text" && asset.kind !== "palette" ? asset.data : undefined;
     const storageKey = asset && isOwnAsset(asset) ? image?.storageKey : undefined;
     const thumbnail = useImagePreview(storageKey);
     const cover = asset ? assetCoverUrl(asset) : "";

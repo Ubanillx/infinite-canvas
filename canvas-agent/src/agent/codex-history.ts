@@ -759,6 +759,7 @@ function toolName(name: string) {
     if (name === "workbench_video_generate") return "视频创作台生成";
     if (name === "prompts_search") return "搜索提示词";
     if (name === "assets_list") return "资产列表";
+    if (name === "assets_prepare_background") return "准备家具背景参考图";
     if (name === "color_books_query") return "查询色卡簿";
     if (name === "assets_add") return "添加资产";
     if (name === "generation_get_status") return "生成任务状态";

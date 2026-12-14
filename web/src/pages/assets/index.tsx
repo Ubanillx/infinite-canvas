@@ -1,14 +1,17 @@
 import { App, Button, Drawer, Empty, Image, Input, Modal, Pagination, Select, Spin, Switch, Tag } from "antd";
-import { Copy, Download, FileUp, PencilLine, Plus, Search, Trash2 } from "lucide-react";
+import { Copy, Download, FileUp, ImagePlus, PencilLine, Plus, Search, Trash2 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useNavigate } from "react-router-dom";
 
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "@/components/canvas/nodes/palette-material-nodes";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { useMediaDownload } from "@/hooks/use-media-download";
-import { assetMatchesTags, assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { assetMatchesTags, assetSearchText, assetSummary, copyAssetToWorkspace, formatPaletteCopyText, prepareAssetInsertPayload, prepareWorkbenchAssetInsertion, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { assetKinds, isOwnAsset, useAssetStore, useVisibleAssets, type Asset, type AssetKind } from "@/stores/use-asset-store";
+import { useWorkbenchAgentStore } from "@/stores/use-workbench-agent-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
 import { AssetEditorModal } from "./components/asset-editor-modal";
 
@@ -39,17 +42,17 @@ export default function AssetsPage() {
 
     const { counts, tags, searchable } = useMemo(() => {
         const scoped = assets.filter((asset) => scope === "all" || (scope === "workspace" ? isOwnAsset(asset) : Boolean(asset.shared)));
-        const counts = { all: scoped.length, text: 0, image: 0, material: 0, palette: 0 };
+        const counts = { all: scoped.length, text: 0, image: 0, background: 0, material: 0, palette: 0 };
         const tags = new Set<string>();
         const searchable = scoped.map((asset) => {
             counts[asset.kind] += 1;
-            asset.tags?.forEach((tag) => tags.add(tag));
+            if (kindFilter !== "background" || asset.kind === "background") asset.tags?.forEach((tag) => tags.add(tag));
             return { asset, text: assetSearchText(asset) };
         });
         return { counts, tags: [...tags].sort(), searchable };
-    }, [assets, scope]);
+    }, [assets, scope, kindFilter]);
     const query = keyword.trim().toLowerCase();
-    const hasFilters = Boolean(query || tagFilter.length || kindFilter !== "all" || scope !== "all");
+    const hasFilters = Boolean(query || tagFilter.length || scope !== "all");
     const filtered = searchable.filter(({ asset, text }) => (kindFilter === "all" || asset.kind === kindFilter) && assetMatchesTags(asset, tagFilter) && (!query || text.includes(query)));
     const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
     const visible = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
@@ -100,36 +103,36 @@ export default function AssetsPage() {
 
     return (
         <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
-            <main className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
-                <div className="flex w-full flex-col gap-5">
-                    <header className="flex flex-wrap items-end justify-between gap-4">
+            <main className="min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-8 sm:py-6 lg:px-10">
+                <div className="flex w-full flex-col gap-4 sm:gap-5">
+                    <header className="flex flex-wrap items-center justify-between gap-3 sm:items-end sm:gap-4">
                         <div>
-                            <h1 className="text-2xl font-semibold">{t("assets.title")}</h1>
-                            <p className="mt-1 text-sm text-muted-foreground">{t("assets.description")}</p>
+                            <h1 className="text-xl font-semibold sm:text-2xl">{t("assets.title")}</h1>
+                            <p className="mt-1 hidden text-sm text-muted-foreground sm:block">{t("assets.description")}</p>
                         </div>
                         <div className="flex flex-wrap gap-2">
-                            <Button icon={<FileUp className="size-4" />} loading={importing} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => assetInput.current?.click()}>{t("assets.import")}</Button>
-                            <Button icon={<Download className="size-4" />} disabled={!workspaceAssets.length} onClick={() => void exportLibrary()}>{t("assets.export")}</Button>
+                            <Button className="max-sm:w-8" icon={<FileUp className="size-4" />} aria-label={t("assets.import")} loading={importing} disabled={readOnly || !hydrated} title={readOnlyTitle || t("assets.import")} onClick={() => assetInput.current?.click()}><span className="hidden sm:inline">{t("assets.import")}</span></Button>
+                            <Button className="max-sm:w-8" icon={<Download className="size-4" />} aria-label={t("assets.export")} title={t("assets.export")} disabled={!workspaceAssets.length} onClick={() => void exportLibrary()}><span className="hidden sm:inline">{t("assets.export")}</span></Button>
                             <Button type="primary" icon={<Plus className="size-4" />} disabled={readOnly || !hydrated} title={readOnlyTitle} onClick={() => setEditor({ asset: null })}>{t("assets.add")}</Button>
                         </div>
                     </header>
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-                        <div role="group" aria-label={t("assets.type")} className="flex flex-wrap items-center gap-2">
+                        <div role="group" aria-label={t("assets.type")} className="grid w-full grid-cols-3 items-center gap-2 sm:flex sm:w-auto sm:flex-wrap">
                             {kindOptions.map((kind) => <button type="button" key={kind} aria-pressed={kindFilter === kind}
                                 className={`rounded-md border px-3 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-foreground ${kindFilter === kind ? "border-foreground/20 bg-accent font-medium text-foreground" : "border-border bg-card text-muted-foreground hover:bg-muted/70 hover:text-foreground"}`}
                                 onClick={() => { setPage(1); setKindFilter(kind); }}>
                                 {kind === "all" ? t("common.all") : t(`assets.kinds.${kind}`)} <span className="ml-1 tabular-nums opacity-70">{counts[kind]}</span>
                             </button>)}
                         </div>
-                        <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-3 md:w-auto">
-                            <Select className="w-36 shrink-0" aria-label={t("assets.scope")} value={scope} options={(["all", "workspace", "shared"] as const).map((value) => ({ value, label: t(`assets.scopes.${value}`) }))} onChange={(value) => { setScope(value); setPage(1); }} />
-                            <Input className="app-search-input min-w-0 !w-full md:!w-72" aria-label={t("assets.search")} prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
+                        <div className="grid w-full min-w-0 max-w-full grid-cols-2 items-center gap-2 md:flex md:w-auto md:flex-wrap md:gap-3">
+                            <Select className="w-full shrink-0 md:w-36" aria-label={t("assets.scope")} value={scope} options={(["all", "workspace", "shared"] as const).map((value) => ({ value, label: t(`assets.scopes.${value}`) }))} onChange={(value) => { setScope(value); setPage(1); }} />
+                            <Input className="app-search-input col-span-2 min-w-0 !w-full max-md:-order-1 md:!w-72" aria-label={t("assets.search")} prefix={<Search className="size-4 text-muted-foreground" />} allowClear value={keyword} placeholder={t("assets.search")} onChange={(event) => { setPage(1); setKeyword(event.target.value); }} />
                             {(tags.length > 0 || tagFilter.length > 0) && <Select<string[]> mode="multiple" maxTagCount="responsive" showSearch={{ optionFilterProp: "label" }} className="w-full min-w-0 md:w-52" aria-label={t("assets.filterTags")} placeholder={t("assets.filterTags")} allowClear value={tagFilter} options={[...new Set([...tags, ...tagFilter])].map((tag) => ({ label: tag, value: tag }))} onChange={(next) => { setPage(1); setTagFilter(next); }} />}
-                            {hasFilters && <Button className="shrink-0" onClick={clearFilters}>{t("assets.clearFilters")}</Button>}
+                            {hasFilters && <Button className="col-span-2 shrink-0" onClick={clearFilters}>{t("assets.clearFilters")}</Button>}
                         </div>
                     </div>
                     {!hydrated ? <div className="py-16 text-center"><Spin /></div> : visible.length ? (
-                        <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+                        <div className={`grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 ${kindFilter === "background" ? "" : "2xl:grid-cols-5"}`}>
                             {visible.map(({ asset }) => <AssetCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} readOnly={readOnly} onOpen={() => setPreviewId(`${asset.ownerWorkspaceId || "own"}:${asset.id}`)} onEdit={() => setEditor({ asset })} onDelete={() => setDeletingAsset(asset)} />)}
                         </div>
                     ) : (
@@ -140,7 +143,7 @@ export default function AssetsPage() {
                             </div>}
                         </Empty>
                     )}
-                    {assets.length > 10 && filtered.length > 0 && <div className="flex justify-center pt-2">
+                    {filtered.length > 10 && <div className="flex justify-center pt-2">
                         <Pagination current={currentPage} pageSize={pageSize} total={filtered.length} showSizeChanger pageSizeOptions={[10, 20, 50, 100]} onChange={(nextPage, nextPageSize) => { setPage(nextPage); setPageSize(nextPageSize); }} />
                     </div>}
                 </div>
@@ -160,7 +163,8 @@ export default function AssetsPage() {
 function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: () => void }) {
     const { t } = useTranslation();
     const { coverSrc } = useAssetVisualPreview(asset);
-    const summary = asset.kind === "text" && !asset.note?.trim() ? "" : assetSummary(asset);
+    const summary = asset.kind === "background" ? asset.placement : asset.kind === "text" && !asset.note?.trim() ? "" : assetSummary(asset);
+    const source = asset.builtIn ? t("assets.builtInSeries") : asset.source;
     return (
         <article className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
             <button type="button" className="flex w-full flex-1 flex-col text-left hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-foreground" onClick={onOpen}>
@@ -168,14 +172,14 @@ function AssetCard({ asset, onOpen, ...actions }: AssetActionsProps & { onOpen: 
                     <span className="flex aspect-[4/3] w-full items-center bg-muted/50 p-4 text-sm leading-6 text-muted-foreground">
                         <span className="line-clamp-5 whitespace-pre-wrap break-words">{asset.data.content}</span>
                     </span>
-                ) : coverSrc ? <img src={coverSrc} alt="" loading="lazy" className="aspect-[4/3] w-full bg-muted object-cover" /> : <span className="grid aspect-[4/3] w-full place-items-center bg-muted text-sm text-muted-foreground">{t("assets.noCover")}</span>}
+                ) : coverSrc ? <img src={coverSrc} alt={asset.kind === "background" ? asset.title : ""} loading="lazy" className={asset.kind === "background" ? "aspect-[3/2] w-full bg-muted object-contain" : "aspect-[4/3] w-full bg-muted object-cover"} /> : <span className="grid aspect-[4/3] w-full place-items-center bg-muted text-sm text-muted-foreground">{t("assets.noCover")}</span>}
                 <div className="w-full space-y-2 p-3">
                     <div className="flex min-w-0 items-start justify-between gap-2">
                         <h2 className="line-clamp-2 break-words text-sm font-semibold" title={asset.title}>{asset.title}</h2>
-                        <Tag className="m-0 shrink-0 text-[11px]">{t(`assets.kinds.${asset.kind}`)}</Tag>
+                        <Tag className="m-0 shrink-0 text-[11px]">{t(asset.kind === "background" ? "assets.backgroundReference" : `assets.kinds.${asset.kind}`)}</Tag>
                     </div>
                     {asset.shared && <p className="truncate text-xs text-muted-foreground">{asset.ownerWorkspaceName ? t("assets.sharedFrom", { name: asset.ownerWorkspaceName }) : t("assets.shared")}</p>}
-                    {(asset.source || summary) && <p className="line-clamp-2 break-words text-xs text-muted-foreground">{[asset.source, summary].filter(Boolean).join(" · ")}</p>}
+                    {(source || summary) && <p className="line-clamp-2 break-words text-xs leading-5 text-muted-foreground">{[source, summary].filter(Boolean).join(" · ")}</p>}
                     {asset.kind === "material" && <div className="text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
                     {Boolean(asset.tags?.length) && <div className="flex flex-wrap gap-1">{asset.tags.slice(0, 3).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate text-[11px]" title={tag}>{tag}</Tag>)}</div>}
                 </div>
@@ -197,7 +201,7 @@ function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: As
                 <div className="space-y-2">
                     <h2 className="break-words text-lg font-semibold">{asset.title}</h2>
                     <div className="flex flex-wrap gap-1">
-                        <Tag className="m-0">{t(`assets.kinds.${asset.kind}`)}</Tag>
+                        <Tag className="m-0">{t(asset.kind === "background" ? "assets.backgroundReference" : `assets.kinds.${asset.kind}`)}</Tag>
                         {asset.shared && <Tag className="m-0">{asset.ownerWorkspaceName ? t("assets.sharedFrom", { name: asset.ownerWorkspaceName }) : t("assets.shared")}</Tag>}
                         {(asset.tags || []).map((tag) => <Tag key={tag} className="m-0 max-w-full truncate" title={tag}>{tag}</Tag>)}
                     </div>
@@ -212,6 +216,10 @@ function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: As
                     {previewSrc ? <Image src={previewSrc} preview={{ src: previewSrc }} alt={asset.title} className="max-h-[60dvh] rounded-lg object-contain" /> :
                         <p className="rounded-lg bg-muted p-4 text-sm text-muted-foreground">{t("assets.noCover")}</p>}
                     <p className="text-xs tabular-nums text-muted-foreground">{assetSummary(asset)}</p>
+                    {asset.kind === "background" && asset.placement && <div>
+                        <h3 className="text-sm text-muted-foreground">{t("assets.fields.placement")}</h3>
+                        <p className="mt-1 break-words text-sm">{asset.placement}</p>
+                    </div>}
                     {asset.kind === "material" && <div className="space-y-2 rounded-lg border border-border p-3">
                         <MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} />
                         {asset.data.material.promptHint && <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">{asset.data.material.promptHint}</p>}
@@ -228,6 +236,7 @@ function AssetDrawer({ asset, readOnly, onClose, onEdit, onDelete }: { asset: As
 
 function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: AssetActionsProps & { compact?: boolean }) {
     const { t, i18n } = useTranslation();
+    const navigate = useNavigate();
     const copyText = useCopyText();
     const download = useMediaDownload();
     const canCopy = asset.kind === "text" || asset.kind === "palette";
@@ -237,8 +246,10 @@ function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: As
     const showResult = useAssetMutationFeedback();
     const { message } = App.useApp();
     const [saving, setSaving] = useState(false);
+    const [inserting, setInserting] = useState(false);
+    const compactBackground = compact && asset.kind === "background";
     const readOnlyTitle = readOnly ? t("assets.readOnly") : undefined;
-    const buttonProps = compact ? { size: "small" as const } : {};
+    const buttonProps = compactBackground ? { type: "text" as const } : compact ? { size: "small" as const } : {};
     const copyOrDownload = () => {
         if (asset.kind === "text") return copyText(asset.data.content, t("assets.textCopied"));
         if (asset.kind === "palette") return copyText(formatPaletteCopyText(asset, i18n.language), t("assets.paletteCopied"));
@@ -254,6 +265,21 @@ function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: As
         } catch (error) { message.error(error instanceof Error ? error.message : t("assets.saveFailed")); }
         finally { setSaving(false); }
     };
+    const openBackground = async () => {
+        const workspaceId = getActiveWorkspace()?.id;
+        if (!workspaceId || inserting || readOnly) return;
+        setInserting(true);
+        try {
+            const payload = await prepareAssetInsertPayload(asset);
+            const result = await prepareWorkbenchAssetInsertion(payload, workspaceId);
+            if ("text" in result || !result.promptBlock || workspaceId !== getActiveWorkspace()?.id) return;
+            useWorkbenchAgentStore.getState().dispatchImage({
+                workspaceId, run: false, references: [result.reference], prompt: result.promptBlock(imageReferenceLabel(0)),
+            });
+            navigate("/image");
+        } catch (error) { message.error(error instanceof Error ? error.message : t("assets.addFailed")); }
+        finally { setInserting(false); }
+    };
     const toggleShared = async (shared: boolean) => {
         if (saving || readOnly || !own) return;
         setSaving(true);
@@ -261,11 +287,15 @@ function AssetActions({ asset, readOnly, onEdit, onDelete, compact = false }: As
         finally { setSaving(false); }
     };
     return <>
-        {own && <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} icon={<PencilLine className="size-3.5" />} onClick={onEdit}>{t("common.edit")}</Button>}
-        <Button {...buttonProps} title={t(canCopy ? copyLabel : mediaLabel)} icon={canCopy ? <Copy className="size-3.5" /> : <Download className="size-3.5" />} onClick={copyOrDownload}>
-            {t(canCopy ? (compact ? "common.copy" : copyLabel) : (compact ? "common.download" : mediaLabel))}
+        {asset.kind === "background" && <div className={compact ? "mr-auto" : undefined}>
+            <Button type={compact ? "text" : "primary"} disabled={readOnly || saving} loading={inserting} title={readOnlyTitle} icon={<ImagePlus className="size-4" />} onClick={() => void openBackground()}>{t("assets.useBackground")}</Button>
+        </div>}
+        {own ? <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle || t("common.edit")} aria-label={t("common.edit")} icon={<PencilLine className="size-3.5" />} onClick={onEdit}>{!compactBackground && t("common.edit")}</Button> :
+            (!compact || asset.builtIn) && <Button {...buttonProps} disabled={readOnly || inserting} loading={saving} title={t("assets.saveCopy")} aria-label={t("assets.saveCopy")} icon={<Copy className="size-3.5" />} onClick={() => void saveCopy()}>{!compactBackground && t("assets.saveCopy")}</Button>}
+        <Button {...buttonProps} title={t(canCopy ? copyLabel : mediaLabel)} aria-label={compactBackground ? t(mediaLabel) : undefined} icon={canCopy ? <Copy className="size-3.5" /> : <Download className="size-3.5" />} onClick={copyOrDownload}>
+            {!compactBackground && t(canCopy ? (compact ? "common.copy" : copyLabel) : (compact ? "common.download" : mediaLabel))}
         </Button>
-        {own && <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle} danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>{t("common.delete")}</Button>}
-        {!compact && (own ? <label className="flex items-center gap-2 text-sm"><Switch size="small" aria-label={t("assets.share")} checked={asset.shared === true} disabled={readOnly} loading={saving} onChange={(shared) => void toggleShared(shared)} />{t("assets.share")}</label> : <Button disabled={readOnly} loading={saving} icon={<Copy className="size-3.5" />} onClick={() => void saveCopy()}>{t("assets.saveCopy")}</Button>)}
+        {own && <Button {...buttonProps} disabled={readOnly} title={readOnlyTitle || t("common.delete")} aria-label={t("common.delete")} danger icon={<Trash2 className="size-3.5" />} onClick={onDelete}>{!compactBackground && t("common.delete")}</Button>}
+        {!compact && own && <label className="flex items-center gap-2 text-sm"><Switch size="small" aria-label={t("assets.share")} checked={asset.shared === true} disabled={readOnly} loading={saving} onChange={(shared) => void toggleShared(shared)} />{t("assets.share")}</label>}
     </>;
 }

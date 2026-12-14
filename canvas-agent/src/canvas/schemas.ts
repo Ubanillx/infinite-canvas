@@ -20,8 +20,9 @@ const materialDataSchema = z.object({
 });
 const nodePlacementSchema = z.object({ title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional() });
 const imageSourceSchema = z.object({ imageUrl: z.string().optional(), storageKey: z.string().min(1).optional() });
-const assetFields = imageSourceSchema.extend({ title: z.string().trim().min(1), content: z.string().optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional(), shared: z.boolean().optional(), palette: paletteDataSchema.optional() });
-const assetCreateSchema = workspaceTarget.merge(assetFields).extend({ kind: z.enum(["text", "image", "palette", "material"]), material: materialDataSchema.optional() });
+const assetKinds = ["text", "image", "background", "palette", "material"] as const;
+const assetFields = imageSourceSchema.extend({ title: z.string().trim().min(1), content: z.string().optional(), tags: z.array(z.string()).optional(), source: z.string().optional(), note: z.string().optional(), placement: z.string().optional(), shared: z.boolean().optional(), palette: paletteDataSchema.optional() });
+const assetCreateSchema = workspaceTarget.merge(assetFields).extend({ kind: z.enum(assetKinds), material: materialDataSchema.optional() });
 const templateSourceFields = z.object({ selectionNodeIds: z.array(z.string().min(1)).min(1).optional(), includeDependencies: z.boolean().optional(), inputSlots: z.record(z.object({ name: z.string().trim().min(1), description: z.string(), required: z.boolean() }).nullable()).optional() });
 const templateUseFields = z.object({ keepExamples: z.boolean().optional(), inputs: z.record(z.union([z.string(), z.object({ storageKey: z.string().min(1), naturalWidth: z.number().positive(), naturalHeight: z.number().positive(), bytes: z.number().positive(), mimeType: z.string().min(1) })])).optional(), replacements: z.record(z.string().min(1)).optional() });
 const generationReferences = z.array(z.object({ kind: z.enum(["image", "video", "audio"]), storageKey: z.string().min(1), name: z.string().optional(), mimeType: z.string().optional(), width: z.number().nonnegative().optional(), height: z.number().nonnegative().optional(), durationMs: z.number().nonnegative().optional() })).optional();
@@ -34,7 +35,7 @@ export const siteToolNames = [
     "generation_get_status", "workbench_image_get_config", "workbench_image_generate", "workbench_video_get_config", "workbench_video_generate",
     "prompts_search", "prompts_list", "prompts_get", "prompts_create", "prompts_update", "prompts_delete",
     "color_books_query",
-    "assets_list", "assets_add", "assets_get", "assets_create", "assets_update", "assets_delete",
+    "assets_list", "assets_add", "assets_get", "assets_prepare_background", "assets_create", "assets_update", "assets_delete",
     "templates_list", "templates_get", "templates_create", "templates_update", "templates_delete", "templates_instantiate", "templates_insert", "templates_export", "templates_import",
     "media_get", "media_import",
     "generation_list_results", "generation_get_result",
@@ -200,9 +201,18 @@ export const toolInputSchemas = {
     prompts_update: workspaceTarget.extend({ id: z.string().min(1) }).merge(promptFields.partial()),
     prompts_delete: workspaceTarget.extend({ id: z.string().min(1) }),
     color_books_query: z.object({ bookId: z.string().min(1).optional(), keyword: z.string().optional(), family: z.string().optional(), matchHex: hexSchema.optional(), limit: z.number().int().min(1).max(50).optional() }),
-    assets_list: workspaceTarget.extend({ kind: z.enum(["all", "text", "image", "palette", "material"]).optional(), scope: z.enum(["all", "workspace", "shared"]).optional(), keyword: z.string().optional(), page: z.number().optional(), pageSize: z.number().optional() }),
+    assets_list: workspaceTarget.extend({
+        kind: z.enum(["all", ...assetKinds]).optional(), scope: z.enum(["all", "workspace", "shared", "builtin"]).optional(),
+        keyword: z.string().optional(), tags: z.array(z.string()).optional().describe("同时匹配所有标签，例如 [\"户外\",\"沙发\"] 或 [\"室内\",\"餐桌\"]"),
+        page: z.number().optional(), pageSize: z.number().optional(),
+    }),
     assets_add: assetCreateSchema,
-    assets_get: workspaceTarget.extend({ assetId: z.string().min(1) }),
+    assets_get: workspaceTarget.extend({ assetId: z.string().min(1), includePreview: z.boolean().optional().describe("为单张背景参考图返回图片预览") }),
+    assets_prepare_background: workspaceTarget.extend({
+        assetId: z.string().min(1).describe("assets_list 返回的背景素材 id"),
+        imageIndex: z.number().int().positive().describe("背景在工作台图片中的序号，从 1 开始，只统计图片。画布按节点连线自动编号。").optional(),
+        saveCopy: z.boolean().optional().describe("仅在用户要求收藏内置或共享背景时设为 true，将私有副本写入本工作区"),
+    }).strict(),
     assets_create: assetCreateSchema,
     assets_update: workspaceTarget.extend({ assetId: z.string().min(1) }).merge(assetFields.partial()).extend({ material: materialDataSchema.partial().optional() }).strict(),
     assets_delete: workspaceTarget.extend({ assetId: z.string().min(1) }),
@@ -241,7 +251,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_director_scene: "读取当前画布中已打开的 3D 导演台场景对象、目标坐标和现有镜头。nodeId 必须是已打开的导演台节点；仅在该网页画布和当前工作区有效。",
     canvas_director_orbit: "为当前画布已打开的 3D 导演台规划环绕机位。先用 canvas_director_scene 取得目标对象 ID；apply=false 只预览布局，apply=true 向场景添加 count 个镜头，须经当前网页用户确认。距离、相对高度和镜头数量必须明确；导演台关闭、画布/工作区切换或只读时拒绝写入。响应不明时先核对场景镜头，避免重复添加。",
     canvas_apply_ops: "批量操作当前网页画布。ops 支持 add_node、update_node、delete_node、delete_connections、connect_nodes、set_viewport、select_nodes、run_generation。",
-    canvas_create_node: "创建 text、image、config、video、audio、palette 或 material 节点。配色卡和材质卡可用快捷工具创建，或在 metadata.palette / metadata.material 中提供数据。",
+    canvas_create_node: "创建 text、image、config、video、audio、palette 或 material 节点。插入家具背景时将 assets_prepare_background 返回的 canvasNode 整体作为本工具参数，保留 metadata.backgroundReference。配色卡和材质卡可用快捷工具创建，或在 metadata.palette / metadata.material 中提供数据。",
     canvas_create_attachment_nodes: "把当前对话中用户上传的图片附件创建成真实画布图片节点。attachmentIds 使用本轮附件清单中的 ID；返回的节点 ID 可传给 canvas_create_generation_flow.referenceNodeIds 作为生成参考图。",
     canvas_import_artifact: "把当前工作区内的图片或文本类文件（Markdown、txt、csv、json 等）导入画布，path 使用绝对路径。PDF 或 Office 文档请先转为 PNG 图片或提取文本再导入。返回的节点 ID 可用于 canvas_create_generation_flow.referenceNodeIds。",
     canvas_export_image: "把当前画布图片的原始字节复制到当前会话工作区，返回 file.path、type、size，可直接用 shell/Pillow 检查透明通道、裁切或处理。nodeId 必须来自当前画布；多图节点可用 imageId 选择，省略时导出主图。本工具不修改画布、原图或聊天记录，不需要你获取登录 Cookie、猜测媒体接口或下载前端代码。",
@@ -253,7 +263,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_create_image_prompt_flow: "创建提示词文本节点和图片生成配置节点，并自动连线，可选择立即触发生图。",
     canvas_create_generation_flow: "创建提示词节点和生成配置节点，并连接 referenceNodeIds。可用于文案、生图、视频或音频。生图引用 palette / material 时自动添加色板或纹理小样与结构化约束。",
     canvas_generate_text: "创建通用文本生成流程并立即触发生成。",
-    canvas_generate_image: "创建图片生成流程并立即触发生成。referenceNodeIds 可引用 palette / material，自动添加色板或纹理小样与结构化约束。支持 background=transparent（需模型和供应商支持），用 canvas_export_image 导出后检查 Alpha。",
+    canvas_generate_image: "创建图片生成流程并立即触发生成。家具换景时将产品图节点和背景参考图节点的实际 ID 传给 referenceNodeIds，系统按图片编号加入摆放建议。可同时引用 palette / material 控制色样与纹理。background 参数只控制透明度，支持 background=transparent（需模型和供应商支持），用 canvas_export_image 导出后检查 Alpha。",
     canvas_generate_video: "创建通用视频生成流程并立即触发生成。",
     canvas_generate_audio: "创建通用音频生成流程并立即触发生成。",
     canvas_update_node: "更新节点基础字段或 metadata。用 metadata.palette 更新配色卡，用 metadata.material 更新材质卡，tintColor=null 可清除手动染色。",
@@ -277,11 +287,12 @@ export const toolDescriptions: Record<ToolName, string> = {
     prompts_update: "按 workspaceId 和 id 部分更新自建提示词，仅修改提供的字段；coverDataUrl=null 删除封面，shared=true 显式共享。等待服务端提交后返回条目。",
     prompts_delete: "永久删除指定工作区拥有的自建提示词。拒绝其他工作区共享条目与外部来源，服务端确认后返回 committed。",
     color_books_query: "只读查询色卡簿。内置 ID：builtin-furniture-cmf（家具快速配色）、standard-pantone-tcx（纺织面料）、standard-pantone-tpg（硬质表面、PE 藤、塑料）、standard-ral-k7（金属框架、粉末喷涂）、standard-pantone-c（涂层纸印刷与包装）、standard-pantone-u（非涂层纸印刷与包装）。省略 bookId 时查询全部内置色卡和当前浏览器导入的色卡包。支持 keyword、family 过滤，提供 matchHex 时按屏幕参考色的 CIEDE2000 色差升序返回最近色号，limit 为 1–50，默认检索 20 条、匹配 10 条。各体系色号及参考色须分别使用，生产以实物样板为准。",
-    assets_list: "列出素材，默认包含本工作区及其他工作区的共享素材。支持 scope（all/workspace/shared）、kind（all/text/image/palette/material）、keyword、page、pageSize，摘要含 shared、ownerWorkspaceId、ownerWorkspaceName、editable。",
-    assets_add: "与 assets_create 相同，在指定工作区新增文本、图片、配色卡或材质素材，等待服务端保存。",
-    assets_get: "按 workspaceId 和 assetId 读取自有或共享素材详情，含媒体引用、共享状态和 editable。共享图片与材质插入画布前须通过共享素材复制接口复制到目标工作区。",
-    assets_create: "创建工作区素材。text 提供 content，palette 提供 palette.swatches，material 提供 material（含 category）。image 和 material 用 imageUrl 或当前工作区 storageKey 提供图片或纹理（二选一）。等待保存后返回 committed 和 revision。 shared 可设为 true 以共享给所有工作区。",
-    assets_update: "部分更新本工作区自有素材，可改 title、tags、source、note、shared。text 可改 content，image 可替换 imageUrl 或 storageKey，palette 可替换 palette，material 可改材质字段或纹理。拒绝修改其他工作区的共享素材。",
+    assets_list: "搜索素材库。家具换景、室内搭配、户外陈列时用 kind=background 查背景参考图，scope=builtin 查内置欧洲系列。tags 按交集筛选，例如 [\"室内\",\"餐桌\"]、[\"户外\",\"躺椅\"]，keyword 可查城市、风格、空间、摆放建议。按 page、pageSize 翻页。scope 默认 all，另有 workspace、shared；kind 另有 all、text、image、palette、material。根据 id、title、tags、placement 选景，用 assets_get 预览、assets_prepare_background 取得可用引用。",
+    assets_add: "与 assets_create 相同，在指定工作区新增文本、图片、背景参考图、配色卡或材质素材，等待服务端保存。",
+    assets_get: "读取素材详情。背景可指定 includePreview=true 查看构图、采光和可摆放区域，placement 为摆放建议，tags 含适用家具。只读查询不会复制图片。使用背景时调用 assets_prepare_background，由它准备当前工作区媒体。",
+    assets_prepare_background: "准备用于家具换景的背景参考图。传入 workspaceId、assetId。自有背景复用原图，内置和共享背景会复制图片到当前工作区，需要写权限。返回 canvasNode 可直接交给 canvas_create_node。工作台将 reference 放入 references，并把 promptBlock 追加到提示词；例如产品图在前、背景图在后时传 imageIndex=2，默认 1。保存内置或共享背景到我的素材时传 saveCopy=true，返回 committed、id 和 revision。默认只准备媒体，返回 stored。此工具不会直接生成。",
+    assets_create: "创建工作区素材。text 提供 content，palette 提供 palette.swatches，material 提供 material（含 category）。image、background 和 material 用 imageUrl 或当前工作区 storageKey 提供图片或纹理（二选一）。background 可用 placement 指定家具摆放建议。等待保存后返回 committed 和 revision。shared 可设为 true 以共享给所有工作区。",
+    assets_update: "部分更新本工作区自有素材，可改 title、tags、source、note、shared。text 可改 content，image 和 background 可替换 imageUrl 或 storageKey，background 可改 placement，palette 可替换 palette，material 可改材质字段或纹理。拒绝修改其他工作区的共享素材。",
     assets_delete: "删除本工作区自有素材并返回服务端提交确认，拒绝删除其他工作区的共享素材。画布或模板中仍引用的媒体继续保留。",
     templates_list: "列出工作区模板摘要，支持 keyword、page/pageSize。模板为独立图和媒体副本，不是源画布引用。",
     templates_get: "读取工作区模板完整节点、连线、媒体引用、输入槽位和模型参数；实例化前根据节点 ID 提供 inputs/replacements。",

@@ -12,6 +12,7 @@ import { AudioSettingsPanel } from "@/components/audio-settings-panel";
 import { VideoSettingsPanel, videoResolutionLabel, videoSecondsLabel, videoSizeLabel } from "@/components/video-settings-panel";
 import { useMediaDownload } from "@/hooks/use-media-download";
 import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
+import { syncBackgroundPrompt } from "@/lib/assets/backgrounds";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { audioFormatLabel, audioSpeedLabel, audioVoiceLabel } from "@/lib/audio-generation";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
@@ -812,7 +813,11 @@ export default function CreatePage() {
             <div className="mx-auto max-w-3xl rounded-xl border border-border bg-card p-2 transition-colors focus-within:border-muted-foreground/40 sm:p-3">
                 {references.length > 0 && <div className="thin-scrollbar mb-2 flex max-h-24 flex-wrap gap-2 overflow-y-auto p-1">{references.map((reference, index) => <div className="relative" key={`${reference.storageKey}-${index}`}>
                     {reference.kind === "image" ? <img src={reference.url} alt={reference.name || "参考图片"} className="size-14 rounded-md object-cover" /> : <div title={reference.name} className="flex size-14 items-center justify-center rounded-md bg-muted">{reference.kind === "video" ? <Video size={20} /> : <AudioLines size={20} />}</div>}
-                    <button type="button" aria-label="移除参考素材" disabled={composerDisabled} className="absolute right-0 top-0 rounded-full border border-border bg-card p-0.5" onClick={() => editComposer((current) => ({ references: current.references.filter((_, i) => i !== index) }))}><X size={14} /></button>
+                    <button type="button" aria-label="移除参考素材" disabled={composerDisabled} className="absolute right-0 top-0 rounded-full border border-border bg-card p-0.5" onClick={() => editComposer((current) => {
+                        const references = current.references.filter((_, i) => i !== index);
+                        const images = (items: Reference[]) => items.filter((item) => item.kind === "image");
+                        return { references, prompt: syncBackgroundPrompt(current.prompt, images(current.references), images(references), imageReferenceLabel) };
+                    })}><X size={14} /></button>
                 </div>)}</div>}
                 <Input.TextArea variant="borderless" className="app-prompt-input" aria-label="创作输入" autoSize={{ minRows: 2, maxRows: 6 }} value={prompt} readOnly={readOnly} onChange={(event) => { const value = event.target.value; editComposer(() => ({ prompt: value })); }} onPressEnter={(event) => { if (!event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} placeholder={readOnly ? "当前工作区为只读" : "描述你想创作的内容"} />
                 <div className="mt-2 flex items-end justify-between gap-2">

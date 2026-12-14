@@ -41,6 +41,8 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
         if (body.name === "prompts_delete") {
             res.statusCode = 409;
             res.end(JSON.stringify({ ok: false, error: "提示词版本冲突" }));
+        } else if (body.name === "assets_get" && body.input.includePreview) {
+            res.end(JSON.stringify({ ok: true, result: { asset: { kind: "background" }, preview: { type: "image", mimeType: "image/jpeg", data: "AQID" } } }));
         } else if (body.name === "color_books_query") res.end(JSON.stringify({ ok: true, result: { totalMatches: 1, matches: [{ code: "CMF-001", deltaE: 0 }] } }));
         else res.end(JSON.stringify({ ok: true, result: { status: "committed", workspaceId: body.input.workspaceId, revision: 9, id: "new-project" } }));
     });
@@ -84,6 +86,12 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     assert.equal(tools.find((item) => item.name === "canvas_director_orbit")?.annotations?.readOnlyHint, false);
     assert.equal(tools.find((item) => item.name === "canvas_delete_folder")?.annotations?.destructiveHint, true);
     assert.ok(tools.find((item) => item.name === "assets_add")?.inputSchema.required?.includes("workspaceId"));
+    assert.match(client.getInstructions()!, /assets_prepare_background/);
+    const prepare = tools.find((item) => item.name === "assets_prepare_background")!;
+    assert.equal(prepare.annotations?.readOnlyHint, false);
+    assert.deepEqual(prepare.inputSchema.required, ["workspaceId", "assetId"]);
+    assert.match(prepare.description!, /canvas_create_node.*reference.*promptBlock/);
+    assert.ok("tags" in tools.find((item) => item.name === "assets_list")!.inputSchema.properties!);
     assert.ok(tools.find((item) => item.name === "canvas_director_orbit")?.inputSchema.required?.includes("targetObjectId"));
     assert.match(tools.find((item) => item.name === "canvas_get_tool_result")?.description || "", /UUID.*generation_get_status.*generation_get_result/);
     for (const name of ["templates_list", "templates_get", "templates_create", "templates_update", "templates_delete", "templates_instantiate", "templates_insert", "templates_export", "templates_import", "media_get", "media_import", "generation_list_results", "generation_get_result", "generation_resume_task", "generation_get_status", "workbench_image_generate", "workbench_video_generate"]) {
@@ -131,4 +139,13 @@ test("MCP 真实列出管理工具、校验目标，并返回结构化提交结�
     const colorResult = await client.callTool({ name: "color_books_query", arguments: colorInput });
     assert.deepEqual(colorResult.structuredContent, { totalMatches: 1, matches: [{ code: "CMF-001", deltaE: 0 }] });
     assert.deepEqual(received.at(-1)?.body, { name: "color_books_query", input: colorInput });
+    const background = { workspaceId: "workspace-a", assetId: "background:lake-como" };
+    const preview = await client.callTool({ name: "assets_get", arguments: { ...background, includePreview: true } });
+    assert.deepEqual(preview.structuredContent, { asset: { kind: "background" } });
+    assert.deepEqual(preview.content[1], { type: "image", mimeType: "image/jpeg", data: "AQID" });
+    const search = { workspaceId: "workspace-a", kind: "background", scope: "builtin", tags: ["户外", "沙发"] };
+    await client.callTool({ name: "assets_list", arguments: search });
+    assert.deepEqual(received.at(-1)?.body, { name: "assets_list", input: search });
+    await client.callTool({ name: "assets_prepare_background", arguments: { ...background, imageIndex: 2 } });
+    assert.deepEqual(received.at(-1)?.body, { name: "assets_prepare_background", input: { ...background, imageIndex: 2 } });
 });

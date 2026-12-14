@@ -595,7 +595,7 @@ export function isCanvasWriteTool(name: string) {
     return name === "canvas_apply_ops" || name === "canvas_director_orbit" || name === "canvas_create_attachment_nodes" || name === "canvas_import_artifact"
         || /^canvas_(create|update|delete)_(project|folder)$/.test(name)
         || /^prompts_(create|update|delete)$/.test(name)
-        || /^assets_(add|create|update|delete)$/.test(name)
+        || /^assets_(add|create|update|delete|prepare_background)$/.test(name)
         || /^templates_(create|update|delete|instantiate|insert|import)$/.test(name)
         || /^workbench_(image|video)_generate$/.test(name) || name === "generation_resume_task"
         || name === "media_import";

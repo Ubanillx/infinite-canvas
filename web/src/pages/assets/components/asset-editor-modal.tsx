@@ -9,14 +9,15 @@ import { PaletteFields } from "@/components/canvas/canvas-palette-panel";
 import { MaterialDetails, PaletteDetails, PaletteStrip } from "@/components/canvas/nodes/palette-material-nodes";
 import { defaultMaterial, defaultPalette } from "@/constant/canvas";
 import { assetSummary, useAssetMutationFeedback, useAssetVisualPreview } from "@/lib/assets/asset-helpers";
+import { backgroundTagOptions } from "@/lib/assets/backgrounds";
 import { formatBytes } from "@/lib/image-utils";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore, type Asset, type AssetDraft, type ImageAsset } from "@/stores/use-asset-store";
 
-const creatableKinds = ["material", "palette", "image", "text"] as const;
+const creatableKinds = ["material", "palette", "image", "background", "text"] as const;
 type CreateKind = (typeof creatableKinds)[number];
-type Values = Pick<Asset, "title" | "tags" | "source" | "note" | "shared"> & { content?: string };
+type Values = Pick<Asset, "title" | "tags" | "source" | "note" | "shared"> & { content?: string; placement?: string };
 type Props = { asset: Asset | null; initialKind: CreateKind; readOnly: boolean; onClose: () => void };
 
 export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Props) {
@@ -26,7 +27,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
     const [form] = Form.useForm<Values>();
     const [createKind, setCreateKind] = useState(initialKind);
     const kind = asset?.kind ?? createKind;
-    const [image, setImage] = useState<ImageAsset["data"] | null>(asset?.kind === "image" || asset?.kind === "material" ? asset.data : null);
+    const [image, setImage] = useState<ImageAsset["data"] | null>(asset && asset.kind !== "text" && asset.kind !== "palette" ? asset.data : null);
     const [palette, setPalette] = useState(asset?.kind === "palette" ? asset.data : defaultPalette);
     const [material, setMaterial] = useState(asset?.kind === "material" ? asset.data.material : defaultMaterial);
     const [busy, setBusy] = useState<"upload" | "save" | null>(null);
@@ -42,11 +43,13 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
         note: asset?.note,
         shared: asset?.shared ?? false,
         content: asset?.kind === "text" ? asset.data.content : "",
+        placement: asset?.kind === "background" ? asset.placement : "",
     };
     const title = Form.useWatch("title", form) ?? initialValues.title;
     const tags = Form.useWatch("tags", form) ?? initialValues.tags;
     const content = Form.useWatch("content", form) ?? initialValues.content;
     const note = Form.useWatch("note", form) ?? initialValues.note;
+    const placement = Form.useWatch("placement", form) ?? initialValues.placement;
 
     function makeDraft(values: Values): AssetDraft | null {
         const base = {
@@ -57,11 +60,12 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
         if (kind === "palette") return { ...base, kind, data: palette };
         if (!image) return null;
         if (kind === "material") return { ...base, kind, coverUrl: image.dataUrl, data: { ...image, material } };
+        if (kind === "background") return { ...base, kind, coverUrl: image.dataUrl, data: image, placement: values.placement?.trim() };
         const customCover = asset?.kind === "image" && asset.coverUrl !== asset.data.dataUrl && !asset.coverUrl.startsWith("blob:") && asset.coverUrl;
         return { ...base, kind, coverUrl: customCover || image.dataUrl, data: image };
     }
 
-    const draft = makeDraft({ title, tags, content, note });
+    const draft = makeDraft({ title, tags, content, note, placement });
     const { previewSrc } = useAssetVisualPreview(draft);
     const canEnlarge = kind === "palette" ? palette.swatches.length > 0
         : kind === "text" ? Boolean(content.trim())
@@ -117,9 +121,9 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
         <Modal title={t(asset ? "assets.edit" : "assets.add")} open width={1200} style={{ maxWidth: "calc(100vw - 2rem)" }} centered onCancel={() => { if (!busyRef.current) close(); }} onOk={save}
             confirmLoading={busy === "save"} okButtonProps={{ disabled: readOnly || busy === "upload" }} cancelButtonProps={{ disabled: Boolean(busy) }}
             closable={!busy} mask={{ closable: !busy }} keyboard={!busy} okText={t("common.save")} cancelText={t("common.cancel")}
-            styles={{ body: { height: "min(820px, calc(100dvh - 6.5rem))", display: "flex", flexDirection: "column", overflow: "hidden" } }}>
-            <div className="shrink-0 pb-3 pt-0.5">
-                {asset ? <Tag className="m-0">{t(`assets.kinds.${kind}`)}</Tag> : <Segmented<CreateKind> block aria-label={t("assets.type")} disabled={readOnly || Boolean(busy)} options={creatableKinds.map((value) => ({ value, label: t(`assets.kinds.${value}`) }))} value={createKind} onChange={(next) => {
+            styles={{ body: { height: "min(820px, calc(100dvh - 9rem))", display: "flex", flexDirection: "column", overflow: "hidden" } }}>
+            <div className="thin-scrollbar shrink-0 overflow-x-auto pb-3 pt-0.5">
+                {asset ? <Tag className="m-0">{t(`assets.kinds.${kind}`)}</Tag> : <Segmented<CreateKind> block styles={{ item: { minWidth: "max-content" }, label: { paddingInline: 6 } }} aria-label={t("assets.type")} disabled={readOnly || Boolean(busy)} options={creatableKinds.map((value) => ({ value, label: t(`assets.kinds.${value}`) }))} value={createKind} onChange={(next) => {
                     setPreviewHovered(false);
                     setCreateKind(next);
                     formScrollRef.current?.scrollTo({ top: 0 });
@@ -136,8 +140,8 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                             <Input.TextArea rows={6} placeholder={t("assets.fields.textPlaceholder")} />
                         </Form.Item>}
                         {kind === "palette" && <PaletteFields palette={palette} onChange={setPalette} tall />}
-                        {(kind === "image" || kind === "material") && <>
-                            <Form.Item label={t(kind === "material" ? "cmf.texture" : "assets.fields.imageContent")}>
+                        {(kind === "image" || kind === "background" || kind === "material") && <>
+                            <Form.Item label={t(kind === "material" ? "cmf.texture" : kind === "background" ? "assets.backgroundReference" : "assets.fields.imageContent")} extra={kind === "background" ? t("assets.backgroundHint") : undefined}>
                                 <div className="flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border p-4">
                                     <Button loading={busy === "upload"} icon={<Upload className="size-4" />} onClick={() => fileInput.current?.click()}>
                                         {t(kind === "material" ? (image ? "cmf.replaceTexture" : "cmf.uploadTexture") : "assets.selectImageFile")}
@@ -146,6 +150,9 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                                 </div>
                             </Form.Item>
                             <input ref={fileInput} type="file" accept="image/*" hidden onChange={(event) => { void selectImage(event.target.files?.[0]); event.target.value = ""; }} />
+                            {kind === "background" && <Form.Item name="placement" label={t("assets.fields.placement")}>
+                                <Input placeholder={t("assets.fields.placementPlaceholder")} />
+                            </Form.Item>}
                             {kind === "material" && <>
                                 <MaterialFields material={material} onChange={setMaterial} />
                                 <div className="mt-4 flex items-center gap-3 rounded-lg border border-border p-3 md:hidden">
@@ -159,8 +166,8 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                         </>}
                         <div className="mt-6 border-t border-border pt-5">
                             <div className="grid gap-x-4 sm:grid-cols-2">
-                                <Form.Item name="tags" label={t("assets.fields.tags")}>
-                                    <Select mode="tags" tokenSeparators={[",", "，"]} placeholder={t("assets.fields.tagsPlaceholder")} />
+                                <Form.Item name="tags" label={t(kind === "background" ? "assets.fields.sceneTags" : "assets.fields.tags")}>
+                                    <Select mode="tags" tokenSeparators={[",", "，"]} options={kind === "background" ? backgroundTagOptions : undefined} placeholder={t(kind === "background" ? "assets.fields.sceneTagsPlaceholder" : "assets.fields.tagsPlaceholder")} />
                                 </Form.Item>
                                 <Form.Item name="source" label={t("assets.fields.source")}>
                                     <Input placeholder={t("assets.fields.sourcePlaceholder")} />
@@ -184,7 +191,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                             }}
                             onPointerLeave={() => setPreviewHovered(false)}>
                             {kind === "palette" ? <PaletteStrip swatches={palette.swatches} className="aspect-[4/3] w-full bg-muted" /> :
-                                kind !== "text" && previewSrc ? <img src={previewSrc} alt="" className="aspect-[4/3] w-full object-cover" /> :
+                                kind !== "text" && previewSrc ? <img src={previewSrc} alt="" className={kind === "background" ? "aspect-[3/2] w-full bg-muted object-contain" : "aspect-[4/3] w-full object-cover"} /> :
                                 <div className="flex aspect-[4/3] items-center overflow-hidden bg-muted p-4 text-sm text-muted-foreground">
                                     <p className="line-clamp-6 whitespace-pre-wrap break-words">{kind === "text" ? content || t("assets.fields.textContent") : t(kind === "material" ? "cmf.noTexture" : "assets.noCover")}</p>
                                 </div>}
@@ -195,6 +202,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                         <div className="space-y-3 p-4">
                             <p className="truncate text-sm font-semibold" title={title}>{displayTitle}</p>
                             {kind === "material" && <MaterialDetails material={material} tint={tint} />}
+                            {kind === "background" && placement && <p className="break-words text-xs leading-5 text-muted-foreground">{placement}</p>}
                             {kind === "palette" && <PaletteDetails palette={palette} />}
                             {tags.length > 0 && <div className="flex flex-wrap gap-1">{tags.map((tag) => <Tag key={tag} className="m-0 max-w-full truncate" title={tag}>{tag}</Tag>)}</div>}
                         </div>
@@ -214,7 +222,7 @@ export function AssetEditorModal({ asset, initialKind, readOnly, onClose }: Prop
                                 <PaletteStrip swatches={palette.swatches} className="h-40 w-full rounded-md border border-border" />
                                 <PaletteDetails palette={palette} expanded maxItems={16} />
                             </>}
-                            {(kind === "image" || kind === "material") && <img src={previewSrc} alt="" className="mx-auto max-h-[64vh] w-full max-w-[min(680px,82vw)] rounded-md object-contain" />}
+                            {(kind === "image" || kind === "background" || kind === "material") && <img src={previewSrc} alt="" className="mx-auto max-h-[64vh] w-full max-w-[min(680px,82vw)] rounded-md object-contain" />}
                             {kind === "material" && <>
                                 <MaterialDetails material={material} tint={tint} expanded />
                                 {material.promptHint?.trim() && <p className="whitespace-pre-wrap wrap-anywhere text-xs text-muted-foreground">{material.promptHint.trim()}</p>}

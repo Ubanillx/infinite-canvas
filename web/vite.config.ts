@@ -843,7 +843,11 @@ function workspacePromptsAccess(): Plugin {
 
 function sharedAssetsFromPayload(payload: string) {
     const assets = asRecord(asRecord(JSON.parse(payload))?.state)?.assets;
-    return Array.isArray(assets) ? assets.filter((asset) => asset?.shared === true && ["text", "image", "material", "palette"].includes(asset.kind)) : [];
+    return Array.isArray(assets) ? assets.filter((asset) => asset?.shared === true && ["text", "image", "background", "material", "palette"].includes(asset.kind)) : [];
+}
+
+function sharedAssetMediaKey(asset: { kind: string; data?: { storageKey?: string } }) {
+    return ["image", "background", "material"].includes(asset.kind) ? asset.data?.storageKey : undefined;
 }
 
 function workspaceAssetsSharing(): Plugin {
@@ -862,7 +866,7 @@ function workspaceAssetsSharing(): Plugin {
                 if (!context) return sendJson(res, 403, { error: "工作区不存在或无权访问" });
                 const rows = await queryMany<{ workspace_id: string; workspace_name: string; payload: string }>(db, "SELECT wd.workspace_id, w.name AS workspace_name, wd.payload FROM workspace_data wd JOIN workspaces w ON w.id = wd.workspace_id WHERE wd.domain = 'assets' AND wd.workspace_id <> $1 ORDER BY wd.updated_at DESC", context.id);
                 const items = rows.flatMap((row) => sharedAssetsFromPayload(row.payload).map((asset) => {
-                    const key = (asset.kind === "image" || asset.kind === "material") && asset.data?.storageKey;
+                    const key = sharedAssetMediaKey(asset);
                     const url = key ? `/api/assets/shared/media/${encodeURIComponent(row.workspace_id)}/${encodeURIComponent(key)}` : undefined;
                     return { ...asset, shared: true, ownerWorkspaceId: row.workspace_id, ownerWorkspaceName: row.workspace_name,
                         ...(url ? { coverUrl: url, data: { ...asset.data, dataUrl: url } } : {}),
@@ -885,7 +889,7 @@ function workspaceAssetsSharing(): Plugin {
             } catch { return sendJson(res, 400, { error: "素材媒体标识无效" }); }
             if (typeof sourceWorkspaceId !== "string" || !sourceWorkspaceId || typeof key !== "string" || !/^[a-z][a-z0-9-]*:[A-Za-z0-9_-]+$/.test(key)) return sendJson(res, 400, { error: "素材媒体标识无效" });
             const data = await queryOne<{ payload: string }>(db, "SELECT payload FROM workspace_data WHERE workspace_id = $1 AND domain = 'assets'", sourceWorkspaceId);
-            if (!data || !sharedAssetsFromPayload(data.payload).some((asset) => (asset.kind === "image" || asset.kind === "material") && asset.data?.storageKey === key)) return sendJson(res, 403, { error: "素材未共享或已被删除" });
+            if (!data || !sharedAssetsFromPayload(data.payload).some((asset) => sharedAssetMediaKey(asset) === key)) return sendJson(res, 403, { error: "素材未共享或已被删除" });
             const file = await queryOne<{ mime_type: string; bytes: number; object_version: string; content_sha256: string }>(db, "SELECT mime_type, bytes, object_version, content_sha256 FROM media_files WHERE workspace_id = $1 AND storage_key = $2", sourceWorkspaceId, key);
             if (!file) return sendJson(res, 404, { error: "媒体不存在" });
             const sourceObjectKey = mediaObjectKey(sourceWorkspaceId, key, file.object_version);

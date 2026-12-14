@@ -5,6 +5,13 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Furniture backgrounds
+
+- With MCP, use `assets_list` with `kind=background`, `scope=builtin` and `tags=["户外","沙发"]`. Preview a match with `assets_get` and `includePreview=true`. Pass `assets_prepare_background`’s `canvasNode` to `canvas_create_node`, or use `reference` and `promptBlock` with `imageIndex=2` after a product photo in the workbench. Verify `saveCopy=true` creates a private copy and viewers can only browse.
+- Open My Assets → Background and preview the Lake Como terrace, Mallorca pool, Paris living room and Copenhagen dining room. Filter by scene and furniture tags. Check that a new asset defaults to Background, then upload an image, edit placement guidance and reload.
+- Choose Use as background from a card and add a product photo in the image workbench. Also try adding the product first, then choosing the scene in the image, video or chat picker. Check the image number, placement guidance, removal and reordering. Verify furniture shape, scale, color and contact shadows in a real model result.
+- Insert a background from the canvas sidebar, reload, and use it with a product image. Check that saved copies, shared media and ZIP imports retain the image and guidance. Built-in backgrounds appear in All and are exported only after saving a workspace copy.
+
 ## AI 助手会话常驻与恢复
 
 - Codex 与 Pi 的当前对话运行时不再按 15/30 分钟空闲强制关闭：在同一工作区保持会话打开，等待超过原空闲时长后继续发送，确认仍是同一线程、历史完整且没有重新初始化。
@@ -89,7 +96,7 @@ description: Implemented changes that still need manual verification
 
 ## Workbench asset picker
 
-- In Image Studio, Video Studio, and the Create composer, switch among All, Text, Image, Material and Palette. Combine keyword and tag filters, change the asset type, then clear the filters. Check all four previews, including a tinted texture, in light and dark themes at a narrow viewport width. Verify that Video Studio's prompt toolbar wraps with its asset picker, settings, and generation controls still clickable.
+- In Image Studio, Video Studio, and the Create composer, switch among All, Text, Image, Background, Material and Palette. Combine keyword and tag filters, change the asset type, then clear the filters. Check all five previews, including a tinted texture, in light and dark themes at a narrow viewport width. Verify that Video Studio's prompt toolbar wraps with its asset picker, settings, and generation controls still clickable.
 - Insert an existing image, an untinted texture, a tinted texture and a palette. Check that the existing media keys are reused and generated references are saved with new keys. Verify that each material or palette adds a matching image label and prompt block, with a single photo composition directive in Image Studio. At the video workbench's nine-image limit, check that an additional asset leaves both the references and prompt unchanged.
 - Isolated Chromium covered all three workbenches, four picker previews, both themes at 390×844, and the video image limit. With the generation worker disabled, Image Studio submitted two retrievable PNG references to a durable task. A fixture browser model script received both image data URLs and the CMF constraints. Live provider behavior and propagation from the Create composer to generation confirmation cards remain pending.
 
@@ -101,15 +108,15 @@ description: Implemented changes that still need manual verification
 ## Asset management
 
 - Switch between the Canvas, Assets, and Prompts tabs to verify aligned headers, filters, list/grid toggling, and flat row actions. Hover over images, text, palettes, materials and prompts to check the centered preview and dismissal. Verify video-node hover playback in the Canvas tab.
-- In My Assets, combine scope, type, tag and keyword filters. Check counts, empty states and type-locked editing. Open details to edit, copy, download or delete. Verify the four supported asset types and rejection of video assets during ZIP import.
-- At 1280px and 1440px, switch among the four creation tabs. Check fixed dialog height, the search placeholder and at least three visible swatch rows. Check enlarged palette, tinted texture, image and text previews in both themes. At 390×844 with touch, verify form scrolling, previews and Save remain accessible.
+- In My Assets, combine scope, type, tag and keyword filters. Check counts, empty states and type-locked editing. Open details to edit, copy, download or delete. Verify the five supported asset types and rejection of video assets during ZIP import.
+- At 1280px and 1440px, switch among the five creation tabs. Check fixed dialog height, the search placeholder and at least three visible swatch rows. Check enlarged palette, tinted texture, image, background and text previews in both themes. At 390×844 with touch, verify form scrolling, previews and Save remain accessible.
 - Earlier isolated Chromium checks with a mocked workspace covered desktop layout, the four hover previews and single-column scrolling and Save validation at 390×844. The new sharing interactions and live-workspace saving await browser acceptance.
 - Search for the same material codes, color names and texture descriptions in My Assets, the canvas sidebar and the picker. Compare the tinted material thumbnail and enlarged preview, and verify palette weights and copied summaries.
 - Import a ZIP and add multiple files from the canvas sidebar. Check that each batch writes the list once, that success waits for the server receipt, and that a conflict or failed save reloads the list. Verify disabled write controls in a viewer workspace and check both themes on a narrow viewport.
 
 ## Cross-workspace asset sharing
 
-- Share text, images, palettes and tinted materials in workspace A. In B, verify source labels, search and previews in My Assets, the canvas sidebar, asset picker and material texture picker. Combine All, This workspace and Shared assets filters and check ownership of published local assets.
+- Share text, images, background references, palettes and tinted materials in workspace A. In B, verify source labels, search and previews in My Assets, the canvas sidebar, asset picker and material texture picker. Combine All, This workspace and Shared assets filters and check ownership of published local assets.
 - Insert a shared image or material in B and verify its copied media after canvas reload, export and tinting. Save a private local copy and check its fresh identity and independent editing. ZIP export includes B-owned assets, and import resets sharing to private.
 - Unshare or delete the source in A, then refresh the list, request its shared media URL and attempt a media copy. Check authenticated reads, workspace membership and viewer write restrictions. Verify foreign edit/delete controls and viewer create, import, sharing, copy and insertion controls.
 - Ask the assistant to list and read assets with `all`, `workspace` and `shared` scopes. Verify owner metadata and `editable`, change `shared` on owned assets and confirm foreign updates/deletes return permission errors.
@@ -343,7 +350,7 @@ description: Implemented changes that still need manual verification
 
 ## Platform MCP management — P1
 
-- Added `platform_get_context`, canvas project/folder management, workspace-owned prompt CRUD, and asset detail/create/update/delete tools. Management calls require `workspaceId`. Prompt searches aggregate external and workspace prompts, and CRUD targets owned prompts. Asset creation and editing cover text, images, palettes and materials. Video assets have been removed from the asset library.
+- Added `platform_get_context`, canvas project/folder management, workspace-owned prompt CRUD, and asset detail/create/update/delete tools. Management calls require `workspaceId`. Prompt searches aggregate external and workspace prompts, and CRUD targets owned prompts. Asset creation and editing cover text, images, background references, palettes and materials. Video assets have been removed from the asset library.
 - Canvas and asset writes return `status: committed`, workspace, domain and revision only after the server responds. Prompt writes wait for their database transaction. Existing `assets_add` now uses the same acknowledged creation path. Failed saves retain the existing draft/conflict handling and never report a commit.
 - Prompt updates/deletes carry the server's opaque, full-precision revision. The server locks and checks the row in the write transaction, rejecting stale requests with 409. Image updates reject deletion/modification during upload. Folder deletion reports the actual cascade; deleting the canvas open in the target tab is rejected.
 - Workspaces are pinned in tab `sessionStorage`; shared `localStorage` only seeds a new tab. Stores must match the active workspace before a management mutation. This prevents another tab's workspace switch from misrouting resource writes and Agent replies. Other tabs still rely on revision conflicts rather than automatic live data refresh.
@@ -463,7 +470,7 @@ description: Implemented changes that still need manual verification
 - 渠道列表切换到火山方舟或自定义视频 API 渠道时，协议名称正常显示，配置页不再因翻译函数未定义而报错。
 - Seedance 参考视频/音频使用本地已保存文件（非公网 URL）时，生成请求能正常读取并提交，不再出现读取函数未定义错误。
 - 设置 → 渠道 → 调用脚本的全屏编辑器布局正常，内容区域撑满视口且无多余内边距。
-- 中文界面术语已统一为「我的素材」「素材库」「视频工作台」「提示词库」「工作区」「剪贴板」，素材页说明列出文本、图片、配色卡和材质。英文提示词入口为「Prompt Library」。
+- 中文界面术语已统一为「我的素材」「素材库」「视频工作台」「提示词库」「工作区」「剪贴板」，素材页说明列出文本、图片、背景参考图、配色卡和材质。英文提示词入口为「Prompt Library」。
 - 工作区登录、创建工作区、多人编辑冲突弹窗已接入中英文案，切换英文后这些流程不再出现硬编码中文。
 - 画布节点悬浮工具栏和快捷键键帽已改用画布主题 token，深色主题下的背景、边框和文字需要实际核对。
 - WebDAV 同步与快照导入进度改用稳定状态键，上传媒体、下载导入媒体、上传清单和清理旧快照等阶段在中英文下均应显示对应文案。

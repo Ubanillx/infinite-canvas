@@ -59,16 +59,16 @@ export async function exportAssets(assets: Asset[], filename: string) {
     const files: AssetExportItem[] = [];
     const zipFiles: { name: string; data: BlobPart }[] = [];
     const exportedKeys = new Set<string>();
-    const materialKeys = collectMaterialTextureKeys(assets);
+    const requiredKeys = collectRequiredMediaKeys(assets);
 
     await Promise.all(
         assets.map(async (asset) => {
-            if (asset.kind !== "image" && asset.kind !== "material") return;
+            if (asset.kind === "text" || asset.kind === "palette") return;
             const storageKey = asset.data.storageKey;
             if (!storageKey || exportedKeys.has(storageKey)) return;
             exportedKeys.add(storageKey);
             const blob = await getImageBlob(storageKey);
-            if (!blob && materialKeys.has(storageKey)) throw new Error("Missing material texture");
+            if (!blob && requiredKeys.has(storageKey)) throw new Error("Missing asset image");
             if (!blob) return;
             const path = `files/${safeFileName(storageKey)}.${fileExtension(blob.type)}`;
             files.push({ storageKey, path, mimeType: blob.type || asset.data.mimeType, bytes: blob.size });
@@ -90,6 +90,7 @@ export async function readAssetPackage(file: File) {
     if (data.assets.some((asset) => !asset || !assetKinds.includes(asset.kind))) throw new Error("Unsupported asset kind");
     for (const asset of data.assets) {
         asset.shared = false;
+        delete (asset as Record<string, unknown>).builtIn;
         delete (asset as Record<string, unknown>).ownerWorkspaceId;
         delete (asset as Record<string, unknown>).ownerWorkspaceName;
         if (asset?.kind === "palette") {
@@ -102,40 +103,42 @@ export async function readAssetPackage(file: File) {
             if (!material || (!asset.data?.storageKey && !asset.data?.dataUrl?.startsWith("data:image/"))) throw new Error("Invalid material asset");
             asset.data.material = { ...material, sourceAssetId: undefined };
         }
+        if (asset.kind === "background" && (!optionalString(asset.placement) || !optionalString(asset.data?.storageKey)
+            || (!asset.data?.storageKey && !asset.data?.dataUrl?.startsWith("data:image/")))) throw new Error("Invalid background asset");
     }
-    const materialKeys = collectMaterialTextureKeys(data.assets);
-    const imageKeys = new Set(data.assets.flatMap((asset) => (asset.kind === "image" || asset.kind === "material") && asset.data.storageKey ? [asset.data.storageKey] : []));
+    const requiredKeys = collectRequiredMediaKeys(data.assets);
+    const imageKeys = new Set(data.assets.flatMap((asset) => asset.kind !== "text" && asset.kind !== "palette" && asset.data.storageKey ? [asset.data.storageKey] : []));
     const filesByKey = new Map(data.files.map((item) => [item.storageKey, item]));
-    if ([...materialKeys].some((key) => !zip.has(filesByKey.get(key)?.path || ""))) throw new Error("Missing material texture");
-    const importedTextures = new Map<string, Awaited<ReturnType<typeof uploadImage>>>();
+    if ([...requiredKeys].some((key) => !zip.has(filesByKey.get(key)?.path || ""))) throw new Error("Missing material texture or background image");
+    const importedImages = new Map<string, Awaited<ReturnType<typeof uploadImage>>>();
     const importedUrls = new Map<string, string>();
     await Promise.all(
         data.files.filter((item) => imageKeys.has(item.storageKey)).map(async (item) => {
             const blob = zip.get(item.path);
             if (!blob) return;
             const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-            if (materialKeys.has(item.storageKey)) importedTextures.set(item.storageKey, await uploadImage(typedBlob));
+            if (requiredKeys.has(item.storageKey)) importedImages.set(item.storageKey, await uploadImage(typedBlob));
             else importedUrls.set(item.storageKey, await setImageBlob(item.storageKey, typedBlob));
         }),
     );
     return Promise.all(data.assets.map(async (asset): Promise<Asset> => {
-        if (asset.kind !== "material" && asset.kind !== "image") return asset;
+        if (asset.kind === "text" || asset.kind === "palette") return asset;
         const key = asset.data.storageKey;
         if (!key && asset.kind === "image") return asset;
-        const image = key ? importedTextures.get(key) : asset.data.dataUrl.startsWith("data:image/") ? await uploadImage(asset.data.dataUrl) : undefined;
+        const image = key ? importedImages.get(key) : asset.data.dataUrl.startsWith("data:image/") ? await uploadImage(asset.data.dataUrl) : undefined;
         if (!image) {
-            if (asset.kind === "material") throw new Error("Missing material texture");
+            if (asset.kind !== "image") throw new Error("Missing material texture or background image");
             const dataUrl = key && importedUrls.get(key);
             if (!dataUrl) return asset;
             return { ...asset, coverUrl: asset.coverUrl === asset.data.dataUrl || asset.coverUrl.startsWith("blob:") ? dataUrl : asset.coverUrl, data: { ...asset.data, dataUrl } };
         }
-        return { ...asset, coverUrl: asset.kind === "material" || asset.coverUrl === asset.data.dataUrl || asset.coverUrl.startsWith("blob:") ? image.url : asset.coverUrl,
+        return { ...asset, coverUrl: asset.kind !== "image" || asset.coverUrl === asset.data.dataUrl || asset.coverUrl.startsWith("blob:") ? image.url : asset.coverUrl,
             data: { ...asset.data, dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } } as Asset;
     }));
 }
 
-function collectMaterialTextureKeys(assets: Asset[]) {
-    return new Set(assets.flatMap((asset) => asset.kind === "material" && asset.data.storageKey ? [asset.data.storageKey] : []));
+function collectRequiredMediaKeys(assets: Asset[]) {
+    return new Set(assets.flatMap((asset) => (asset.kind === "material" || asset.kind === "background") && asset.data.storageKey ? [asset.data.storageKey] : []));
 }
 
 function fileExtension(mimeType: string) {

@@ -33,12 +33,13 @@ mock.module("localforage", () => ({ default: { createInstance: ({ storeName }: {
 }) } }));
 mock.module("../../src/stores/canvas/use-canvas-store", () => ({ useCanvasStore, flushCanvasSave: () => canvasCommit() }));
 mock.module("../../src/stores/use-asset-store", () => ({
-    useAssetStore, assetKinds: ["text", "image", "material", "palette"], assetCoverUrl: (item: AssetDraft) => item.coverUrl,
+    useAssetStore, assetKinds: ["text", "image", "background", "material", "palette"], assetCoverUrl: (item: AssetDraft) => item.coverUrl,
     getVisibleAssets: () => [...assetState.assets, ...assetState.sharedAssets],
     useVisibleAssets: () => [...assetState.assets, ...assetState.sharedAssets],
     isOwnAsset: (item: Asset) => !item.ownerWorkspaceId || item.ownerWorkspaceId === activeWorkspace.id,
 }));
 mock.module("../../src/services/image-storage", () => ({
+    getImageBlob: async () => null,
     uploadImage: () => imageUpload(), resolveImageUrl: async (_key: string, url: string) => url,
     previewUrlFor: () => undefined, subscribeImagePreviews: () => () => {}, imageToDataUrl: async () => "",
 }));
@@ -275,6 +276,23 @@ describe("agent CMF", () => {
             await expect(runResourceTool("assets_create", { ...target, kind: "palette", title: "Invalid", palette: { swatches: invalid } })).rejects.toThrow("palette");
         }
         expect(assetState.assets).toHaveLength(1);
+    });
+
+    test("background references keep placement guidance when changing images", async () => {
+        const scene = { ...target, title: "花园", storageKey: "image:source", placement: "靠墙摆放", tags: ["户外", "沙发"] };
+        await expect(runResourceTool("assets_create", { ...scene, kind: "image" })).rejects.toThrow("不匹配");
+        await runResourceTool("assets_create", { ...scene, kind: "background" });
+        await runResourceTool("assets_update", { ...target, assetId: "asset-1", placement: "靠窗摆放" });
+        await runResourceTool("assets_update", { ...target, assetId: "asset-1", storageKey: "image:source" });
+        expect(await runResourceTool("assets_list", { ...target, kind: "background", keyword: "靠窗" })).toMatchObject({ total: 1, items: [{ placement: "靠窗摆放" }] });
+        expect(await runResourceTool("assets_list", { ...target, kind: "background", tags: ["户外", "餐桌"] })).toMatchObject({ total: 0 });
+        const selection = { ...target, assetId: "asset-1", imageIndex: 2 };
+        const prepared = await runResourceTool("assets_prepare_background", selection);
+        expect(prepared).toMatchObject({ status: "stored", reference: { storageKey: "image:1" }, promptBlock: expect.stringContaining("靠窗摆放"),
+            canvasNode: { nodeType: "image", metadata: { storageKey: "image:1", backgroundReference: { tags: scene.tags, placement: "靠窗摆放" } } } });
+        expect(assetState.assets).toHaveLength(1);
+        activeWorkspace = { ...workspace, role: "viewer" };
+        await expect(runResourceTool("assets_prepare_background", selection)).rejects.toThrow("只读");
     });
 
     test("imports material textures, indexes descriptions, merges partial edits and replaces textures", async () => {

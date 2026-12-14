@@ -1,6 +1,7 @@
 import type { AiTextMessage } from "@/services/api/image";
 import i18n from "@/i18n";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
+import { formatBackgroundPromptBlock } from "@/lib/assets/backgrounds";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -33,6 +34,7 @@ type NodeGenerationResourceInput = {
     video?: ReferenceVideo;
     audio?: ReferenceAudio;
     companionText?: (label: string) => string;
+    isBackground?: boolean;
     materialTintHex?: string;
     swatches?: PaletteSwatch[];
 };
@@ -74,7 +76,7 @@ function buildDirectGenerationContext(resourceInputs: NodeGenerationResourceInpu
     const referenceImages = resourceInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const companionTextBlocks = resourceInputs.filter((input) => input.image).flatMap((input, index) =>
         input.companionText ? [input.companionText(generationLabel("image", index + imageLabelOffset))] : []);
-    if (mode === "image" && resourceInputs.some((input) => input.companionText)) companionTextBlocks.push(formatCmfCompositionDirective());
+    if (mode === "image" && resourceInputs.some((input) => input.companionText && !input.isBackground)) companionTextBlocks.push(formatCmfCompositionDirective());
     const referenceVideos = resourceInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = resourceInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));
 
@@ -112,7 +114,7 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
                 if (!label) {
                     label = generationLabel(resource.type, counts[resource.type]++);
                     labelByNodeId.set(resource.nodeId, label);
-                    if (resource.companionText) hasCmfCompanion = true;
+                    if (resource.companionText && !resource.isBackground) hasCmfCompanion = true;
                     if (resource.type !== "text") selectedInputs.push(resource);
                     const block = resource.type === "text" ? textBlock(label, resource.text || "") : resource.companionText?.(label);
                     if (block && (!resource.companionText || !hasCompanionBlock(prompt, block))) textBlocks.push(block);
@@ -124,8 +126,12 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
         lastIndex = match.index + match[0].length;
     }
 
-    // A plain prompt still uses connected CMF cards. Explicit mentions select and order resources.
-    if (!lastIndex) return buildDirectGenerationContext(flattenGenerationInputs(inputs).filter((input) => input.companionText), prompt, 0, mode);
+    // A background needs its connected product images. Explicit mentions still select and order resources.
+    if (!lastIndex) {
+        const connected = flattenGenerationInputs(inputs);
+        const hasBackground = connected.some((input) => input.isBackground);
+        return buildDirectGenerationContext(connected.filter((input) => input.companionText || (hasBackground && input.image)), prompt, 0, mode);
+    }
     nextPrompt += prompt.slice(lastIndex);
     if (mode === "image" && hasCmfCompanion) {
         const directive = formatCmfCompositionDirective();
@@ -197,6 +203,10 @@ function readNodeGenerationResource(node: CanvasNodeData, nodes: CanvasNodeData[
         }];
     }
     const image = readReferenceImage(node);
+    const scene = metadata?.backgroundReference;
+    if (image && scene) return [{ ...base, type: "image", image, isBackground: true,
+        companionText: (label) => formatBackgroundPromptBlock(label, node.title, scene.placement),
+    }];
     if (image) return [{ nodeId: node.id, type: "image", title: node.title, image }];
     const video = readReferenceVideo(node);
     if (video) return [{ nodeId: node.id, type: "video", title: node.title, video }];

@@ -5,6 +5,7 @@ import zhCN from "../src/i18n/locales/zh-CN";
 import type { Asset, AssetDraft, MaterialAsset, PaletteAsset, SharedAsset } from "../src/stores/use-asset-store";
 import { workspaceStorageKey } from "../src/lib/workspace";
 import { createZip } from "../src/lib/zip";
+import { backgroundPresets, formatBackgroundPromptBlock, syncBackgroundPrompt } from "../src/lib/assets/backgrounds";
 
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 if (!originalStorage) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
@@ -298,7 +299,7 @@ test("video packages are rejected before any media upload", async () => {
 });
 
 test("asset kinds and loaded records exclude video", async () => {
-    expect(assetKinds).toEqual(["text", "image", "material", "palette"]);
+    expect(assetKinds).toEqual(["text", "image", "background", "material", "palette"]);
     remote = [{ ...text("Retained"), ...timestamps, id: "text" }, { kind: "video", id: "old" } as unknown as Asset];
     await useAssetStore.persist.rehydrate();
     expect(useAssetStore.getState().assets.map(({ id }) => id)).toEqual(["text"]);
@@ -309,7 +310,7 @@ test("shared loading stays in memory and never enters an own persistence payload
     shared = [sharedMaterial()];
     await useAssetStore.getState().loadSharedAssets();
     expect(requests).toEqual(["SHARED"]);
-    expect(getVisibleAssets()).toEqual(shared);
+    expect(getVisibleAssets()).toEqual([...shared, ...backgroundPresets]);
     expect(useAssetStore.getState().assets).toEqual([]);
     await useAssetStore.getState().addAssetsAndSave([{ ...text("Own"), ownerWorkspaceId: workspaceId, ownerWorkspaceName: "Test" }]);
     expect(remote).toHaveLength(1);
@@ -320,6 +321,38 @@ test("shared loading stays in memory and never enters an own persistence payload
     expect(await useAssetStore.getState().updateAssetAndSave("mat", { title: "Forbidden" })).toMatchObject({ ok: false });
     expect(await useAssetStore.getState().removeAssetAndSave("mat")).toMatchObject({ ok: false });
     expect(requests).toEqual(["SHARED", "PUT"]);
+});
+
+test("backgrounds have a separate gallery and only private copies persist after reload", async () => {
+    expect(backgroundPresets.every((asset) => asset.kind === "background" && asset.builtIn && asset.tags.includes("欧洲系列"))).toBe(true);
+    expect((await useAssetStore.getState().addAssetsAndSave(backgroundPresets)).ok).toBe(false);
+    const { builtIn, ...scene } = backgroundPresets[0];
+    const data = { ...scene.data, dataUrl: "blob:temp", storageKey: "image:scene" };
+    expect((await useAssetStore.getState().addAssetsAndSave([{ ...scene, data, coverUrl: data.dataUrl }])).ok).toBe(true);
+    expect(remote).toMatchObject([{ kind: "background", coverUrl: "", data: { dataUrl: "", storageKey: "image:scene" } }]);
+    await useAssetStore.persist.rehydrate();
+    const saved = useAssetStore.getState().assets[0];
+    expect(assetCoverUrl(saved)).toContain(`/api/media/blob/image%3Ascene?workspaceId=${workspaceId}`);
+    expect(assetSearchText(saved)).toContain(scene.placement!);
+    expect(assetMatchesTags(saved, ["户外", "沙发"])).toBe(true);
+    expect(await prepareAssetInsertPayload(saved)).toMatchObject({ kind: "background", placement: scene.placement, data: { storageKey: "image:scene" } });
+});
+
+test("moving and removing a background updates its generated block and preserves the product brief", () => {
+    const label = (i: number) => `图片${i + 1}`;
+    const product = {}, scene = {};
+    const brief = "保留图片1的编织细节";
+    const block = (i: number) => formatBackgroundPromptBlock(label(i), "客厅", "靠窗摆放");
+    const prompt = `${brief}\n\n${block(1)}`;
+    const moved = syncBackgroundPrompt(prompt, [product, scene], [scene, product], label);
+    expect(moved).toBe(`${brief}\n\n${block(0)}`);
+    expect(syncBackgroundPrompt(moved, [scene, product], [product], label)).toBe(brief);
+    expect(syncBackgroundPrompt(prompt, [product, scene], [scene], label)).toBe(moved);
+    expect(syncBackgroundPrompt(prompt, [product, scene], [product, {}], label)).toBe(prompt);
+    const palette = {};
+    const mixed = `${prompt}\n\n【配色约束｜图片3｜象牙白】\n图片3的 C1：白色`;
+    expect(syncBackgroundPrompt(mixed, [product, scene, palette], [product, palette], label)).toBe(`${brief}\n\n【配色约束｜图片2｜象牙白】\n图片2的 C1：白色`);
+    expect(syncBackgroundPrompt(`${prompt}\n补充文字`, [product, scene], [product], label)).toBe(`${brief}\n\n补充文字`);
 });
 
 test("shared material previews use the source URL and insertion copies media to the active workspace", async () => {

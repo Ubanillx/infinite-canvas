@@ -35,6 +35,7 @@ test("平台管理工具在画布库也可分发，并原样返回服务端提�
         ["assets_list", target],
         ["assets_add", { ...target, kind: "text", title: "Text", content: "Content" }],
         ["assets_get", { ...target, assetId: "asset" }],
+        ["assets_prepare_background", { ...target, assetId: "background:lake-como", imageIndex: 2 }],
         ["assets_create", { ...target, kind: "image", title: "Image", imageUrl: "https://example.com/image.png" }],
         ["assets_update", { ...target, assetId: "asset", note: "Updated" }],
         ["assets_delete", { ...target, assetId: "asset" }],

@@ -2228,11 +2228,12 @@ function InfiniteCanvasPage() {
             if (node.type !== CanvasNodeType.Image) return;
             if (!node.metadata?.content) return message.error(t("canvas.projectPage.noImageToSave"));
             const dataUrl = node.metadata.storageKey ? "" : node.metadata.content;
+            const scene = node.metadata.backgroundReference;
             await saveAsset({
-                kind: "image",
-                title: node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage"),
+                ...(scene ? { kind: "background" as const, title: node.title, placement: scene.placement } :
+                    { kind: "image" as const, title: node.metadata.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage") }),
                 coverUrl: node.metadata.content,
-                tags: [],
+                tags: scene?.tags || [],
                 source: "Canvas",
                 data: {
                     dataUrl,
@@ -3451,6 +3452,18 @@ function InfiniteCanvasPage() {
         (payload: InsertAssetPayload) => {
             if (payload.kind === "text") {
                 insertAssistantText(payload.content, payload.title);
+            } else if (payload.kind === "background") {
+                const { data, placement, tags } = payload;
+                const center = getCanvasCenter();
+                const size = fitNodeSize(data.width, data.height);
+                const node = createCanvasNode(CanvasNodeType.Image, center, {
+                    ...imageMetadata({ ...data, url: data.dataUrl }), backgroundReference: { placement, tags },
+                });
+                const position = { x: center.x - size.width / 2, y: center.y - size.height / 2 };
+                setNodes((previous) => appendPlacedNodes(previous, [{ ...node, ...size, position, title: payload.title }]));
+                setSelectedNodeIds(new Set([node.id]));
+                setSelectedConnectionId(null);
+                setDialogNodeId(node.id);
             } else if (payload.kind === "palette" || payload.kind === "material") {
                 const node = payload.kind === "palette" ? createCanvasNode(CanvasNodeType.Palette, getCanvasCenter(), { palette: payload.data })
                     : createCanvasNode(CanvasNodeType.Material, getCanvasCenter(), { content: payload.data.dataUrl, storageKey: payload.data.storageKey, naturalWidth: payload.data.width, naturalHeight: payload.data.height, bytes: payload.data.bytes, mimeType: payload.data.mimeType, status: "success", material: { ...payload.data.material, sourceAssetId: payload.assetId } });

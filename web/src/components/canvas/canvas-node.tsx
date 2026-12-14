@@ -411,7 +411,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                                 setIsEditingTitle(true);
                             }}
                         >
-                            {data.title || t("canvas.node.untitled")}
+                            {data.metadata?.backgroundReference && `${t("assets.kinds.background")} · `}{data.title || t("canvas.node.untitled")}
                         </button>
                     )}
                 </div>

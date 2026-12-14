@@ -11,6 +11,7 @@ import { ReferenceOrderButtons } from "@/components/workbench/reference-order-bu
 import { moveListItem } from "@/lib/utils";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
+import { syncBackgroundPrompt } from "@/lib/assets/backgrounds";
 import { ModelPicker } from "@/components/model-picker";
 import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { VideoSettingsPanel, normalizeVideoResolutionValue, normalizeVideoSizeValue, videoModeLabel, videoSecondsLabel, videoSizeLabel } from "@/components/video-settings-panel";
@@ -103,7 +104,12 @@ export default function VideoPage() {
     const [{ prompt, references, assetLimitReached }, setDraft] = useState({ prompt: "", references: [] as ReferenceImage[], assetLimitReached: false });
     const setPrompt = (prompt: string) => setDraft((draft) => ({ ...draft, prompt }));
     const setReferences = (next: ReferenceImage[] | ((value: ReferenceImage[]) => ReferenceImage[])) =>
-        setDraft((draft) => ({ ...draft, references: typeof next === "function" ? next(draft.references) : next }));
+        setDraft((draft) => {
+            if (typeof next !== "function") return { ...draft, references: next };
+            const references = next(draft.references);
+            const prompt = syncBackgroundPrompt(draft.prompt, draft.references, references, (i) => seedanceReferenceLabel("image", i));
+            return { ...draft, prompt, references };
+        });
     const [videoReferences, setVideoReferences] = useState<ReferenceVideo[]>([]);
     const [audioReferences, setAudioReferences] = useState<ReferenceAudio[]>([]);
     const [results, setResults] = useState<GenerationResult[]>([]);

@@ -3,6 +3,7 @@ import { persist, type PersistStorage, type StorageValue } from "zustand/middlew
 
 import { nanoid } from "nanoid";
 import { useEffect, useMemo } from "react";
+import { backgroundPresets } from "@/lib/assets/backgrounds";
 import { localForageStorage } from "@/lib/localforage-storage";
 import { workspaceStorageKey, getActiveWorkspace } from "@/lib/workspace";
 import { loadWorkspaceData, saveWorkspaceData, type WorkspaceDataCommit } from "@/services/workspace-data";
@@ -10,18 +11,19 @@ import { cleanupUnusedImages, previewUrlFor, uploadImage } from "@/services/imag
 import { listSharedAssets } from "@/services/api/assets";
 import type { CanvasMaterialData, CanvasPaletteData } from "@/types/canvas";
 
-export type AssetKind = "text" | "image" | "material" | "palette";
+export const assetKinds = ["text", "image", "background", "material", "palette"] as const;
+export type AssetKind = (typeof assetKinds)[number];
 export type TextAsset = AssetBase<"text"> & { data: { content: string } };
 export type ImageAsset = AssetBase<"image"> & { data: { dataUrl: string; storageKey?: string; width: number; height: number; bytes: number; mimeType: string } };
+export type BackgroundAsset = AssetBase<"background"> & { data: ImageAsset["data"]; placement?: string };
 export type MaterialAsset = AssetBase<"material"> & { data: ImageAsset["data"] & { material: CanvasMaterialData } };
 export type PaletteAsset = AssetBase<"palette"> & { data: CanvasPaletteData };
-export type Asset = TextAsset | ImageAsset | MaterialAsset | PaletteAsset;
+export type Asset = TextAsset | ImageAsset | BackgroundAsset | MaterialAsset | PaletteAsset;
 export type SharedAsset = Asset & { shared: true; ownerWorkspaceId: string; ownerWorkspaceName: string };
 export type AssetDraft<T extends Asset = Asset> = T extends Asset ? Omit<T, "id" | "createdAt" | "updatedAt"> : never;
 export type AssetMutationResult =
     | { ok: true; ids?: string[]; count?: number; commit?: WorkspaceDataCommit }
     | { ok: false; reason: "readonly" | "conflict" | "error"; message?: string };
-export const assetKinds = ["text", "image", "material", "palette"] as const satisfies readonly AssetKind[];
 
 type AssetBase<T extends AssetKind> = {
     id: string;
@@ -34,6 +36,7 @@ type AssetBase<T extends AssetKind> = {
     createdAt: string;
     updatedAt: string;
     metadata?: Record<string, unknown>;
+    readonly builtIn?: true;
     shared?: boolean;
     readonly ownerWorkspaceId?: string;
     readonly ownerWorkspaceName?: string;
@@ -59,18 +62,18 @@ type AssetStore = {
 // 卡片用缩略图渲染，自定义封面（远程地址或单独上传的封面）保持原样。
 export function assetCoverUrl(asset: AssetDraft) {
     if (!isOwnAsset(asset)) return asset.coverUrl;
-    if (asset.kind === "material") return previewUrlFor(asset.data.storageKey) || asset.data.dataUrl || asset.coverUrl;
+    if (asset.kind === "material" || asset.kind === "background") return previewUrlFor(asset.data.storageKey) || asset.data.dataUrl || asset.coverUrl;
     if (asset.kind === "image") return asset.coverUrl && asset.coverUrl !== asset.data.dataUrl ? asset.coverUrl : previewUrlFor(asset.data.storageKey) || asset.data.dataUrl;
     return asset.coverUrl;
 }
 
-export function isOwnAsset(asset: Pick<Asset, "ownerWorkspaceId">, workspaceId = getActiveWorkspace()?.id) {
-    return !asset.ownerWorkspaceId || asset.ownerWorkspaceId === workspaceId;
+export function isOwnAsset(asset: Pick<Asset, "ownerWorkspaceId" | "builtIn">, workspaceId = getActiveWorkspace()?.id) {
+    return !asset.builtIn && (!asset.ownerWorkspaceId || asset.ownerWorkspaceId === workspaceId);
 }
 
 export function getVisibleAssets() {
     const { assets, sharedAssets } = useAssetStore.getState();
-    return [...assets, ...sharedAssets];
+    return [...assets, ...sharedAssets, ...backgroundPresets];
 }
 
 export function useVisibleAssets() {
@@ -78,7 +81,7 @@ export function useVisibleAssets() {
     const sharedAssets = useAssetStore((state) => state.sharedAssets);
     const load = useAssetStore((state) => state.loadSharedAssets);
     useEffect(() => { void load().catch(console.error); }, [load]);
-    return useMemo(() => [...assets, ...sharedAssets], [assets, sharedAssets]);
+    return useMemo(() => [...assets, ...sharedAssets, ...backgroundPresets], [assets, sharedAssets]);
 }
 
 function ownAssets(assets: Asset[]) {
@@ -90,10 +93,10 @@ type PersistedAssets = Pick<AssetStore, "assets">;
 
 function persistAssets(name: string, value: StorageValue<PersistedAssets>, explicit = false) {
     const assets = ownAssets(value.state.assets).map((asset) => {
-        if (asset.kind !== "image" && asset.kind !== "material") return asset;
+        if (asset.kind === "text" || asset.kind === "palette") return asset;
         if (!asset.data.storageKey) return asset;
         const coverUrl = asset.coverUrl.startsWith("blob:") || asset.coverUrl.startsWith("/api/media/blob/") ? "" : asset.coverUrl;
-        return asset.kind === "material" ? { ...asset, coverUrl: "", data: { ...asset.data, dataUrl: "" } } : { ...asset, coverUrl, data: { ...asset.data, dataUrl: "" } };
+        return { ...asset, coverUrl: asset.kind === "image" ? coverUrl : "", data: { ...asset.data, dataUrl: "" } };
     });
     const write = saveWorkspaceData("assets", { ...value, state: { assets } }, explicit ? { retryable: false, reconcileLostResponse: true } : undefined);
     void write.then(() => localForageStorage.removeItem(name)).catch(() => undefined);
@@ -109,7 +112,7 @@ function storedMediaUrl(storageKey: string) {
 async function resolveStoredAssets(assets: Asset[], readOnly: boolean): Promise<Asset[]> {
     return Promise.all(
         ownAssets(assets).map(async (asset): Promise<Asset> => {
-            if (asset.kind !== "image" && asset.kind !== "material") return asset;
+            if (asset.kind === "text" || asset.kind === "palette") return asset;
             if (asset.data.storageKey) {
                 const dataUrl = storedMediaUrl(asset.data.storageKey);
                 const coverUrl = !asset.coverUrl || asset.coverUrl.startsWith("blob:") || asset.coverUrl === asset.data.dataUrl ? dataUrl : asset.coverUrl;
@@ -144,7 +147,7 @@ const assetStorage: PersistStorage<PersistedAssets> = {
     removeItem: (name) => localForageStorage.removeItem(name),
 };
 
-function withAssetImage<T extends ImageAsset | MaterialAsset>(asset: T, patch: Partial<ImageAsset["data"]>, coverUrl: string): T {
+function withAssetImage<T extends ImageAsset | BackgroundAsset | MaterialAsset>(asset: T, patch: Partial<ImageAsset["data"]>, coverUrl: string): T {
     return { ...asset, coverUrl, data: { ...asset.data, ...patch } };
 }
 

@@ -1,4 +1,5 @@
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
+import { formatBackgroundPromptBlock } from "@/lib/assets/backgrounds";
 import i18n from "@/i18n";
 import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import { getNodeDefinition, getNodePluginId } from "@/lib/canvas/node-registry";
@@ -260,6 +261,9 @@ export function getGroupResourceNodes(groupId: string, nodes: CanvasNodeData[]) 
 }
 
 export function formatNodeCompanionText(node: CanvasNodeData, label: string, kind: CanvasResourceKind, allNodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    if (node.type === CanvasNodeType.Image && node.metadata?.backgroundReference) {
+        return formatBackgroundPromptBlock(label, node.title, node.metadata.backgroundReference.placement);
+    }
     const palette = node.type === CanvasNodeType.Palette ? node.metadata?.palette : undefined;
     const material = node.type === CanvasNodeType.Material ? node.metadata?.material : undefined;
     if (palette) return formatPalettePromptBlock(label, node.title, palette);

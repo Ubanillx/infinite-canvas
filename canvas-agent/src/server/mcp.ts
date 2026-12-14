@@ -4,7 +4,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@model
 import { zodToJsonSchema } from "zod-to-json-schema";
 
 import { toolDescriptions, toolInputSchemas, toolNames, type ToolName } from "../canvas/schemas.js";
-import { isToolName, parseToolInput } from "../canvas/tools.js";
+import { isToolName, parseToolInput, toolResultContent } from "../canvas/tools.js";
 import { SHARED_AGENT_PROMPT, loadConfig, normalizeUuid, type CanvasAgentConfig, VERSION } from "../config.js";
 import { runtimeScopeFromCwd, type CodexWorkspaceScope } from "../agent/codex-client.js";
 
@@ -25,7 +25,9 @@ export function createMcpServer(config: CanvasAgentConfig) {
         try {
             if (!isToolName(name)) throw new Error(`未知工具：${name}`);
             const result = await postCanvasAgentTool(config, name, parseToolInput(name, input));
-            return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }], ...(result && typeof result === "object" && !Array.isArray(result) ? { structuredContent: result as Record<string, unknown> } : {}) };
+            const { detail, image } = toolResultContent(name, result);
+            const content = [{ type: "text" as const, text: JSON.stringify(detail, null, 2) }, ...(image ? [image] : [])];
+            return { content, ...(detail && typeof detail === "object" && !Array.isArray(detail) ? { structuredContent: detail as Record<string, unknown> } : {}) };
         } catch (error) {
             return { isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] };
         }

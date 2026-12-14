@@ -44,22 +44,24 @@ function PickerCard({ asset, onPreview, onInsert, disabled }: { asset: Asset; on
     const { t } = useTranslation();
     const { coverSrc } = useAssetVisualPreview(asset);
     return (
-        <div className="group overflow-hidden rounded-lg border border-border bg-card">
-            <button type="button" className="block w-full text-left transition hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:outline-none" onClick={onPreview} aria-label={`${t("canvas.sidePanel.preview")}：${asset.title}`}>
+        <div className="group flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
+            <button type="button" className="flex w-full flex-1 flex-col text-left transition hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring" onClick={onPreview} aria-label={`${t("canvas.sidePanel.preview")}：${asset.title}`}>
                 {asset.kind === "palette" ? <PaletteStrip swatches={asset.data.swatches} className="aspect-[4/3] w-full" /> : coverSrc ? (
-                    <img src={coverSrc} alt="" loading="lazy" decoding="async" className="aspect-[4/3] w-full object-cover" />
+                    <img src={coverSrc} alt="" loading="lazy" decoding="async" className={asset.kind === "background" ? "aspect-[3/2] w-full bg-muted object-contain" : "aspect-[4/3] w-full object-cover"} />
                 ) : (
-                    <div className="flex aspect-[4/3] items-center justify-center bg-muted p-3 text-center text-xs leading-5 text-muted-foreground">{asset.title}</div>
+                    <div className="flex aspect-[4/3] w-full items-center justify-center bg-muted p-3 text-center text-xs leading-5 text-muted-foreground">{asset.title}</div>
                 )}
-                <div className="flex items-center justify-between gap-2 p-2.5">
-                    <span className="line-clamp-1 text-xs font-medium text-foreground">{asset.title}</span>
+                <div className="flex w-full items-center justify-between gap-2 p-2.5">
+                    <span className="line-clamp-2 min-w-0 wrap-anywhere text-xs font-medium text-foreground" title={asset.title}>{asset.title}</span>
                     <Tag className="m-0 shrink-0 text-[10px]">{t(`assets.kinds.${asset.kind}`)}</Tag>
                 </div>
-                {asset.ownerWorkspaceName && <p className="truncate px-2.5 pb-2 text-[11px] text-muted-foreground">{t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}</p>}
+                {asset.kind === "background" && Boolean(asset.tags?.length) && <p className="w-full truncate px-2.5 pb-2 text-xs text-muted-foreground">{asset.tags.slice(0, 3).join(" · ")}</p>}
+                {asset.kind === "background" && asset.placement && <p className="mx-2.5 mb-2.5 line-clamp-2 break-words text-xs leading-5 text-muted-foreground">{asset.placement}</p>}
+                {asset.ownerWorkspaceName && <p className="w-full truncate px-2.5 pb-2 text-[11px] text-muted-foreground">{t("assets.sharedFrom", { name: asset.ownerWorkspaceName })}</p>}
                 {asset.kind === "material" && <div className="px-2.5 pb-2.5 text-muted-foreground"><MaterialDetails material={asset.data.material} tint={asset.data.material.dyeable ? asset.data.material.tintColor : undefined} /></div>}
             </button>
             <div className="border-t border-border p-2">
-                <button type="button" disabled={disabled} onClick={onInsert} className="h-8 w-full rounded-md text-xs font-medium text-foreground transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">{t("canvas.assetPicker.insert")}</button>
+                <button type="button" disabled={disabled} onClick={onInsert} className="min-h-8 w-full rounded-md text-xs font-medium text-foreground transition hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">{t(asset.kind === "background" ? "assets.useBackground" : "canvas.assetPicker.insert")}</button>
             </div>
         </div>
     );
@@ -74,7 +76,10 @@ function MyAssetsTab({ onInsert, inserting, flat }: { onInsert: (asset: Asset) =
     const [tagFilter, setTagFilter] = useState<string[]>([]);
     const [page, setPage] = useState(1);
     const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
-    const tags = useMemo(() => [...new Set([...assets.flatMap((asset) => asset.tags || []), ...tagFilter])].sort(), [assets, tagFilter]);
+    const tags = useMemo(() => {
+        const source = kindFilter === "background" ? assets.filter((asset) => asset.kind === "background") : assets;
+        return [...new Set([...source.flatMap((asset) => asset.tags || []), ...tagFilter])].sort();
+    }, [assets, kindFilter, tagFilter]);
 
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
@@ -87,7 +92,7 @@ function MyAssetsTab({ onInsert, inserting, flat }: { onInsert: (asset: Asset) =
     const visible = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
     const hasFilters = Boolean(keyword.trim() || kindFilter !== "all" || tagFilter.length);
 
-    const imageAsset = previewAsset?.kind === "image" || previewAsset?.kind === "material" ? previewAsset : null;
+    const imageAsset = previewAsset && previewAsset.kind !== "text" && previewAsset.kind !== "palette" ? previewAsset : null;
     const { previewSrc } = useAssetVisualPreview(previewAsset);
 
     return (
@@ -112,7 +117,7 @@ function MyAssetsTab({ onInsert, inserting, flat }: { onInsert: (asset: Asset) =
                         value={tagFilter} options={tags.map((tag) => ({ label: tag, value: tag }))}
                         onChange={(next) => { setPage(1); setTagFilter(next); }} />
                 </div>
-                <div role="group" aria-label={t("assets.type")} className="flex flex-wrap gap-1.5">
+                <div role="group" aria-label={t("assets.type")} className="grid grid-cols-3 gap-1.5 sm:flex sm:flex-wrap">
                     {kindOptions.map((option) => (
                         <button
                             type="button"
@@ -131,8 +136,9 @@ function MyAssetsTab({ onInsert, inserting, flat }: { onInsert: (asset: Asset) =
             </div>
 
             <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto pr-1">
+                {kindFilter === "background" && flat && visible.length > 0 && <p className="mb-3 text-xs leading-5 text-muted-foreground">{t("assets.backgroundUsage")}</p>}
                 {visible.length ? (
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className={`grid gap-3 ${kindFilter === "background" ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4" : "grid-cols-2 sm:grid-cols-4"}`}>
                         {visible.map((asset) => (
                             <PickerCard key={`${asset.ownerWorkspaceId || "own"}:${asset.id}`} asset={asset} disabled={inserting || readOnly} onPreview={() => setPreviewAsset(asset)} onInsert={() => void onInsert(asset)} />
                         ))}

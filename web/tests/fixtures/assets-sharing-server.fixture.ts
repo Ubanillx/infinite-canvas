@@ -119,6 +119,13 @@ test("list filters private and video records and replaces foreign media URLs", a
     expect(result.json().items.map((item: any) => item.id)).toEqual(["image", "text", "material"]);
 });
 
+test("a shared background uses the source preview and can be copied independently of regular images", async () => {
+    assets = [{ ...image, id: "pool", kind: "background", placement: "沿泳池摆放" }];
+    expect((await request()).json().items).toMatchObject([{ kind: "background", placement: "沿泳池摆放", coverUrl: path, data: { dataUrl: path } }]);
+    expect((await request(path)).status).toBe(200);
+    expect((await copy()).status).toBe(200);
+});
+
 test("GET and HEAD stream only the source workspace object with security headers", async () => {
     const result = await request(path);
     expect(result.status).toBe(200);

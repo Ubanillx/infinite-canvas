@@ -2,7 +2,13 @@ import { uploadImage } from "@/services/image-storage";
 import { readAgentMedia } from "@/services/api/agent-media";
 import { flushCanvasSave, useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
 import { assetKinds, getVisibleAssets, isOwnAsset, useAssetStore, type Asset, type AssetDraft, type AssetMutationResult, type ImageAsset } from "@/stores/use-asset-store";
-import { assetSearchText } from "@/lib/assets/asset-helpers";
+import { assetMatchesTags, assetSearchText, copyAssetToWorkspace, prepareAssetForWorkspace } from "@/lib/assets/asset-helpers";
+import { formatBackgroundPromptBlock } from "@/lib/assets/backgrounds";
+import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
+import { imageReferenceLabel } from "@/lib/image-reference-prompt";
+import { createImageThumbnail } from "@/lib/image-thumbnail";
+import { readFileAsDataUrl } from "@/lib/image-utils";
+import { readRemoteMediaBlob } from "@/services/api/remote-media";
 import { mergeAgentMaterial, normalizeAgentPalette, readAgentMaterial, readAgentMaterialPatch } from "@/lib/agent/agent-cmf-data";
 import { assertAgentWorkspace, requireAgentWorkspace } from "@/lib/agent/agent-tool-context";
 import { getActiveWorkspace, workspaceStorageKey } from "@/lib/workspace";
@@ -10,7 +16,7 @@ import { getActiveWorkspace, workspaceStorageKey } from "@/lib/workspace";
 export const RESOURCE_TOOL_NAMES = [
     "canvas_list_projects", "canvas_get_project", "canvas_create_project", "canvas_update_project", "canvas_delete_project",
     "canvas_list_folders", "canvas_create_folder", "canvas_update_folder", "canvas_delete_folder",
-    "assets_list", "assets_get", "assets_create", "assets_update", "assets_delete",
+    "assets_list", "assets_get", "assets_prepare_background", "assets_create", "assets_update", "assets_delete",
 ] as const;
 
 export type ResourceToolName = (typeof RESOURCE_TOOL_NAMES)[number];
@@ -78,6 +84,7 @@ function asset(id: string, write = false) {
     assets();
     const found = getVisibleAssets().find((item) => item.id === id && assetKinds.includes(item.kind));
     if (!found) throw new Error("素材不存在");
+    if (write && found.builtIn) throw new Error("内置背景为只读，请先保存到本工作区");
     if (write && !isOwnAsset(found)) throw new Error("共享素材属于其他工作区，不能修改或删除");
     return found;
 }
@@ -104,9 +111,14 @@ function projectSummary(item: ReturnType<typeof project>) {
 function assetSummary(item: Asset) {
     return {
         id: item.id, kind: item.kind, title: item.title, tags: item.tags, source: item.source, note: item.note, createdAt: item.createdAt, updatedAt: item.updatedAt, coverUrl: item.coverUrl || undefined,
-        shared: item.shared === true, ownerWorkspaceId: item.ownerWorkspaceId || getActiveWorkspace()?.id, ownerWorkspaceName: item.ownerWorkspaceName || getActiveWorkspace()?.name,
+        shared: item.shared === true, ownerWorkspaceId: item.builtIn ? undefined : item.ownerWorkspaceId || getActiveWorkspace()?.id,
+        ownerWorkspaceName: item.builtIn ? undefined : item.ownerWorkspaceName || getActiveWorkspace()?.name,
         editable: isOwnAsset(item) && getActiveWorkspace()?.role !== "viewer",
         content: item.kind === "text" ? item.data.content : undefined,
+        ...(item.kind === "background" ? {
+            builtIn: Boolean(item.builtIn), placement: item.placement, width: item.data.width, height: item.data.height,
+            storageKey: isOwnAsset(item) ? item.data.storageKey : undefined,
+        } : {}),
         ...(item.kind === "palette" ? { palette: { swatchCount: item.data.swatches.length, note: item.data.note, swatches: item.data.swatches } } : {}),
         ...(item.kind === "material" ? { material: { ...item.data.material, storageKey: item.data.storageKey } } : {}),
     };
@@ -149,7 +161,8 @@ async function importAssetImage(input: Input, workspaceId: string): Promise<Imag
 
 function validateAssetFields(kind: Asset["kind"], input: Input) {
     if ((input.content !== undefined && kind !== "text")
-        || ((input.imageUrl !== undefined || input.storageKey !== undefined) && kind !== "image" && kind !== "material")
+        || ((input.imageUrl !== undefined || input.storageKey !== undefined) && kind !== "image" && kind !== "background" && kind !== "material")
+        || (input.placement !== undefined && kind !== "background")
         || (input.palette !== undefined && kind !== "palette")
         || (input.material !== undefined && kind !== "material")) throw new Error("素材类型与内容不匹配");
 }
@@ -159,10 +172,33 @@ function sharedField(input: Input) {
     return input.shared as boolean | undefined;
 }
 
+async function prepareBackground(input: Input, workspaceId: string) {
+    const item = asset(required(input, "assetId"));
+    if (item.kind !== "background") throw new Error("请选择 kind=background 的背景参考图");
+    const imageIndex = input.imageIndex ?? 1;
+    if (typeof imageIndex !== "number" || !Number.isInteger(imageIndex) || imageIndex < 1) throw new Error("imageIndex 必须是从 1 开始的图片序号");
+    if (input.saveCopy && isOwnAsset(item)) throw new Error("该背景已在本工作区，可直接使用");
+    const prepared = input.saveCopy === true ? await copyAssetToWorkspace(item) : await prepareAssetForWorkspace(item);
+    requireAgentWorkspace(input, true);
+    if (prepared.kind !== "background" || !prepared.data.storageKey) throw new Error("背景图片尚未保存，请重新选择");
+    const { title, tags, placement, data } = prepared;
+    const { width, height, mimeType, bytes, storageKey } = data;
+    const receipt = input.saveCopy === true ? committedAssets(await assets().addAssetsAndSave([prepared])) : { status: "stored" };
+    return {
+        ...receipt, workspaceId, assetId: item.id,
+        reference: { kind: "image", name: title, storageKey, mimeType, width, height },
+        promptBlock: formatBackgroundPromptBlock(imageReferenceLabel(imageIndex - 1), title, placement),
+        canvasNode: {
+            nodeType: "image", title, ...fitNodeSize(width, height),
+            metadata: { content: storageKey, storageKey, mimeType, bytes, naturalWidth: width, naturalHeight: height, status: "success", backgroundReference: { tags, placement } },
+        },
+    };
+}
+
 export async function runResourceTool(name: ResourceToolName, input: Input): Promise<unknown> {
-    const write = ["canvas_create_project", "canvas_update_project", "canvas_delete_project", "canvas_create_folder", "canvas_update_folder", "canvas_delete_folder", "assets_create", "assets_update", "assets_delete"].includes(name);
+    const write = ["canvas_create_project", "canvas_update_project", "canvas_delete_project", "canvas_create_folder", "canvas_update_folder", "canvas_delete_folder", "assets_prepare_background", "assets_create", "assets_update", "assets_delete"].includes(name);
     const { id: workspaceId } = requireAgentWorkspace(input, write);
-    if (["assets_list", "assets_get", "assets_update", "assets_delete"].includes(name)) {
+    if (["assets_list", "assets_get", "assets_prepare_background", "assets_update", "assets_delete"].includes(name)) {
         await assets().loadSharedAssets();
         requireAgentWorkspace(input, write);
     }
@@ -251,19 +287,39 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
             if (kind !== "all" && !assetKinds.some((value) => value === kind)) throw new Error("素材类型无效");
             const keyword = optionalText(input, "keyword")?.toLowerCase() || "";
             const scope = optionalText(input, "scope") || "all";
-            if (!["all", "workspace", "shared"].includes(scope)) throw new Error("素材范围无效");
-            const matches = getVisibleAssets().filter((item) => assetKinds.includes(item.kind) && (scope === "all" || (scope === "workspace" ? isOwnAsset(item) : item.shared === true)) && (kind === "all" || item.kind === kind) && (!keyword || assetSearchText(item).includes(keyword)));
+            const selectedTags = tags(input) || [];
+            if (!["all", "workspace", "shared", "builtin"].includes(scope)) throw new Error("素材范围无效");
+            const matches = getVisibleAssets().filter((item) => {
+                if (!assetKinds.includes(item.kind) || (kind !== "all" && item.kind !== kind)) return false;
+                if (scope === "workspace" && !isOwnAsset(item)) return false;
+                if (scope === "shared" && !item.shared) return false;
+                if (scope === "builtin" && !item.builtIn) return false;
+                return assetMatchesTags(item, selectedTags) && (!keyword || assetSearchText(item).includes(keyword));
+            });
             const { page: current, pageSize, start } = page(input, matches.length);
             return { workspaceId, total: matches.length, page: current, pageSize, items: matches.slice(start, start + pageSize).map(assetSummary) };
         }
         case "assets_get": {
             const item = asset(required(input, "assetId"));
-            return { workspaceId, asset: { ...item, ...assetSummary(item) } };
+            const detail = { workspaceId, asset: { ...item, ...assetSummary(item) } };
+            if (item.kind !== "background") return detail;
+            const { width, height, bytes, mimeType } = item.data;
+            const background = { ...detail.asset, data: { width, height, bytes, mimeType, storageKey: isOwnAsset(item) ? item.data.storageKey : undefined } };
+            if (!input.includePreview) return { workspaceId, asset: background };
+            const blob = isOwnAsset(item) && item.data.storageKey
+                ? await readAgentMedia(workspaceId, item.data.storageKey) : await readRemoteMediaBlob(item.coverUrl);
+            const preview = await createImageThumbnail(blob) || blob;
+            const dataUrl = await readFileAsDataUrl(preview);
+            assertAgentWorkspace(workspaceId);
+            return { workspaceId, asset: background, preview: { type: "image", mimeType: preview.type, data: dataUrl.split(",")[1] } };
         }
+        case "assets_prepare_background":
+            return prepareBackground(input, workspaceId);
         case "assets_create": {
             assets();
-            const kind = required(input, "kind");
-            if (kind !== "text" && kind !== "image" && kind !== "palette" && kind !== "material") throw new Error("新增素材仅支持文本、图片、配色卡和材质");
+            const requestedKind = required(input, "kind");
+            const kind = assetKinds.find((value) => value === requestedKind);
+            if (!kind) throw new Error("新增素材仅支持文本、图片、背景参考图、配色卡和材质");
             validateAssetFields(kind, input);
             const title = required(input, "title");
             const base = { title, tags: tags(input) || [], source: optionalText(input, "source") || "Agent", note: optionalText(input, "note"), shared: sharedField(input) ?? false, metadata: { source: "agent" } };
@@ -277,8 +333,9 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
                 const image = await importAssetImage(input, workspaceId);
                 draft = { ...base, kind, coverUrl: image.dataUrl, data: { ...image, material } };
             } else {
+                const placement = optionalText(input, "placement");
                 const data = await importAssetImage(input, workspaceId);
-                draft = { ...base, kind, coverUrl: data.dataUrl, data };
+                draft = { ...base, kind, coverUrl: data.dataUrl, data, ...(placement ? { placement } : {}) };
             }
             return committedAssets(await assets().addAssetsAndSave([draft]));
         }
@@ -292,12 +349,17 @@ export async function runResourceTool(name: ResourceToolName, input: Input): Pro
             const note = optionalText(input, "note");
             const shared = sharedField(input);
             const content = optionalText(input, "content");
+            const placement = optionalText(input, "placement");
             const replaceImage = input.imageUrl !== undefined || input.storageKey !== undefined;
             const palette = input.palette === undefined ? undefined : normalizeAgentPalette(input.palette);
             const material = input.material === undefined ? undefined : readAgentMaterialPatch(input.material);
             if (title !== undefined && !title) throw new Error("请提供 title");
             if (content !== undefined && !content) throw new Error("请提供 content");
-            const patch: Partial<Asset> = { ...(title !== undefined ? { title } : {}), ...(nextTags !== undefined ? { tags: nextTags } : {}), ...(source !== undefined ? { source } : {}), ...(note !== undefined ? { note } : {}), ...(shared !== undefined ? { shared } : {}) };
+            const patch: Partial<Asset> = {
+                ...(title !== undefined ? { title } : {}), ...(nextTags !== undefined ? { tags: nextTags } : {}),
+                ...(source !== undefined ? { source } : {}), ...(note !== undefined ? { note } : {}),
+                ...(placement !== undefined ? { placement } : {}), ...(shared !== undefined ? { shared } : {}),
+            };
             if (content !== undefined) patch.data = { content };
             if (palette) patch.data = palette;
             if (!Object.keys(patch).length && !replaceImage && (!material || !Object.keys(material).length)) throw new Error("请提供素材修改内容");

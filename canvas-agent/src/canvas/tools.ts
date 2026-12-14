@@ -48,6 +48,19 @@ function toolInputIssueReason(issue: ZodIssue): string {
     }
 }
 
+// MCP 与 Pi 共用图文结果，缩略图不重复写入模型的文本上下文。
+export function toolResultContent(name: string, result: unknown) {
+    if (name === "assets_get" && result && typeof result === "object" && "preview" in result) {
+        const { preview, ...detail } = result;
+        if (preview && typeof preview === "object" && "type" in preview && preview.type === "image"
+            && "mimeType" in preview && typeof preview.mimeType === "string" && preview.mimeType.startsWith("image/")
+            && "data" in preview && typeof preview.data === "string") {
+            return { detail, image: { type: "image" as const, mimeType: preview.mimeType, data: preview.data } };
+        }
+    }
+    return { detail: result, image: undefined };
+}
+
 /** 压缩画布快照，避免向 Agent 返回过长的节点内容。 */
 export function compactCanvasState(state: CanvasSnapshot | null) {
     if (!state) throw new Error("当前没有已连接画布");

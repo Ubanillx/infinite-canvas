@@ -13,6 +13,7 @@ import { ModelPicker } from "@/components/model-picker";
 import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { appendWorkbenchAssetPrompt, prepareWorkbenchAssetInsertion } from "@/lib/assets/asset-helpers";
+import { syncBackgroundPrompt } from "@/lib/assets/backgrounds";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { modelOptionLabel, resolveModelRequestConfig, resolveModelScript, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
@@ -104,7 +105,12 @@ export default function ImagePage() {
     const [{ prompt, references }, setDraft] = useState({ prompt: "", references: [] as ReferenceImage[] });
     const setPrompt = (prompt: string) => setDraft((draft) => ({ ...draft, prompt }));
     const setReferences = (next: ReferenceImage[] | ((value: ReferenceImage[]) => ReferenceImage[])) =>
-        setDraft((draft) => ({ ...draft, references: typeof next === "function" ? next(draft.references) : next }));
+        setDraft((draft) => {
+            if (typeof next !== "function") return { ...draft, references: next };
+            const references = next(draft.references);
+            const prompt = syncBackgroundPrompt(draft.prompt, draft.references, references, imageReferenceLabel);
+            return { prompt, references };
+        });
     const [results, setResults] = useState<GenerationResult[]>([]);
     const [legacyHistory, setLegacyHistory] = useState(initialHistory);
     const [taskHistory, setTaskHistory] = useState(initialHistory);
@@ -385,7 +391,7 @@ export default function ImagePage() {
                 const image = { id: nanoid(), name: reference.name, type: reference.mimeType, dataUrl: reference.url, storageKey: reference.storageKey };
                 setDraft((draft) => ({
                     references: [...draft.references, image],
-                    prompt: promptBlock ? appendWorkbenchAssetPrompt(draft.prompt, promptBlock(imageReferenceLabel(draft.references.length)), true) : draft.prompt,
+                    prompt: promptBlock ? appendWorkbenchAssetPrompt(draft.prompt, promptBlock(imageReferenceLabel(draft.references.length)), payload.kind !== "background") : draft.prompt,
                 }));
             }
             setAssetPickerOpen(false);
@@ -652,7 +658,9 @@ export default function ImagePage() {
                         <section className="flex min-w-0 flex-col" aria-label={t("imageWorkbench.references")}>
                             <div className="mb-2 flex h-8 items-center justify-between gap-1"><h2 className="text-base font-semibold">{t("imageWorkbench.references")}</h2><Tooltip title={t("workbench.clipboard")}><Button type="text" icon={<ClipboardPaste className="size-4" />} aria-label={t("workbench.clipboard")} onClick={() => void addReferencesFromClipboard()} /></Tooltip></div>
                             <div className={`flex min-h-[280px] flex-1 flex-wrap content-start gap-2 rounded-lg border p-2 transition-colors ${isReferenceDragActive ? "border-input bg-muted/40" : "border-border bg-card"}`} onDragEnter={(event) => { event.preventDefault(); dragDepthRef.current += 1; if (event.dataTransfer.types.includes("Files")) setIsReferenceDragActive(true); }} onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }} onDragLeave={(event) => { event.preventDefault(); dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (!dragDepthRef.current) setIsReferenceDragActive(false); }} onDrop={(event) => { event.preventDefault(); dragDepthRef.current = 0; setIsReferenceDragActive(false); void addReferences(event.dataTransfer.files); }}>
-                                <button type="button" onClick={() => fileInputRef.current?.click()} className="flex h-10 w-full items-center justify-center gap-2 rounded-md border border-border bg-muted/30 text-sm transition-colors hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring"><Upload className="size-4" />{t("workbench.upload")}</button>
+                                <button type="button" onClick={() => fileInputRef.current?.click()} className="flex h-10 w-full items-center justify-center gap-2 rounded-md border border-border bg-muted/30 text-sm transition-colors hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring">
+                                    <Upload className="size-4" />{t(references.length === 1 && prompt.includes("【背景参考图｜") ? "assets.uploadProduct" : "workbench.upload")}
+                                </button>
                                 {!references.length ? <div className="flex min-h-16 w-full items-center justify-center px-2 text-center text-xs text-muted-foreground">{t("imageWorkbench.noReferences")}</div> : null}
                                 {references.map((item, index) => <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md"><ReferencePreview image={item} /><span className="pointer-events-none absolute left-1 top-1 rounded border border-border bg-card/90 px-1 text-[10px] text-foreground">{imageReferenceLabel(index)}</span><ReferenceOrderButtons index={index} total={references.length} flat onMove={(offset) => setReferences((value) => moveListItem(value, index, offset))} /><button type="button" aria-label={t("imageWorkbench.removeReference")} onClick={() => setReferences((value) => value.filter((ref) => ref.id !== item.id))} className="absolute right-1 top-1 flex size-6 items-center justify-center rounded border border-border bg-card/90 text-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"><Trash2 className="size-3.5" /></button></div>)}
                                 {isReferenceDragActive ? <span className="w-full text-center text-xs text-muted-foreground">{t("imageWorkbench.dropReferences")}</span> : null}

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { App, Image, Input, Popconfirm, Select, Spin, Tooltip } from "antd";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
-import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, MessageSquarePlus, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
+import { BookOpen, Check, ChevronRight, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, ListChecks, MessageSquarePlus, Mountain, Music2, Palette, Plus, Rows3, Search, Settings2, Square, SwatchBook, Trash2, Type, Video } from "lucide-react";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
@@ -522,6 +522,7 @@ function CheckMark({ checked, theme }: { checked: boolean; theme: CanvasTheme })
 
 const ASSET_GROUPS: { kind: AssetKind; icon: typeof Square }[] = [
     { kind: "image", icon: ImageIcon },
+    { kind: "background", icon: Mountain },
     { kind: "text", icon: FileText },
     { kind: "palette", icon: Palette },
     { kind: "material", icon: SwatchBook },
@@ -572,7 +573,8 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({
             for (const file of files) {
                 if (file.type.startsWith("image/")) {
                     const image = await uploadImage(file);
-                    drafts.push({ kind: "image", title: file.name || t("assets.kinds.image"), coverUrl: image.url, tags: [], data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
+                    const kind = kindFilter === "background" ? "background" : "image";
+                    drafts.push({ kind, title: file.name || t(`assets.kinds.${kind}`), coverUrl: image.url, tags: [], data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType } });
                 }
             }
             if (!drafts.length) { message.warning(t("canvas.sidePanel.mediaOnly")); return; }
@@ -703,9 +705,10 @@ function AssetItem({
     const { t } = useTranslation();
     const [previewOpen, setPreviewOpen] = useState(false);
     const { coverSrc, previewSrc } = useAssetVisualPreview(asset);
-    const canZoom = Boolean(previewSrc && (asset.kind === "image" || asset.kind === "material"));
+    const canZoom = Boolean(previewSrc && asset.kind !== "text" && asset.kind !== "palette");
     const subtitle = useMemo(() => {
         if (asset.kind === "palette") return asset.data.swatches.map((swatch) => swatch.code || swatch.hex).slice(0, 3).join(" · ") || t("assets.kinds.palette");
+        if (asset.kind === "background" && asset.tags?.length) return asset.tags.slice(0, 3).join(" · ");
         if (asset.kind === "material") {
             const { category, finish, code, tintColor } = asset.data.material;
             return [t(`cmf.${category}`), t(`cmf.${finish}`), code || tintColor?.code].filter(Boolean).join(" · ");
@@ -730,7 +733,7 @@ function AssetItem({
                 onMouseLeave={(event) => clearPreviewOnLeave(event, onHoverPreview)}
                 className="group relative flex min-w-0 flex-col overflow-hidden rounded-lg p-1 text-left transition hover:bg-black/5 dark:hover:bg-white/5"
             >
-                <div className="relative aspect-square w-full overflow-hidden rounded-md">
+                <div className={`relative w-full overflow-hidden rounded-md ${asset.kind === "background" ? "aspect-[3/2]" : "aspect-square"}`}>
                     <button type="button" disabled={readOnly || inserting} onClick={onInsert} title={t("canvas.sidePanel.inserted")} aria-label={`${displayTitle} · ${t("canvas.sidePanel.inserted")}`} className="grid size-full place-items-center overflow-hidden rounded-md">
                         <AssetCover asset={asset} coverSrc={coverSrc} compact />
                     </button>
@@ -817,7 +820,7 @@ function AssetCover({ asset, coverSrc, compact }: { asset: Asset; coverSrc: stri
         if (compact) return <div className="size-full overflow-hidden whitespace-pre-wrap break-words p-2 text-left text-[11px] leading-snug opacity-80">{asset.data.content}</div>;
         return <FileText className="size-5 opacity-60" aria-hidden="true" />;
     }
-    if (coverSrc) return <img src={coverSrc} alt="" className="size-full object-cover" />;
+    if (coverSrc) return <img src={coverSrc} alt="" className={asset.kind === "background" ? "size-full object-contain" : "size-full object-cover"} />;
     return asset.kind === "material" ? <SwatchBook className="size-5 opacity-60" aria-hidden="true" /> : <ImageIcon className="size-5 opacity-60" aria-hidden="true" />;
 }
 

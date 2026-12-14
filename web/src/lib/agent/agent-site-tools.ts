@@ -81,6 +81,7 @@ export const SITE_TOOL_LABELS: Record<SiteToolName, string> = {
     get assets_list() { return siteText("assetList"); },
     get assets_add() { return siteText("assetAdd"); },
     get assets_get() { return siteText("assetGet"); },
+    get assets_prepare_background() { return siteText("prepareBackground"); },
     get assets_create() { return siteText("assetAdd"); },
     get assets_update() { return siteText("assetUpdate"); },
     get assets_delete() { return siteText("assetDelete"); },

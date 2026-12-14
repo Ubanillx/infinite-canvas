@@ -26,7 +26,7 @@ const workspaceModule = await import("../../src/lib/workspace");
 mock.module("../../src/lib/workspace", () => ({ ...workspaceModule, getActiveWorkspace: () => workspace }));
 mock.module("../../src/hooks/use-image-preview", () => ({ useImagePreview: () => undefined }));
 mock.module("../../src/components/canvas/nodes/palette-material-nodes", () => ({ useMaterialPreview: () => undefined, MaterialDetails: () => null, PaletteDetails: () => null, PaletteStrip: () => null }));
-mock.module("../../src/stores/use-asset-store", () => ({ assetKinds: ["text", "image", "material", "palette"], useVisibleAssets: () => assets, assetCoverUrl: (asset: Asset) => asset.coverUrl, isOwnAsset: () => true }));
+mock.module("../../src/stores/use-asset-store", () => ({ assetKinds: ["text", "image", "background", "material", "palette"], useVisibleAssets: () => assets, assetCoverUrl: (asset: Asset) => asset.coverUrl, isOwnAsset: () => true }));
 
 const states: unknown[] = [];
 let stateIndex = 0;
@@ -138,10 +138,10 @@ function picker(flat: boolean) {
 const typeButtons = (nodes: Element[]) => nodes.filter((node) => node.type === "button" && "aria-pressed" in node.props);
 const titles = (nodes: Element[]) => nodes.flatMap(({ props }) => props.asset ? [props.asset.title] : []);
 
-test("flat and canvas pickers both show all four asset kinds", () => {
+test("flat and canvas pickers both show a separate background tab", () => {
     for (const flat of [true, false]) {
         const nodes = picker(flat);
-        expect(typeButtons(nodes).map(({ props }) => props.children)).toEqual(["全部", "文本", "图片", "材质", "配色卡"]);
+        expect(typeButtons(nodes).map(({ props }) => props.children)).toEqual(["全部", "文本", "图片", "背景", "材质", "配色卡"]);
         expect(titles(nodes)).toEqual(["Linen", "Sage", "Room", "Brief"]);
     }
 });

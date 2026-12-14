@@ -2,6 +2,7 @@ import { Type } from "typebox";
 import { zodToJsonSchema } from "zod-to-json-schema";
 
 import type { CanvasSession } from "../../canvas/session.js";
+import { toolResultContent } from "../../canvas/tools.js";
 import { piToolNames, toolDescriptions, toolInputSchemas, type ToolName } from "../../canvas/schemas.js";
 import { logger } from "../../utils/logger.js";
 import { errorMessage } from "../../utils/value.js";
@@ -35,7 +36,8 @@ export function buildPiTools(session: CanvasSession): AgentTool[] {
             logger.debug("Pi tool called", { name });
             try {
                 const result = await session.callTool(name, params);
-                return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: { name } };
+                const { detail, image } = toolResultContent(name, result);
+                return { content: [{ type: "text" as const, text: JSON.stringify(detail) }, ...(image ? [image] : [])], details: { name } };
             } catch (error) {
                 const message = errorMessage(error);
                 logger.warn("Pi tool failed", { name, message });

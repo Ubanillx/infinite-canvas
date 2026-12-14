@@ -275,8 +275,8 @@ function AssetPreviewBody({ asset, containerSize, theme, visible }: { asset: Ass
     }
     return (
         <MediaPreviewContent
-            title={asset.title || t("assets.kinds.image")}
-            subtitle={assetSummary(asset)}
+            title={asset.title || t(`assets.kinds.${asset.kind}`)}
+            subtitle={asset.kind === "background" && asset.placement ? asset.placement : assetSummary(asset)}
             tags={asset.tags}
             src={previewSrc || coverSrc}
             video={false}

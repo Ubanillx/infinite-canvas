@@ -83,6 +83,7 @@ export type CanvasGenerationTaskBinding = {
 };
 
 export type CanvasNodeMetadata = {
+    backgroundReference?: { placement?: string; tags: string[] };
     palette?: CanvasPaletteData;
     material?: CanvasMaterialData;
     pluginScene?: { data: unknown; attachments: Array<{ slot: string; storageKey: string }> };

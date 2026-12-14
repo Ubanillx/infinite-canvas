@@ -28,7 +28,7 @@ type TemplatePackage = {
 const storageKeyPattern = /^(image|video|audio|file|video-reference|audio-reference):[A-Za-z0-9_-]+$/;
 const mediaRefPattern = /^@media\/\d+$/;
 const nodeFields = ["id", "type", "title", "position", "width", "height", "metadata"];
-const metadataFields = ["templateInput", "content", "composerContent", "prompt", "status", "fontSize", "generationMode", "generationType", "model", "reasoningEffort", "size", "quality", "background", "count", "textCount", "texts", "primaryTextId", "seconds", "vquality", "generateAudio", "watermark", "videoMode", "audioVoice", "audioFormat", "audioSpeed", "audioInstructions", "references", "naturalWidth", "naturalHeight", "freeResize", "images", "primaryImageId", "storageKey", "mimeType", "bytes", "durationMs", "groupId", "pluginScene"];
+const metadataFields = ["templateInput", "content", "composerContent", "prompt", "status", "fontSize", "generationMode", "generationType", "model", "reasoningEffort", "size", "quality", "background", "backgroundReference", "count", "textCount", "texts", "primaryTextId", "seconds", "vquality", "generateAudio", "watermark", "videoMode", "audioVoice", "audioFormat", "audioSpeed", "audioInstructions", "references", "naturalWidth", "naturalHeight", "freeResize", "images", "primaryImageId", "storageKey", "mimeType", "bytes", "durationMs", "groupId", "pluginScene"];
 
 function record(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === "object" && !Array.isArray(value);
@@ -153,6 +153,12 @@ function validateGraph(content: unknown) {
         if (node.metadata === undefined) continue;
         fields(node.metadata, metadataFields, "节点元数据");
         validateMetadata(node.metadata);
+        if (node.metadata.backgroundReference !== undefined) {
+            fields(node.metadata.backgroundReference, ["tags", "placement"], "背景参考图");
+            const { tags, placement } = node.metadata.backgroundReference;
+            if (node.type !== "image" || !Array.isArray(tags) || tags.some((tag) => typeof tag !== "string")) throw new Error("背景参考图无效");
+            optionalString(placement, "摆放建议");
+        }
         if (node.metadata.pluginScene !== undefined) {
             fields(node.metadata.pluginScene, ["data", "attachments"], "插件场景");
             const { data, attachments } = node.metadata.pluginScene;

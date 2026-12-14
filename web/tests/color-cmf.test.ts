@@ -418,6 +418,21 @@ test("keeps unresolved texture and image keys out of generation URLs until hydra
     expect(hydrated.referenceImages).toMatchObject(expected.map((image) => ({ ...image, dataUrl: baseImage })));
 }));
 
+test("backgrounds accompany the product in direct and composer inputs without adding a color directive", () => {
+    const product = node("chair", CanvasNodeType.Image, { content: baseImage });
+    const background = node("pool", CanvasNodeType.Image, { content: baseImage, storageKey: "image:pool", backgroundReference: { placement: "泳池前", tags: ["户外"] } });
+    const connections = [edge("chair", "output"), edge("pool", "output")];
+    for (const prompt of ["Render", "Use @[node:chair] at @[node:pool]"]) {
+        const config = node("output", CanvasNodeType.Config, { composerContent: prompt });
+        const context = buildNodeGenerationContext(config.id, [product, background, config], connections, prompt);
+        expect(context.referenceImages.map(({ id }) => id)).toEqual(["chair", "pool"]);
+        expect(context.referenceImages[1].storageKey).toBe("image:pool");
+        expect(context.prompt).toContain(`【背景参考图｜${imageReferenceLabel(1)}｜pool】`);
+        expect(context.prompt).toContain("泳池前");
+        expect(context.prompt).not.toContain("全画幅");
+    }
+});
+
 test("material texture keys remain protected in the workspace assets and canvas domains", () => {
     const assets = { state: { assets: [{ id: "material", kind: "material", data: { material, storageKey: "image:texture" } }, { id: "palette", kind: "palette", data: palette }] } };
     expect(extractMediaReferences("assets", assets)).toMatchObject([{ storageKey: "image:texture", path: "/state/assets/0/data/storageKey" }]);
