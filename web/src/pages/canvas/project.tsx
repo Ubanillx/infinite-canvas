@@ -65,7 +65,7 @@ import { FullscreenPluginPanel, usePluginHost } from "@/pages/canvas/hooks/use-p
 import type { PluginProjectHost } from "@/lib/canvas/plugin-project";
 import { readWorkspaceDataReceipt } from "@/services/workspace-data";
 import { CanvasScene } from "@/pages/canvas/components/canvas-scene";
-import { buildNodeMentionReferences, getGroupResourceNodes, isCanvasReferenceNode, resolveEffectiveMaterialTint, reuseCanvasResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { buildNodeMentionReferences, getImageEditSource, getPanelReferences, getReferenceSelectionIds, isCanvasReferenceNode, resolveEffectiveMaterialTint, reuseCanvasResourceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { extractDominantColorsFromImage, findNearestColor } from "@/lib/color/color-math";
 import { furnitureColorBook } from "@/lib/color/color-books";
 import { useColorBookStore } from "@/stores/use-color-book-store";
@@ -269,6 +269,7 @@ function InfiniteCanvasPage() {
 
     const config = useConfigStore((state) => state.config);
     const effectiveConfig = useEffectiveConfig();
+    const overwriteExisting = effectiveConfig.nodeRegenerateBehavior === "overwrite";
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const showAssetMutationResult = useAssetMutationFeedback();
@@ -860,34 +861,14 @@ function InfiniteCanvasPage() {
         if (dialogNodeId) ids.add(dialogNodeId);
         ids.forEach((id) => {
             const node = resourceNodeById.get(id);
-            if (node && (node.type === CanvasNodeType.Text || (id === dialogNodeId && node.type !== CanvasNodeType.Config && node.type !== CanvasNodeType.Palette && node.type !== CanvasNodeType.Material))) map.set(id, buildNodeMentionReferences(node, resourceNodes, connections));
+            if (node && (node.type === CanvasNodeType.Text || (id === dialogNodeId && node.type !== CanvasNodeType.Config && node.type !== CanvasNodeType.Palette && node.type !== CanvasNodeType.Material))) map.set(id, buildNodeMentionReferences(node, resourceNodes, connections, overwriteExisting));
         });
         return map;
-    }, [connections, dialogNodeId, resourceNodeById, resourceNodes, nodeRegistryVersion, selectedNodeIds, t]);
-    const connectedNodesByNodeId = useMemo(() => {
-        const map = new Map<string, CanvasNodeData[]>();
-        // Only the open node panel consumes this list.
-        if (!dialogNodeId) return map;
-        const connected: CanvasNodeData[] = [];
-        connectionIndex.incoming.get(dialogNodeId)?.forEach((connection) => {
-            const source = nodeById.get(connection.fromNodeId);
-            if (source) connected.push(source);
-        });
-        map.set(dialogNodeId, connected);
-        return map;
-    }, [connectionIndex, dialogNodeId, nodeById]);
-    const referenceConnectedNodeIds = useMemo(() => {
-        const ids = new Set<string>();
-        if (!referencePickerNodeId) return ids;
-        ids.add(referencePickerNodeId);
-        connectionIndex.incoming.get(referencePickerNodeId)?.forEach((connection) => {
-            const node = resourceNodeById.get(connection.fromNodeId);
-            if (!node) return;
-            ids.add(node.id);
-            if (node.type === CanvasNodeType.Group) getGroupResourceNodes(node.id, resourceNodes).forEach((child) => ids.add(child.id));
-        });
-        return ids;
-    }, [connectionIndex, resourceNodeById, resourceNodes, referencePickerNodeId]);
+    }, [connections, dialogNodeId, resourceNodeById, resourceNodes, nodeRegistryVersion, overwriteExisting, selectedNodeIds, t]);
+    const panelReferences = useMemo(() => dialogNodeId ? getPanelReferences(dialogNodeId, resourceNodes, connections) : [],
+        [connections, dialogNodeId, nodeRegistryVersion, resourceNodes]);
+    const referenceConnectedNodeIds = useMemo(() => referencePickerNodeId ? getReferenceSelectionIds(referencePickerNodeId, resourceNodes, connections) : new Set<string>(),
+        [connections, nodeRegistryVersion, referencePickerNodeId, resourceNodes]);
     const { applyAgentOps } = useAgentBridge({
         templateCanvasRef,
         projectId,
@@ -2753,7 +2734,6 @@ function InfiniteCanvasPage() {
             }
 
             setRunningNodeId(nodeId);
-            const overwriteExisting = effectiveConfig.nodeRegenerateBehavior === "overwrite";
             const runController = startGenerationRequest(nodeId, nodeId, nodeId);
             const sourceTextContent = sourceNode?.type === CanvasNodeType.Text ? sourceNode.metadata?.content?.trim() || "" : "";
             const editingTextNode = mode === "text" && Boolean(sourceTextContent);
@@ -2761,8 +2741,8 @@ function InfiniteCanvasPage() {
             let pendingChildIds: string[] = [];
 
             try {
-                const hasSourceImage = mode === "image" && sourceNode?.type === CanvasNodeType.Image && Boolean(sourceNode.metadata?.content) && !overwriteExisting;
-                const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt, hasSourceImage ? 1 : 0, mode);
+                const sourceReference = mode === "image" ? sourceNodeReferenceImages(getImageEditSource(sourceNode, overwriteExisting)) : [];
+                const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, editingTextNode ? t("canvas.projectPage.editTextPrompt", { source: sourceTextContent, prompt }) : prompt, sourceReference.length, mode);
                 const generationContext = await hydrateNodeGenerationContext(context);
                 const effectivePrompt = generationContext.prompt.trim();
                 if (runController.signal.aborted || (!effectivePrompt && (mode === "text" || mode === "audio"))) return;
@@ -2774,10 +2754,6 @@ function InfiniteCanvasPage() {
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
                     const isEmptyImageNode = isImageNode && !sourceNode?.metadata?.content;
                     const reuseImageNode = isImageNode && (overwriteExisting || isEmptyImageNode);
-                    const sourceReference =
-                        isImageNode && sourceNode?.metadata?.content && !overwriteExisting
-                            ? [{ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
-                            : [];
                     const referenceImages = [...new Map([...sourceReference, ...generationContext.referenceImages].map((image) => [image.id, image])).values()];
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
                     const modelScript = resolveModelScript(generationConfig, generationConfig.model);
@@ -3166,7 +3142,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [canvasTasks.run, canvasTasks.recover, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, t],
+        [canvasTasks.run, canvasTasks.recover, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, overwriteExisting, startGenerationRequest, t],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -3552,10 +3528,9 @@ function InfiniteCanvasPage() {
             ) : panelNode.type === CanvasNodeType.Config ? (
                 <CanvasConfigComposer
                     nodeId={panelNode.id}
-                    nodes={nodes}
+                    panelReferences={panelReferences}
                     value={panelNode.metadata?.composerContent ?? panelNode.metadata?.prompt ?? ""}
                     inputs={configInputsById.get(panelNode.id) || []}
-                    connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
                     materialTints={materialTints}
                     onChange={(composerContent) => handleConfigNodeChange(panelNode.id, { composerContent })}
                     onClose={() => setDialogNodeId(null)}
@@ -3565,10 +3540,9 @@ function InfiniteCanvasPage() {
             ) : (
                 <CanvasNodePromptPanel
                     node={panelNode}
-                    nodes={nodes}
+                    panelReferences={panelReferences}
                     isRunning={runningNodeId === panelNode.id}
                     mentionReferences={mentionReferencesByNodeId.get(panelNode.id) || EMPTY_REFERENCES}
-                    connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
                     materialTints={materialTints}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
@@ -3583,7 +3557,7 @@ function InfiniteCanvasPage() {
                     }}
                 />
             ),
-        [configInputsById, confirmStopGeneration, connectedNodesByNodeId, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleMaterialTextureChange, handleNodePromptChange, materialTints, mentionReferencesByNodeId, nodes, renderPluginPanel, runningNodeId, startNodeReferenceSelection],
+        [configInputsById, confirmStopGeneration, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleMaterialTextureChange, handleNodePromptChange, materialTints, mentionReferencesByNodeId, panelReferences, renderPluginPanel, runningNodeId, startNodeReferenceSelection],
     );
 
     const renderNodeContentPanel = useCallback(

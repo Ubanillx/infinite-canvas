@@ -45,8 +45,20 @@ export type CanvasResourceReference = {
     active: boolean;
 };
 
-export function buildNodeMentionReferences(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections), nodes, connections);
+export function getImageEditSource(node: CanvasNodeData | undefined, overwriteExisting: boolean) {
+    if (node?.type !== CanvasNodeType.Image || !node.metadata?.content) return null;
+    // Only generated results skip their own image when regenerating in place.
+    return overwriteExisting && node.metadata.generationType ? null : node;
+}
+
+export function buildNodeMentionReferences(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[], overwriteExisting = false) {
+    if (node.type !== CanvasNodeType.Image || !node.metadata?.content) {
+        return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections), nodes, connections);
+    }
+    const references = getGenerationResourceNodes(node.id, nodes, connections);
+    const source = getImageEditSource(node, overwriteExisting);
+    if (source) references.unshift(source);
+    return labelResourceNodes(references, nodes, connections);
 }
 
 export function buildCanvasResourceReferences(nodes: CanvasNodeData[], connections: CanvasConnection[] = []) {
@@ -221,7 +233,55 @@ export function getMentionResourceNodes(nodeId: string, nodes: CanvasNodeData[],
     return node && isResourceNode(node) ? [node] : [];
 }
 
+export type CanvasPanelReference = { node: CanvasNodeData; fromNodeId: string; toNodeId: string };
+
+export function getPanelReferences(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const byId = getCanvasNodeIndex(nodes).byId;
+    const incoming = getCanvasConnectionIndex(connections).incoming;
+    const target = byId.get(nodeId);
+    const imageEdit = target?.type === CanvasNodeType.Image && target.metadata?.content;
+    const configId = imageEdit && getConnectedConfigId(nodeId, nodes, connections);
+    const references: CanvasPanelReference[] = [];
+    const seen = new Set([nodeId]);
+    // Keep the original edge when a group expands into individual thumbnails.
+    for (const toNodeId of configId ? [configId, nodeId] : [nodeId]) {
+        for (const { fromNodeId } of incoming.get(toNodeId) || []) {
+            const source = byId.get(fromNodeId);
+            if (!source) continue;
+            const members = source.type === CanvasNodeType.Group ? getGroupResourceNodes(source.id, nodes) : [source];
+            for (const node of members) {
+                if (imageEdit && (seen.has(node.id) || !isResourceNode(node))) continue;
+                seen.add(node.id);
+                references.push({ node, fromNodeId, toNodeId });
+            }
+        }
+    }
+    return references;
+}
+
+export function getReferenceSelectionIds(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const ids = new Set([nodeId]);
+    // An edge can be hidden when all its group members are already represented.
+    for (const edge of getCanvasConnectionIndex(connections).incoming.get(nodeId) || []) ids.add(edge.fromNodeId);
+    for (const { node, fromNodeId } of getPanelReferences(nodeId, nodes, connections)) {
+        ids.add(fromNodeId);
+        ids.add(node.id);
+    }
+    const { byId, groups } = getCanvasNodeIndex(nodes);
+    const target = byId.get(nodeId);
+    if (target?.type === CanvasNodeType.Image && target.metadata?.content) {
+        for (const group of groups) {
+            if (getGroupResourceNodes(group.id, nodes).every((member) => ids.has(member.id))) ids.add(group.id);
+        }
+    }
+    return ids;
+}
+
 export function getGenerationResourceNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const node = getCanvasNodeIndex(nodes).byId.get(nodeId);
+    if (node?.type === CanvasNodeType.Image && node.metadata?.content) {
+        return getPanelReferences(nodeId, nodes, connections).map(({ node }) => node);
+    }
     const configInputs = getConnectedConfigInputNodes(nodeId, nodes, connections);
     if (configInputs.length) return configInputs;
     const ownInputs = getContextInputNodes(nodeId, nodes, connections);
@@ -236,11 +296,14 @@ function getContextInputNodes(nodeId: string, nodes: CanvasNodeData[], connectio
         .filter((node): node is CanvasNodeData => Boolean(node && isCanvasReferenceNode(node, nodes)));
 }
 
-function getConnectedConfigInputNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+function getConnectedConfigId(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
     const nodeById = getCanvasNodeIndex(nodes).byId;
-    const configConnection = getCanvasConnectionIndex(connections).outgoing.get(nodeId)?.find((connection) => nodeById.get(connection.toNodeId)?.type === CanvasNodeType.Config);
-    if (!configConnection) return [];
-    return getContextInputNodes(configConnection.toNodeId, nodes, connections).filter((node) => node.id !== nodeId);
+    return getCanvasConnectionIndex(connections).outgoing.get(nodeId)?.find((connection) => nodeById.get(connection.toNodeId)?.type === CanvasNodeType.Config)?.toNodeId;
+}
+
+function getConnectedConfigInputNodes(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const configId = getConnectedConfigId(nodeId, nodes, connections);
+    return configId ? getContextInputNodes(configId, nodes, connections).filter((node) => node.id !== nodeId) : [];
 }
 
 function hasGroupResources(node: CanvasNodeData, nodes: CanvasNodeData[]) {

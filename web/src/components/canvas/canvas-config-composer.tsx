@@ -11,16 +11,16 @@ import { resolvedMediaUrl } from "@/services/workspace-media";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { NodeGenerationInput } from "./canvas-node-generation";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
-import type { CanvasNodeData, MaterialTintColor } from "@/types/canvas";
+import type { CanvasPanelReference } from "@/lib/canvas/canvas-resource-references";
+import type { MaterialTintColor } from "@/types/canvas";
 import { PaletteStrip, loadMaterialPreview, useMaterialPreview } from "./nodes/palette-material-nodes";
 import { paletteRatios, renderPaletteReferenceImage } from "@/lib/color/swatch-render";
 
 type CanvasConfigComposerProps = {
     nodeId: string;
-    nodes: CanvasNodeData[];
+    panelReferences: CanvasPanelReference[];
     value: string;
     inputs: NodeGenerationInput[];
-    connectedNodes?: CanvasNodeData[];
     materialTints?: ReadonlyMap<string, MaterialTintColor>;
     onChange: (value: string) => void;
     onClose: () => void;
@@ -38,7 +38,7 @@ type MentionState = {
 
 export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
 
-export function CanvasConfigComposer({ nodeId, nodes, value, inputs, connectedNodes = [], materialTints, onChange, onClose, onDisconnectReference, onStartReferenceSelection }: CanvasConfigComposerProps) {
+export function CanvasConfigComposer({ nodeId, panelReferences, value, inputs, materialTints, onChange, onClose, onDisconnectReference, onStartReferenceSelection }: CanvasConfigComposerProps) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const editorRef = useRef<HTMLDivElement>(null);
@@ -135,7 +135,7 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs, connectedNo
                 </div>
                 <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0" icon={<X className="size-3.5" />} onClick={onClose} />
             </div>
-            <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} materialTints={materialTints} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
+            <CanvasNodeReferenceBar nodeId={nodeId} references={panelReferences} materialTints={materialTints} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
             <div className="relative rounded-xl">
                 {!value.trim() ? <div className="pointer-events-none absolute left-3 top-2 text-sm leading-7" style={{ color: theme.node.placeholder }}>{t("canvas.composer.placeholder")}</div> : null}
                 <div

@@ -198,7 +198,7 @@ test("formats labeled swatches, normalized weights and material constraints", ()
 const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 if (!originalStorage) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem: () => {} } });
 const { buildNodeGenerationContext, buildNodeGenerationInputs, hydrateNodeGenerationContext } = await import("../src/components/canvas/canvas-node-generation");
-const { formatNodeCompanionText } = await import("../src/lib/canvas/canvas-resource-references");
+const { buildNodeMentionReferences, formatNodeCompanionText, getImageEditSource, getPanelReferences, getReferenceSelectionIds } = await import("../src/lib/canvas/canvas-resource-references");
 const { createZip } = await import("../src/lib/zip");
 const { readAssetPackage } = await import("../src/pages/assets/asset-transfer");
 if (!originalStorage) Reflect.deleteProperty(globalThis, "localStorage");
@@ -417,6 +417,44 @@ test("keeps unresolved texture and image keys out of generation URLs until hydra
     const hydrated = await hydrateNodeGenerationContext(context);
     expect(hydrated.referenceImages).toMatchObject(expected.map((image) => ({ ...image, dataUrl: baseImage })));
 }));
+
+test("editing an image keeps the current photo first and numbers a grouped background only once", () => {
+    const photo = node("photo", CanvasNodeType.Image, { content: baseImage, groupId: "group" });
+    const room = node("room", CanvasNodeType.Image, { content: baseImage, groupId: "group", backgroundReference: { placement: "窗前", tags: [] } });
+    const group = node("group", CanvasNodeType.Group, {});
+    const connections = [edge("group", "photo"), edge("room", "photo")];
+    const imported = [photo, room, group];
+    expect(getReferenceSelectionIds(photo.id, imported, []).has(group.id)).toBe(false);
+    expect(getReferenceSelectionIds(photo.id, imported, [edge("room", "photo")]).has(group.id)).toBe(true);
+    expect(getReferenceSelectionIds(photo.id, imported, [...connections].reverse()).has(group.id)).toBe(true);
+    for (const overwrite of [false, true]) {
+        expect(getImageEditSource(photo, overwrite)).toBe(photo);
+        expect(buildNodeMentionReferences(photo, imported, connections, overwrite).map(({ nodeId }) => nodeId)).toEqual(["photo", "room"]);
+        const context = buildNodeGenerationContext(photo.id, imported, connections, "Render", 1);
+        expect(context.referenceImages.map(({ id }) => id)).toEqual(["room"]);
+        expect(context.prompt).toContain(`【背景参考图｜${imageReferenceLabel(1)}｜room】`);
+    }
+    const result = node("photo", CanvasNodeType.Image, { ...photo.metadata, generationType: "edit" });
+    const nodes = [result, room, group];
+    expect(getImageEditSource(result, true)).toBeNull();
+    expect(buildNodeMentionReferences(result, nodes, connections, true).map(({ nodeId }) => nodeId)).toEqual(["room"]);
+    expect(buildNodeGenerationContext(result.id, nodes, connections, "Render").prompt).toContain(`【背景参考图｜${imageReferenceLabel(0)}｜room】`);
+});
+
+test("an image editor preserves configured inputs and appends direct references with their original edges", () => {
+    const photo = node("photo", CanvasNodeType.Image, { content: baseImage });
+    const config = node("config", CanvasNodeType.Config, {});
+    const extra = node("extra", CanvasNodeType.Image, { content: baseImage });
+    const scene = node("scene", CanvasNodeType.Image, { content: baseImage });
+    const nodes = [photo, config, extra, scene];
+    const connections = [edge("extra", "photo"), edge("photo", "config"), edge("scene", "config")];
+    expect(getPanelReferences(photo.id, nodes, connections)).toMatchObject([
+        { node: scene, fromNodeId: "scene", toNodeId: "config" },
+        { node: extra, fromNodeId: "extra", toNodeId: "photo" },
+    ]);
+    expect(buildNodeMentionReferences(photo, nodes, connections).map(({ nodeId }) => nodeId)).toEqual(["photo", "scene", "extra"]);
+    expect(buildNodeGenerationContext(photo.id, nodes, connections, "Render", 1).referenceImages.map(({ id }) => id)).toEqual(["scene", "extra"]);
+});
 
 test("backgrounds accompany the product in direct and composer inputs without adding a color directive", () => {
     const product = node("chair", CanvasNodeType.Image, { content: baseImage });

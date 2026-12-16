@@ -5,6 +5,12 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 # 待测试
 
+## 画布图片编辑
+
+- 上传、粘贴或拖入图片后，在普通面板和放大编辑器中检查「参考内容」首位的当前图。追加并断开第二张参考图，核对缩略图、@ 编号与提交顺序。空节点应只显示添加按钮。
+- 切换到「原地重新生成」，检查导入图片时仍以当前图为参考，重新生成已有结果时只使用外部参考。
+- 引用含当前图的分组，核对背景图编号。分组成员都已引用时应无法重复添加。将当前图和另一张图连接到同一配置节点，再从图片面板追加第三张图，依次检查当前图、配置参考、追加图的顺序及断开操作对应的连线。
+
 ## 家具背景参考图
 
 - MCP 先用 `platform_get_context` 取得工作区，调用 `assets_list`，指定 `kind=background`、`scope=builtin`、`tags=["户外","沙发"]`。用 `assets_get` 的 `includePreview=true` 核对构图。调用 `assets_prepare_background`，检查返回的 `canvasNode` 可传给 `canvas_create_node`，产品图在前时 `imageIndex=2` 的 `reference` 与 `promptBlock` 可填入生图工作台。验证 `saveCopy=true` 返回私有副本的提交回执和只读角色限制。

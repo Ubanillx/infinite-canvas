@@ -5,6 +5,11 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+## Canvas image editing
+
+- Upload, paste or drop an image. Check that it appears first in both editors, including when overwriting an imported image. Add and disconnect a second reference and verify the thumbnails, @ labels and submitted image order. Empty nodes should have no default thumbnail.
+- Check background numbering when a group contains the current image. A group whose members are all present should be unavailable for selection. Connect two images to one configuration node, then add a third from the first image’s panel. Verify the current image comes first, followed by the configured and directly added references. Check which edge each disconnect action removes.
+
 ## Furniture backgrounds
 
 - With MCP, use `assets_list` with `kind=background`, `scope=builtin` and `tags=["户外","沙发"]`. Preview a match with `assets_get` and `includePreview=true`. Pass `assets_prepare_background`’s `canvasNode` to `canvas_create_node`, or use `reference` and `promptBlock` with `imageIndex=2` after a product photo in the workbench. Verify `saveCopy=true` creates a private copy and viewers can only browse.
